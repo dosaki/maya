@@ -146,7 +146,7 @@ fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, St
             if let Err(e) = validate(&title, detail.as_deref(), link.as_deref()) {
                 return Ok(Err(e));
             }
-            OpKind::Add { title, detail, link, source: None }
+            OpKind::Add { title, detail, link, source: None, title_by: None }
         }
         "update_action_item" => {
             let item = required_string(args, "id")?;

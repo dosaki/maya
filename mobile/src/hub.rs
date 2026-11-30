@@ -618,7 +618,7 @@ impl Hub {
     pub fn work_add(&self, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
         let (detail, link) = (given(detail), given(link));
         action::validate(&title, detail.as_deref(), link.as_deref())?;
-        self.work_action(OpKind::Add { title, detail, link, source: None })
+        self.work_action(OpKind::Add { title, detail, link, source: None, title_by: None })
     }
 
     /// Saves the Edit form: every field as it stands, a blank one cleared.
@@ -1738,7 +1738,7 @@ mod tests {
             other => panic!("not an action: {other:?}"),
         }).collect();
         assert!(ops.iter().all(|o| o.by == CreatedBy::You && !o.id.is_empty() && o.at > 0 && o.origin.is_none()));
-        assert_eq!(ops[0].kind, OpKind::Add { title: "Rotate the token".into(), detail: None, link: Some("https://x.test".into()), source: None });
+        assert_eq!(ops[0].kind, OpKind::Add { title: "Rotate the token".into(), detail: None, link: Some("https://x.test".into()), source: None, title_by: None });
         assert_eq!(ops[1].kind, OpKind::Close { item: "a".into(), how: CloseHow::Done });
         assert_eq!(ops[2].kind, OpKind::Reopen { item: "a".into() });
         assert_eq!(ops[3].kind, OpKind::Edit { item: "a".into(), title: Some("New".into()), detail: Some(None), link: Some(None) });

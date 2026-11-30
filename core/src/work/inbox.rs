@@ -206,7 +206,7 @@ mod tests {
     use std::time::Duration;
 
     fn add(id: &str, title: &str) -> Op {
-        Op { id: id.into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: title.into(), detail: None, link: None, source: None }, origin: None }
+        Op { id: id.into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: title.into(), detail: None, link: None, source: None, title_by: None }, origin: None }
     }
     fn set_mtime(p: &Path, t: SystemTime) {
         std::fs::OpenOptions::new().write(true).open(p).unwrap().set_modified(t).unwrap();
@@ -262,7 +262,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let d = t.path();
         let link = serde_json::to_string(&Op {
-            kind: OpKind::Add { title: "T".into(), detail: None, link: Some("javascript:alert(1)".into()), source: None },
+            kind: OpKind::Add { title: "T".into(), detail: None, link: Some("javascript:alert(1)".into()), source: None, title_by: None },
             ..add("evil", "T")
         })
         .unwrap();
@@ -304,11 +304,11 @@ mod tests {
         assert!(check(&add("ok-1", "T")).is_ok());
         assert!(check(&add("../x", "T")).unwrap_err().contains("id"));
         assert!(check(&add("long", &"x".repeat(201))).unwrap_err().contains("title"));
-        let link = Op { kind: OpKind::Add { title: "T".into(), detail: None, link: Some("javascript:alert(1)".into()), source: None }, ..add("l", "T") };
+        let link = Op { kind: OpKind::Add { title: "T".into(), detail: None, link: Some("javascript:alert(1)".into()), source: None, title_by: None }, ..add("l", "T") };
         assert!(check(&link).unwrap_err().contains("http"));
         // A source has no limits of its own; the size cap holds it.
         let source = Source { machine: "m".into(), dir: "d".repeat(300 * 1024), harness: Harness::Other, session: None, label: None };
-        let big = Op { kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: Some(source) }, ..add("big", "T") };
+        let big = Op { kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: Some(source), title_by: None }, ..add("big", "T") };
         assert!(check(&big).unwrap_err().contains("too large"));
     }
 

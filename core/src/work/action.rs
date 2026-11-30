@@ -141,6 +141,10 @@ pub enum OpKind {
         link: Option<String>,
         #[serde(default)]
         source: Option<Source>,
+        /// Who wrote the title, when not `by` (a hand-over of an item an
+        /// agent retitled). Only ever makes the title less trusted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_by: Option<CreatedBy>,
     },
     #[serde(rename_all = "camelCase")]
     Edit {
@@ -249,18 +253,29 @@ fn find<'a>(file: &'a mut WorkFile, id: &str) -> Result<&'a mut ActionItem, Stri
     file.items.iter_mut().find(|i| i.id == id).ok_or_else(|| NO_SUCH_ITEM.to_string())
 }
 
+/// The less trusted of two authors of a title: an agent's words over the
+/// user's or Maya's.
+fn less_trusted(a: &CreatedBy, b: Option<&CreatedBy>) -> CreatedBy {
+    match b {
+        Some(b @ CreatedBy::Agent { .. }) if !matches!(a, CreatedBy::Agent { .. }) => b.clone(),
+        _ => a.clone(),
+    }
+}
+
 /// Applies an operation and returns the item it touched. An operation
-/// already applied changes nothing and returns the item as it is.
+/// already applied changes nothing and returns the item as it is. An Add is
+/// known by its item (it takes the op's id), never by `applied` alone: an
+/// earlier op of another kind that took the same id does not stand in for it.
 pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, String> {
-    if file.applied.contains(&op.id) {
-        let id = match &op.kind {
-            OpKind::Add { .. } => &op.id,
-            OpKind::Edit { item, .. } | OpKind::Close { item, .. } | OpKind::Reopen { item } => item,
-        };
+    let item_of = match &op.kind {
+        OpKind::Add { .. } => None,
+        OpKind::Edit { item, .. } | OpKind::Close { item, .. } | OpKind::Reopen { item } => Some(item),
+    };
+    if let Some(id) = item_of.filter(|_| file.applied.contains(&op.id)) {
         return find(file, id).map(|i| i.clone());
     }
     let item = match &op.kind {
-        OpKind::Add { title, detail, link, source } => {
+        OpKind::Add { title, detail, link, source, title_by } => {
             // Its id may have rolled out of `applied`; the item is still there.
             if let Some(existing) = file.items.iter().find(|i| i.id == op.id) {
                 return Ok(existing.clone());
@@ -274,7 +289,7 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
                 link: link.clone(),
                 source: source.clone(),
                 created_by: op.by.clone(),
-                title_by: op.by.clone(),
+                title_by: less_trusted(&op.by, title_by.as_ref()),
                 created_at: now,
                 updated_at: now,
                 closed: None,
@@ -449,7 +464,7 @@ mod tests {
         Op { id: id.into(), at, by: CreatedBy::You, kind, origin: None }
     }
     fn add(id: &str, title: &str) -> Op {
-        op(id, 1_000, OpKind::Add { title: title.into(), detail: None, link: None, source: None })
+        op(id, 1_000, OpKind::Add { title: title.into(), detail: None, link: None, source: None, title_by: None })
     }
     fn file() -> WorkFile {
         WorkFile::default()
@@ -522,7 +537,7 @@ mod tests {
     #[test]
     fn edit_close_reopen() {
         let mut f = file();
-        let o = op("a", 1_000, OpKind::Add { title: "T".into(), detail: Some("d".into()), link: Some("https://x.io".into()), source: None });
+        let o = op("a", 1_000, OpKind::Add { title: "T".into(), detail: Some("d".into()), link: Some("https://x.io".into()), source: None, title_by: None });
         let id = apply(&mut f, &o, 1_000).unwrap().id;
 
         let e = apply(&mut f, &edit("e1", &id, Some("New"), Some(None), None), 2_000).unwrap();
@@ -570,6 +585,30 @@ mod tests {
         // The user rewriting it makes it theirs again.
         apply(&mut f, &edit("e4", &id, Some("Call Sam today"), None, None), 5_000).unwrap();
         assert!(f.items[0].title_trusted());
+    }
+
+    #[test]
+    fn an_add_carries_a_less_trusted_title_author_never_a_more_trusted_one() {
+        let agent = CreatedBy::Agent { harness: Harness::Codex, label: None };
+        let with = |by: CreatedBy, title_by: Option<CreatedBy>| Op { by, ..op("x", 1, OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by }) };
+        let mut f = file();
+        assert_eq!(apply(&mut f, &with(CreatedBy::You, Some(agent.clone())), 1).unwrap().title_by, agent);
+        let mut f = file();
+        assert_eq!(apply(&mut f, &with(agent.clone(), Some(CreatedBy::You)), 1).unwrap().title_by, agent, "an agent cannot vouch for itself");
+        let mut f = file();
+        assert_eq!(apply(&mut f, &with(CreatedBy::Maya, Some(CreatedBy::You)), 1).unwrap().title_by, CreatedBy::Maya);
+    }
+
+    #[test]
+    fn an_add_is_applied_even_when_another_op_took_its_id_first() {
+        let mut f = file();
+        let id = apply(&mut f, &add("a", "Other"), 1).unwrap().id;
+        // An agent guesses the id the next add will carry and spends it on an edit.
+        apply(&mut f, &Op { by: CreatedBy::Agent { harness: Harness::Other, label: None }, ..edit("next", &id, Some("x"), None, None) }, 2).unwrap();
+        assert!(f.applied.contains(&"next".to_string()));
+        let item = apply(&mut f, &add("next", "Mine"), 3).unwrap();
+        assert_eq!((item.id.as_str(), item.title.as_str()), ("next", "Mine"));
+        assert_eq!(f.items.len(), 2);
     }
 
     #[test]

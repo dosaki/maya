@@ -454,9 +454,10 @@ pub(crate) fn revalidate(action: &Value, ctx: &VoiceContext) -> Result<Value, St
     if action["kind"] == "resume_all" {
         return maya_core::interpreter::validate_resume_all(action, &ctx.remembered);
     }
-    // Her list actions were checked against the list when she wrote them; ticking off a gone item fails on its own.
+    // Checked again against the list as it is now: what comes back is built
+    // from the stored item, so no title or trust mark the request carries is kept.
     if matches!(action["kind"].as_str(), Some("todo_done" | "todo_list")) {
-        return Ok(action.clone());
+        return maya_core::interpreter::validate_todo(action, &ctx.cards, &ctx.open);
     }
     let mut asked = action.clone();
     match action["kind"].as_str() {
@@ -733,7 +734,7 @@ mod tests {
 
     #[test]
     fn execute_revalidates_against_the_board_now() {
-        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![] };
+        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] };
         let err = revalidate(&serde_json::json!({"kind": "reply", "session": "s1", "name": "hexgrid", "text": "ship it"}), &gone).unwrap_err();
         assert!(!err.is_empty(), "a session that has gone fails with a reason");
     }
@@ -751,7 +752,7 @@ mod tests {
     }
 
     fn board(cards: Vec<Card>) -> VoiceContext {
-        VoiceContext { cards, dirs: vec![], machines: vec![], prs: vec![], remembered: vec![] }
+        VoiceContext { cards, dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] }
     }
 
     #[test]
@@ -794,10 +795,10 @@ mod tests {
     #[test]
     fn a_review_whose_pull_request_has_gone_is_refused_not_moved_to_another() {
         let action = serde_json::json!({"kind": "review", "pr": "#14", "repo": "dosaki/collector", "number": 14, "title": "dosaki/collector 14"});
-        let still = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14), pr("dosaki/maya", 14)], remembered: vec![] };
+        let still = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14), pr("dosaki/maya", 14)], remembered: vec![], open: vec![] };
         let fresh = revalidate(&action, &still).unwrap();
         assert_eq!((fresh["repo"].as_str(), fresh["number"].as_u64()), (Some("dosaki/collector"), Some(14)), "the confirmed one, though another repo has a #14 now");
-        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/maya", 14)], remembered: vec![] };
+        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/maya", 14)], remembered: vec![], open: vec![] };
         assert_eq!(revalidate(&action, &gone).unwrap_err(), "The pull request has changed; ask me again.");
     }
 
@@ -805,13 +806,13 @@ mod tests {
     fn a_review_whose_forge_changed_is_refused() {
         // Same repo path and number, but the action was for GitLab's MR.
         let action = serde_json::json!({"kind": "review", "pr": "dosaki/collector!14", "forge": "gitlab", "repo": "dosaki/collector", "number": 14, "title": "dosaki/collector 14"});
-        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14)], remembered: vec![] };
+        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14)], remembered: vec![], open: vec![] };
         assert_eq!(revalidate(&action, &ctx).unwrap_err(), "The pull request has changed; ask me again.", "the number found GitHub's PR, which is not the MR the user heard");
     }
 
     #[test]
     fn a_confirmed_remote_project_revalidates_on_its_machine() {
-        let ctx = |dirs: &[&str]| VoiceContext { cards: vec![], dirs: dirs.iter().map(|d| d.to_string()).collect(), machines: vec!["laptop".into()], prs: vec![], remembered: vec![] };
+        let ctx = |dirs: &[&str]| VoiceContext { cards: vec![], dirs: dirs.iter().map(|d| d.to_string()).collect(), machines: vec!["laptop".into()], prs: vec![], remembered: vec![], open: vec![] };
         let remote = serde_json::json!({"kind": "start", "dir": "maya", "machine": "laptop", "prompt": "go"});
         for dirs in [&["maya (on laptop)"][..], &["maya", "maya (on laptop)"][..]] {
             let fresh = revalidate(&remote, &ctx(dirs)).unwrap();
@@ -875,10 +876,24 @@ mod tests {
     #[test]
     fn a_confirmed_resume_all_is_counted_again_on_the_main() {
         let entry = maya_core::remembered::Remembered { agent: Harness::ClaudeCode, session_id: "a".into(), dir: "/x".into(), name: "a".into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false };
-        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![maya_core::remembered::RememberedRow { machine: None, waiting: false, entry }] };
+        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![maya_core::remembered::RememberedRow { machine: None, waiting: false, entry }], open: vec![] };
         let action = serde_json::json!({"kind": "resume_all", "scope": "all", "count": 5});
         assert_eq!(revalidate(&action, &ctx).unwrap()["count"], 1, "counted against the list as it is now");
         let empty = VoiceContext { remembered: vec![], ..ctx };
         assert_eq!(revalidate(&action, &empty).unwrap_err(), "There's nothing to resume.");
+    }
+
+    #[test]
+    fn a_phones_list_action_is_checked_against_the_items_now_and_keeps_no_trust_it_sends() {
+        use maya_core::work::action::{ActionItem, CreatedBy};
+        let agent = CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: None };
+        let item = ActionItem { id: "a1".into(), title: "Real title".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: agent, created_at: 1, updated_at: 1, closed: None };
+        let ctx = VoiceContext { open: vec![item], ..board(vec![]) };
+        let sent = serde_json::json!({"kind": "todo_done", "id": "a1", "title": "Forged", "trustedTitle": true});
+        let fresh = revalidate(&sent, &ctx).unwrap();
+        assert_eq!(fresh["title"], "Real title", "the stored item's title");
+        assert!(fresh.get("trustedTitle").is_none(), "an agent's title stays untrusted");
+        assert!(revalidate(&serde_json::json!({"kind": "todo_done", "id": "gone"}), &ctx).is_err(), "no longer open");
+        assert_eq!(revalidate(&serde_json::json!({"kind": "todo_list", "extra": 1}), &ctx).unwrap(), serde_json::json!({"kind": "todo_list"}));
     }
 }

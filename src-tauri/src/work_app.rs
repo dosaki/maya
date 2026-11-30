@@ -290,10 +290,9 @@ struct Inputs {
 
 /// The ops that hand a Maya's own list to its first main: an `Add` per open
 /// item, oldest first, with the item's id as the op id (the main finds an
-/// item it already has by that id) and the item's author and source. A
-/// title someone else last wrote follows as an `Edit` by them, so an
-/// agent's words stay an agent's on the main. None for a list that is
-/// already a main's copy.
+/// item it already has by that id) and the item's author, source and the
+/// author of its title, so an agent's words stay an agent's on the main.
+/// None for a list that is already a main's copy.
 fn handover_ops(file: &WorkFile) -> Vec<Op> {
     if file.mirrored {
         return vec![];
@@ -301,22 +300,12 @@ fn handover_ops(file: &WorkFile) -> Vec<Op> {
     let mut open: Vec<&ActionItem> = file.items.iter().filter(|i| i.closed.is_none()).collect();
     open.sort_by_key(|i| i.created_at);
     open.into_iter()
-        .flat_map(|i| {
-            let add = Op {
-                id: i.id.clone(),
-                at: i.created_at,
-                by: i.created_by.clone(),
-                kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone() },
-                origin: None,
-            };
-            let retitled = (i.title_by != i.created_by).then(|| Op {
-                id: format!("{}-title", i.id),
-                at: i.updated_at,
-                by: i.title_by.clone(),
-                kind: OpKind::Edit { item: i.id.clone(), title: Some(i.title.clone()), detail: None, link: None },
-                origin: None,
-            });
-            std::iter::once(add).chain(retitled)
+        .map(|i| Op {
+            id: i.id.clone(),
+            at: i.created_at,
+            by: i.created_by.clone(),
+            kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone(), title_by: (i.title_by != i.created_by).then(|| i.title_by.clone()) },
+            origin: None,
         })
         .collect()
 }
@@ -606,7 +595,7 @@ fn maya_add_op(action: &Value, this: &str) -> Op {
         session: Some(session),
         label: text("name"),
     });
-    Op { id: new_id(), at: now_ms(), by: CreatedBy::Maya, kind: OpKind::Add { title: text("title").unwrap_or_default(), detail: text("detail"), link: text("link"), source }, origin: None }
+    Op { id: new_id(), at: now_ms(), by: CreatedBy::Maya, kind: OpKind::Add { title: text("title").unwrap_or_default(), detail: text("detail"), link: text("link"), source, title_by: None }, origin: None }
 }
 
 /// Runs her validated `todo_add`; what she says after.
@@ -830,7 +819,7 @@ pub(crate) fn work_add(app: AppHandle, title: String, detail: Option<String>, li
     let state = app.state::<AppState>();
     let dir = add_dir(&state.store.lock().unwrap(), dir)?;
     let source = dir.map(|dir| Source { machine: this_name(&state), dir, harness: Harness::Other, session: None, label: None });
-    submit(&app, by_you(OpKind::Add { title, detail, link, source }))
+    submit(&app, by_you(OpKind::Add { title, detail, link, source, title_by: None }))
 }
 
 /// Saves the Edit form: every field as it stands, a blank one cleared.
@@ -1005,7 +994,7 @@ mod tests {
     fn queued_ops_go_up_once() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path();
-        let op = Op { id: "op-1".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Other, label: None }, kind: OpKind::Add { title: "Rotate the Coral token".into(), detail: None, link: None, source: None }, origin: None };
+        let op = Op { id: "op-1".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Other, label: None }, kind: OpKind::Add { title: "Rotate the Coral token".into(), detail: None, link: None, source: None, title_by: None }, origin: None };
         inbox::write_op(dir, &op).unwrap();
         let mut main = WorkFile::default();
 
@@ -1035,7 +1024,7 @@ mod tests {
     fn a_lost_op_holds_back_the_ones_after_it() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path();
-        let add = |id: &str| Op { id: id.into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: id.into(), detail: None, link: None, source: None }, origin: None };
+        let add = |id: &str| Op { id: id.into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: id.into(), detail: None, link: None, source: None, title_by: None }, origin: None };
         inbox::write_op(dir, &add("a")).unwrap();
         let now = std::time::SystemTime::now();
         std::fs::OpenOptions::new().write(true).open(dir.join("a.json")).unwrap().set_modified(now - std::time::Duration::from_secs(5)).unwrap();
@@ -1065,7 +1054,7 @@ mod tests {
             awaiting: None, has_inbox: true, harness: maya_core::model::Harness::ClaudeCode, pr: None, context: None, machine: None,
             machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false,
         };
-        let mut op = Op { id: "a".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Other, label: None }, kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: None }, origin: Some(maya_core::work::action::Origin { pid: 42, cwd: "/work/coral".into() }) };
+        let mut op = Op { id: "a".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Other, label: None }, kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by: None }, origin: Some(maya_core::work::action::Origin { pid: 42, cwd: "/work/coral".into() }) };
         resolve(&mut op, "desk", &[card]);
         assert_eq!(op.by, CreatedBy::Agent { harness: maya_core::model::Harness::ClaudeCode, label: Some("coral-sync".into()) });
         let OpKind::Add { source: Some(s), .. } = &op.kind else { panic!("a source") };
@@ -1094,7 +1083,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let mut w = service(t.path());
         let inputs = |prs: Vec<ReviewPr>| Inputs { reviews: crate::ReviewState { prs, fetched_at: Some(1), ..Default::default() }, deployments: crate::DeploymentState { fetched_at: Some(1), ..Default::default() }, forges: vec![GitProvider::Github] };
-        let agent = Op { id: "a1".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: Some("coral".into()) }, kind: OpKind::Add { title: "Answer infosec".into(), detail: None, link: None, source: None }, origin: None };
+        let agent = Op { id: "a1".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: Some("coral".into()) }, kind: OpKind::Add { title: "Answer infosec".into(), detail: None, link: None, source: None, title_by: None }, origin: None };
         w.apply(&agent, 2_000).unwrap();
         let (view, fresh) = w.view(maya_core::config::NetworkRole::Main, &inputs(vec![pr(1, vec![Reason::Review], None, None)]), 3_000);
         assert_eq!(view.role, Role::Main);
@@ -1142,7 +1131,7 @@ mod tests {
         let ops = handover_ops(&file);
         assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["early", "late"], "open items, oldest first, by their own ids");
         let item = &file.items[2];
-        assert_eq!(ops[0], Op { id: "early".into(), at: 10, by: item.created_by.clone(), kind: OpKind::Add { title: "First".into(), detail: item.detail.clone(), link: item.link.clone(), source: item.source.clone() }, origin: None });
+        assert_eq!(ops[0], Op { id: "early".into(), at: 10, by: item.created_by.clone(), kind: OpKind::Add { title: "First".into(), detail: item.detail.clone(), link: item.link.clone(), source: item.source.clone(), title_by: None }, origin: None });
         // The main applies it once, and a repeat finds the same item.
         let mut main = WorkFile::default();
         let first = maya_core::work::action::apply(&mut main, &ops[0], 99).unwrap();
@@ -1156,7 +1145,7 @@ mod tests {
     fn joining_queues_the_own_items_then_takes_the_mains_list() {
         let t = tempfile::tempdir().unwrap();
         let mut w = service(t.path());
-        w.apply(&Op { id: "mine".into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: "Mine".into(), detail: None, link: None, source: None }, origin: None }, 1_000).unwrap();
+        w.apply(&Op { id: "mine".into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: "Mine".into(), detail: None, link: None, source: None, title_by: None }, origin: None }, 1_000).unwrap();
         assert!(!w.file.mirrored);
         let theirs = own("theirs", "From the main", 5, false);
         w.mirror(WorkSnapshot { actions: vec![theirs.clone()], ..Default::default() });
@@ -1212,7 +1201,7 @@ mod tests {
         let a = serde_json::json!({"kind":"todo_add","title":"Review the diff","link":"https://x.test/1","session":"s1","name":"api-fix","dir":"/w/api","harness":"claude-code"});
         let op = maya_add_op(&a, "Desk");
         assert_eq!(op.by, CreatedBy::Maya);
-        let OpKind::Add { title, detail, link, source } = op.kind else { panic!("an add") };
+        let OpKind::Add { title, detail, link, source, .. } = op.kind else { panic!("an add") };
         assert_eq!((title.as_str(), detail, link.as_deref()), ("Review the diff", None, Some("https://x.test/1")));
         let s = source.expect("a source");
         assert_eq!((s.machine.as_str(), s.dir.as_str(), s.harness, s.session.as_deref(), s.label.as_deref()), ("Desk", "/w/api", Harness::ClaudeCode, Some("s1"), Some("api-fix")));
@@ -1240,7 +1229,7 @@ mod tests {
     fn an_inbox_op_is_an_agents_whatever_it_says_and_the_apps_own_go_first() {
         let t = tempfile::tempdir().unwrap();
         let (inbox_dir, outbox) = (inbox::dir(t.path()), inbox::outbox_dir(t.path()));
-        let add = |id: &str, by: CreatedBy| Op { id: id.into(), at: 1, by, kind: OpKind::Add { title: id.into(), detail: None, link: None, source: None }, origin: None };
+        let add = |id: &str, by: CreatedBy| Op { id: id.into(), at: 1, by, kind: OpKind::Add { title: id.into(), detail: None, link: None, source: None, title_by: None }, origin: None };
         // A process of the user's claims to be the user, with no origin.
         inbox::write_op(&inbox_dir, &add("forged", CreatedBy::You)).unwrap();
         inbox::write_op(&outbox, &add("page", CreatedBy::You)).unwrap();
@@ -1256,18 +1245,26 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_written_title_is_handed_over_as_an_agents_edit() {
+    fn an_agent_written_title_is_handed_over_untrusted_whatever_was_sent_first() {
         let mut mine = own("m", "Call Sam", 10, false);
         mine.created_by = CreatedBy::You;
         let ops = handover_ops(&WorkFile { items: vec![mine.clone()], ..WorkFile::default() });
-        assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["m", "m-title"]);
+        assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["m"], "one op, its title's author inside");
         let mut main = WorkFile::default();
+        // An agent spends the ids it could guess before the hand-over arrives.
+        let agent = CreatedBy::Agent { harness: Harness::Other, label: None };
+        main.items.push(own("other", "x", 1, false));
+        for id in ["m", "m-title"] {
+            let guess = Op { id: id.into(), at: 1, by: agent.clone(), kind: OpKind::Reopen { item: "other".into() }, origin: None };
+            maya_core::work::action::apply(&mut main, &guess, 50).unwrap();
+        }
         for op in &ops {
             assert!(inbox::check(op).is_ok());
             maya_core::work::action::apply(&mut main, op, 99).unwrap();
         }
-        assert_eq!((main.items[0].created_by.clone(), main.items[0].title_by.clone()), (CreatedBy::You, mine.title_by));
-        assert!(!main.items[0].title_trusted());
+        let got = main.items.iter().find(|i| i.id == "m").expect("the hand-over arrived");
+        assert_eq!((got.created_by.clone(), got.title_by.clone()), (CreatedBy::You, mine.title_by));
+        assert!(!got.title_trusted());
     }
 
     #[test]

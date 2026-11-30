@@ -343,6 +343,8 @@ pub(crate) struct VoiceContext {
     pub machines: Vec<String>,
     pub prs: Vec<maya_core::reviews::ReviewPr>,
     pub remembered: Vec<maya_core::remembered::RememberedRow>,
+    /// The open action items, as her list actions are checked against them.
+    pub open: Vec<maya_core::work::action::ActionItem>,
 }
 
 /// The board, the project dirs (a remote one as "<dir> (on <machine>)"),
@@ -364,7 +366,9 @@ pub(crate) fn voice_context(app: &AppHandle) -> VoiceContext {
     }
     let prs = state.reviews.lock().unwrap().prs.clone();
     let remembered = crate::remembered_app::rows(&state);
-    VoiceContext { cards, dirs, machines, prs, remembered }
+    // Taken alone, after the other locks are let go.
+    let open = crate::work_app::open_items(app);
+    VoiceContext { cards, dirs, machines, prs, remembered, open }
 }
 
 /// The interpreter's reply as one of the three outcomes. The announcement
@@ -1402,7 +1406,7 @@ mod tests {
     }
 
     fn ctx() -> VoiceContext {
-        VoiceContext { cards: vec![card("s1", "hexgrid", "Ship it?")], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![] }
+        VoiceContext { cards: vec![card("s1", "hexgrid", "Ship it?")], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] }
     }
 
     fn reply(say: &str, action: Option<serde_json::Value>) -> interpreter::Reply {
