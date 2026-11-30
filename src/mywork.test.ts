@@ -3,7 +3,7 @@ import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
 import { TICK_HINT } from "./mywork-model";
-import { renderMyWork, type MyWorkDeps } from "./mywork";
+import { QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -366,5 +366,40 @@ describe("renderMyWork", () => {
     row("action:a").querySelector<HTMLButtonElement>("button.tick")!.click();
     await flush();
     expect(d.toast).toHaveBeenCalledWith("no such action item");
+  });
+
+  it("on a desktop assistant Open on the forge opens the row's address and Review needs the PR on its own list", () => {
+    const d = { ...deps(), canReview: vi.fn((p: ReviewPr) => p.number === 2) };
+    renderMyWork(root, view({ prs: [pr(1), pr(2)] }, { role: "assistant" }), [], NOW, d);
+    row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label='Open on GitHub']")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("open_url", { url: pr(1).url });
+    const review = row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!;
+    expect(review.disabled).toBe(true);
+    expect(review.title).toBe("Connect GitHub on this Maya to review here");
+    review.click();
+    expect(d.review).not.toHaveBeenCalled();
+    const ok = row(pr(2).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!;
+    expect(ok.disabled).toBe(false);
+    ok.click();
+    expect(d.review).toHaveBeenCalledWith(expect.objectContaining({ number: 2 }));
+  });
+
+  it("a change an assistant queued for its main says so; a main's does not", async () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a")] }, { role: "assistant" }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("button.tick")!.click();
+    await flush();
+    expect(d.toast).toHaveBeenCalledWith(QUEUED);
+    const answered = deps();
+    answered.invoke.mockResolvedValue(item("a"));
+    renderMyWork(root, view({ actions: [item("a")] }, { role: "assistant" }), [], NOW, answered);
+    row("action:a").querySelector<HTMLButtonElement>("button.tick")!.click();
+    await flush();
+    expect(answered.toast).not.toHaveBeenCalled();
+    const main = deps();
+    renderMyWork(root, view({ actions: [item("a")] }), [], NOW, main);
+    row("action:a").querySelector<HTMLButtonElement>("button.tick")!.click();
+    await flush();
+    expect(main.toast).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,11 @@ export interface MyWorkDeps {
   toast(text: string): void;
   /** Review a PR as the Pull Requests tab's Review button does. */
   review(pr: ReviewPr): void;
+  /**
+   * Whether this Maya can review `pr` itself: a desktop assistant reviews
+   * only a PR on its own list. Always, when not given.
+   */
+  canReview?(pr: ReviewPr): boolean;
   /** Open a row's session: its card's window, or a closed session's way back. */
   openSession(target: OpenTarget): void;
   /** The folders the add row's More offers (the New session dialog's). */
@@ -47,6 +52,13 @@ export interface MyWorkOptions {
 
 export const TOO_OLD = "Your main Maya is too old for My Work.";
 export const ON_THE_MAIN = "Answer it on the main";
+/** What a change says when it waits on an assistant for its main. */
+export const QUEUED = "Saved; it shows when the main Maya is back.";
+
+/** Why Review is off on an assistant whose own forge list lacks the PR. */
+export function connectToReview(pr: ReviewPr): string {
+  return `Connect ${FORGE_LABEL[pr.forge]} on this Maya to review here`;
+}
 
 /** What the page remembers between repaints. */
 interface Ui {
@@ -329,7 +341,12 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
     if (r.session) open();
     add(action(iconButton("edit", "Edit", "todo__btn todo__btn--quiet"), "todo-edit") as HTMLButtonElement);
   } else if (r.kind === "review" && r.pr) {
-    add(action(iconButton("search", "Review", "todo__btn todo__btn--primary"), "todo-review") as HTMLButtonElement);
+    const review = action(iconButton("search", "Review", "todo__btn todo__btn--primary"), "todo-review") as HTMLButtonElement;
+    if (page.deps.canReview && !page.deps.canReview(r.pr)) {
+      review.disabled = true;
+      review.title = connectToReview(r.pr);
+    }
+    add(review);
     forge(r.pr);
   } else if (r.kind === "myPr" && r.pr) {
     if (r.session) open();
@@ -397,13 +414,19 @@ function renderRow(r: TodoRow, page: Page): HTMLElement {
   return row;
 }
 
-/** Runs a command for `key`, holding its buttons until it answers; a refusal is shown. */
+/**
+ * Runs a command for `key`, holding its buttons until it answers; a
+ * refusal is shown, and so is a change a desktop assistant queued (it
+ * answers no item) until its main is back.
+ */
 async function run(root: HTMLElement, page: Page, key: string, cmd: string, args: Record<string, unknown>): Promise<boolean> {
   if (page.ui.busy.has(key)) return false;
   page.ui.busy.add(key);
   paint(root, page);
   try {
-    await page.deps.invoke(cmd, args);
+    const item = await page.deps.invoke(cmd, args);
+    // The phone's commands answer nothing either way; the main shows its change.
+    if (item == null && cmd !== "work_deployment" && page.view?.role === "assistant" && !phone(page)) page.deps.toast(QUEUED);
     return true;
   } catch (e) {
     page.deps.toast(String(e));
@@ -488,7 +511,10 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (r.pr) deps.review(r.pr);
       return;
     case "todo-forge":
-      if (r.pr) deps.invoke("open_review_pr", { forge: r.pr.forge, repo: r.pr.repo, number: r.pr.number }).catch((e) => deps.toast(String(e)));
+      if (!r.pr) return;
+      // A desktop assistant's own list may lack the main's PR: the row's address (http(s) only) is opened.
+      if (page.view?.role === "assistant" && !phone(page)) deps.invoke("open_url", { url: r.pr.url }).catch((e) => deps.toast(String(e)));
+      else deps.invoke("open_review_pr", { forge: r.pr.forge, repo: r.pr.repo, number: r.pr.number }).catch((e) => deps.toast(String(e)));
       return;
     case "todo-approve":
     case "todo-reject":

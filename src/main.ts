@@ -211,7 +211,16 @@ async function startReview(pr: { forge: GitProvider; repo: string; number: numbe
 }
 
 function paint(): void {
-  paintMyWork();
+  paintBoard();
+  // My Work after the board, and on its own: a fault there must not stop the board.
+  try {
+    paintMyWork();
+  } catch (e) {
+    console.error("My Work could not be painted", e);
+  }
+}
+
+function paintBoard(): void {
   if (!guard.canPaint(Date.now())) {
     // The pointer is busy over the board; try again shortly rather than
     // moving cards under it.
@@ -269,6 +278,8 @@ const myWorkDeps: MyWorkDeps = {
   invoke: (cmd, args) => invoke(cmd, args),
   toast: (text) => showToast(text),
   review: (pr) => void startReview(pr).catch((e) => showToast(String(e))),
+  // An assistant reviews from its own forge list, which may lack the main's PR.
+  canReview: (pr) => work?.role !== "assistant" || reviews.prs.some((p) => p.forge === pr.forge && p.repo === pr.repo && p.number === pr.number),
   openSession: openWorkSession,
   listDirs: () => invoke<string[]>("list_project_dirs", { machine: "" }),
   cards: cardDeps(workGuard, (at) => {

@@ -530,6 +530,8 @@ export interface ActionItem {
   link?: string | null;
   source?: ActionSource | null;
   createdBy: CreatedBy;
+  /** Who wrote the title as it stands; absent from an older Maya. */
+  titleBy?: CreatedBy;
   createdAt: number;
   updatedAt: number;
   closed?: { how: "done" | "deleted"; by: CreatedBy; at: number } | null;
