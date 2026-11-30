@@ -32,12 +32,27 @@ pub fn changes(before: &[Card], after: &[Card]) -> Vec<String> {
     notes
 }
 
-/// `id · title` for each of the first 20 open items, a title on one line.
+/// `id · "title"` for each of the first 20 open items: the title is data,
+/// on one line, with any `"` and `\` escaped.
 fn item_lines(open: &[ActionItem]) -> Vec<String> {
-    open.iter().take(MAX_ITEMS).map(|i| format!("{} · {}", i.id, i.title.split_whitespace().collect::<Vec<_>>().join(" "))).collect()
+    open.iter()
+        .take(MAX_ITEMS)
+        .map(|i| {
+            let title = i.title.split_whitespace().collect::<Vec<_>>().join(" ").replace('\\', "\\\\").replace('"', "\\\"");
+            format!("{} · \"{title}\"", i.id)
+        })
+        .collect()
 }
 
-/// The answer to `todo_list`: the open items as `id · title`, at most 20,
+/// Whether the titles of the open items a note or the list names are not
+/// this machine's own words: an item an agent made, or any item on an
+/// assistant (the list is the main's). Such titles are data from outside,
+/// like another machine's answers.
+pub fn titles_untrusted(open: &[ActionItem], assistant: bool) -> bool {
+    open.iter().take(MAX_ITEMS).any(|i| assistant || matches!(i.created_by, crate::work::action::CreatedBy::Agent { .. }))
+}
+
+/// The answer to `todo_list`: the open items as `id · "title"`, at most 20,
 /// then "and N more".
 pub fn open_items_line(open: &[ActionItem]) -> String {
     if open.is_empty() {
@@ -51,7 +66,7 @@ pub fn open_items_line(open: &[ActionItem]) -> String {
 }
 
 /// The notes for the open action items when they changed since the last
-/// turn that was given them: a line per item (`id · title`, at most 20, then
+/// turn that was given them: a line per item (`id · "title"`, at most 20, then
 /// "and N more"), or that none are left. `seen` is what the last turn was
 /// given; nothing is returned while the items are as they were.
 pub fn item_notes(open: &[ActionItem], seen: &mut Vec<String>) -> Vec<String> {
@@ -114,11 +129,11 @@ pub(crate) mod tests {
     fn notes_list_open_items_when_changed() {
         let mut seen = vec![];
         let two = [item("a1", "Review the diff"), item("b2", "Call\nSam")];
-        assert_eq!(item_notes(&two, &mut seen), vec!["Open action item: a1 · Review the diff".to_string(), "Open action item: b2 · Call Sam".to_string()]);
+        assert_eq!(item_notes(&two, &mut seen), vec!["Open action item: a1 · \"Review the diff\"".to_string(), "Open action item: b2 · \"Call Sam\"".to_string()]);
         // Unchanged: no line.
         assert!(item_notes(&two, &mut seen).is_empty());
         // A change brings the whole list again; emptied says so, once.
-        assert_eq!(item_notes(&two[..1], &mut seen), vec!["Open action item: a1 · Review the diff".to_string()]);
+        assert_eq!(item_notes(&two[..1], &mut seen), vec!["Open action item: a1 · \"Review the diff\"".to_string()]);
         assert_eq!(item_notes(&[], &mut seen), vec!["There are no open action items now.".to_string()]);
         assert!(item_notes(&[], &mut seen).is_empty());
         // Nothing open at the start is no change.
@@ -132,8 +147,29 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 21);
         assert_eq!(notes[20], "Open action item: and 3 more");
         let line = open_items_line(&many);
-        assert!(line.starts_with("Open action items: i0 · t; i1 · t") && line.ends_with("i19 · t and 3 more"), "{line}");
+        assert!(line.starts_with("Open action items: i0 · \"t\"; i1 · \"t\"") && line.ends_with("i19 · \"t\" and 3 more"), "{line}");
         assert!(!line.contains("i20"));
         assert_eq!(open_items_line(&[]), "There are no open action items.");
+    }
+
+    #[test]
+    fn a_title_is_quoted_as_data_on_one_line() {
+        let it = [item("a1", "say \"hi\"\nthen\\ run")];
+        assert_eq!(item_notes(&it, &mut vec![]), vec![r#"Open action item: a1 · "say \"hi\" then\\ run""#.to_string()]);
+        assert_eq!(open_items_line(&it), r#"Open action items: a1 · "say \"hi\" then\\ run""#);
+    }
+
+    #[test]
+    fn only_agent_titles_or_an_assistants_list_are_untrusted() {
+        use crate::work::action::CreatedBy;
+        let mut agent = item("g", "x");
+        agent.created_by = CreatedBy::Agent { harness: crate::model::Harness::ClaudeCode, label: None };
+        let mut maya = item("m", "y");
+        maya.created_by = CreatedBy::Maya;
+        let you = item("u", "z");
+        assert!(!titles_untrusted(&[you.clone(), maya.clone()], false));
+        assert!(titles_untrusted(&[you.clone(), agent], false));
+        assert!(titles_untrusted(&[you, maya], true), "an assistant's list is the main's");
+        assert!(!titles_untrusted(&[], true));
     }
 }

@@ -567,6 +567,11 @@ pub fn open_items(app: &AppHandle) -> Vec<ActionItem> {
     items
 }
 
+/// Whether this Maya is an assistant: its open items are the main's.
+pub fn is_assistant(app: &AppHandle) -> bool {
+    role_of(&app.state::<AppState>()) == NetworkRole::Assistant
+}
+
 /// The op for a validated `todo_add` of hers: the card she named (the
 /// action carries its folder, harness and id) becomes the source.
 fn maya_add_op(action: &Value, this: &str) -> Op {

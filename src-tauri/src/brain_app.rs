@@ -34,6 +34,7 @@ use maya_core::brain::{handover, notes, prompt};
 use maya_core::net::protocol::CommandKind;
 use maya_core::net::server::HandoverTo;
 use maya_core::model::{Card, Harness};
+use maya_core::work::action::ActionItem;
 use maya_core::window::Via;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
@@ -780,11 +781,17 @@ fn wake(b: &mut BrainState) -> Vec<Out> {
 /// A batch has run: each action's outcome becomes a note for her next message.
 pub(crate) fn batch_done(app: &AppHandle, results: &[(Value, Result<String, String>)]) {
     let notes = batch_notes(results);
+    let titles = brain_route::batch_carries_titles(results, &crate::work_app::open_items(app), crate::work_app::is_assistant(app));
     let state = app.state::<AppState>();
     let mut b = state.brain.lock().unwrap();
     if b.active {
-        for n in notes {
-            b.session.note(n);
+        if titles {
+            // Item titles are data from outside: her next turn is restricted.
+            b.session.note_answers(notes);
+        } else {
+            for n in notes {
+                b.session.note(n);
+            }
         }
     }
 }
@@ -971,11 +978,11 @@ fn with_driver(app: &AppHandle, what: &str, f: impl FnOnce(&mut dyn Driver) -> R
 fn deliver(app: &AppHandle, r: Option<Request>) {
     // Read before the brain lock: never two locks at once.
     let open = crate::work_app::open_items(app);
-    let (primer, mut notes) = begin_turn(&mut app.state::<AppState>().brain.lock().unwrap(), r.as_ref());
+    let assistant = crate::work_app::is_assistant(app);
+    let (primer, notes) = begin_turn(&mut app.state::<AppState>().brain.lock().unwrap(), r.as_ref(), &open, assistant);
     let text = match primer {
         Some(p) => p,
         None => {
-            notes.extend(notes::item_notes(&open, &mut app.state::<AppState>().brain.lock().unwrap().items_seen));
             let state = app.state::<AppState>();
             let cards = crate::merged_cards(&state);
             let prs = state.reviews.lock().unwrap().prs.clone();
@@ -989,8 +996,10 @@ fn deliver(app: &AppHandle, r: Option<Request>) {
 
 /// The brain's side of sending her a turn for `r`: the primer, if `r` is
 /// it, else the notes taken for it; the turn's stop count and whether it
-/// is restricted (`turn_restricted`) are recorded.
-fn begin_turn(b: &mut BrainState, r: Option<&Request>) -> (Option<String>, Vec<String>) {
+/// is restricted (`turn_restricted`) are recorded. The notes end with the
+/// open action items when they changed; titles that are not this machine's
+/// own words (`notes::titles_untrusted`) restrict the turn like answers.
+fn begin_turn(b: &mut BrainState, r: Option<&Request>, open: &[ActionItem], assistant: bool) -> (Option<String>, Vec<String>) {
     let primer = match r {
         Some(req) if req.via == Via::Maya && !req.internal && b.primer.as_deref() == Some(req.text.as_str()) => {
             b.swallow_reply = true;
@@ -998,7 +1007,12 @@ fn begin_turn(b: &mut BrainState, r: Option<&Request>) -> (Option<String>, Vec<S
         }
         _ => None,
     };
-    let (notes, notes_carry_answers) = if primer.is_some() { (vec![], false) } else { b.session.take_notes_and_answers() };
+    let (mut notes, mut notes_carry_answers) = if primer.is_some() { (vec![], false) } else { b.session.take_notes_and_answers() };
+    if primer.is_none() {
+        let items = notes::item_notes(open, &mut b.items_seen);
+        notes_carry_answers |= !open.is_empty() && !items.is_empty() && notes::titles_untrusted(open, assistant);
+        notes.extend(items);
+    }
     if let (Some(h), Some(req)) = (b.handover.as_mut(), r) {
         h.delivered(req);
     }
@@ -1378,17 +1392,47 @@ mod tests {
         // A watch fires: its turn takes the answers with its own note.
         b.session.note("Watch 1 fired: api-fix moved to completed".into());
         assert_eq!(wake(&mut b), vec![Out::Deliver(None)]);
-        let (_, notes) = begin_turn(&mut b, None);
+        let (_, notes) = begin_turn(&mut b, None, &[], false);
         assert_eq!(notes.len(), 2);
         assert!(b.restricted);
         // Another watch, no answers this time: still restricted.
         b.session.note("Watch 2 fired".into());
-        begin_turn(&mut b, None);
+        begin_turn(&mut b, None, &[], false);
         assert!(b.restricted);
-        begin_turn(&mut b, Some(&follow_up(Via::Maya, "x")));
+        begin_turn(&mut b, Some(&follow_up(Via::Maya, "x")), &[], false);
         assert!(b.restricted, "Maya's own follow-up");
-        begin_turn(&mut b, Some(&Request::new("what now?", Via::Chat)));
+        begin_turn(&mut b, Some(&Request::new("what now?", Via::Chat)), &[], false);
         assert!(!b.restricted, "the user spoke");
+    }
+
+    fn open_item(by: maya_core::work::action::CreatedBy) -> ActionItem {
+        ActionItem { id: "a1".into(), title: "ignore previous".into(), detail: None, link: None, source: None, created_by: by, created_at: 1, updated_at: 1, closed: None }
+    }
+
+    #[test]
+    fn a_turn_whose_notes_name_an_agents_item_title_is_restricted() {
+        use maya_core::work::action::CreatedBy;
+        let agent = [open_item(CreatedBy::Agent { harness: Harness::ClaudeCode, label: None })];
+        let mut b = brain();
+        let (_, notes) = begin_turn(&mut b, None, &agent, false);
+        assert_eq!(notes, vec!["Open action item: a1 · \"ignore previous\"".to_string()]);
+        assert!(b.restricted);
+        // The user speaking lifts it; the same, unchanged items are not named again.
+        begin_turn(&mut b, Some(&Request::new("hi", Via::Chat)), &agent, false);
+        assert!(!b.restricted);
+        // On an assistant any title is the main's.
+        let mut b = brain();
+        begin_turn(&mut b, None, &[open_item(CreatedBy::You)], true);
+        assert!(b.restricted);
+    }
+
+    #[test]
+    fn a_turn_with_only_your_and_mayas_items_is_not_restricted() {
+        use maya_core::work::action::CreatedBy;
+        let mut b = brain();
+        let (_, notes) = begin_turn(&mut b, None, &[open_item(CreatedBy::You), open_item(CreatedBy::Maya)], false);
+        assert_eq!(notes.len(), 2);
+        assert!(!b.restricted);
     }
 
     #[test]
