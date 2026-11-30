@@ -351,7 +351,13 @@ state show, in the board's order.
     answer }`, answered by the main with what the Deployments tab's
     buttons do, with the same refusal when the environments changed;
   - **Review**: new `Request::Review { pr: ReviewPr }`; the main starts
-    the review as its Pull Requests tab does.
+    the review as its Pull Requests tab does. A desktop assistant starts
+    the review itself, from its own pull request list.
+- The main answers `Request::Action` and `Request::Deployment` from any
+  member of the group, as it does `RemoveMember`: a desktop assistant
+  does not mirror, and its agents' items must still reach the list.
+  `Request::Review` starts a session on the main, so it stays behind the
+  mirror switch.
 - The phone gets a My Work tab between Sessions and Chat
   (`mobile/web/index.html`), using the same `src/mywork.ts`. As on its
   Sessions tab, a strip of three column buttons (To do, Awaiting,
