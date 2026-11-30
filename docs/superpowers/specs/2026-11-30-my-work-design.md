@@ -17,28 +17,30 @@ it.
 
 - A new **My Work** tab, first in the tab row. Sessions stays the
   default tab.
-- The page has three sections, top to bottom:
-  1. **To do**, in four groups, each hidden when empty:
-     - **Action items**: a new kind of item, below.
-     - **Review requested**: PRs that ask for the user's review and that
-       the user has not reviewed yet (`reasons` has `review` and
-       `myReview` is null).
-     - **Your PRs, reviewed**: PRs assigned to the user that someone
-       approved or asked changes on (`reasons` has `assigned` and
-       `prReview` is `approved` or `changesRequested`).
-     - **Deployments**: the runs the Deployments tab lists as waiting for
-       the user (not the dismissed ones).
-  2. **Awaiting decision**: the board's Awaiting cards.
-  3. **Completed**: the board's Completed cards.
-- The user can add an action item from the page: a title, and optionally
-  a detail, a link and a folder.
-- Each action item and each "Your PRs, reviewed" row has one session
-  button, picked for the user:
-  - **Bring up** when its session is open on the board: opens the
-    session window (and focuses its terminal when it runs in one);
-  - **Resume** when its session is closed but resumable;
-  - **Start session** otherwise: the New session dialog, its folder and
-    prompt filled in.
+- The page is a board of three columns, like Sessions:
+  1. **To do** (half as wide again as the others): one to-do list. Every
+     item looks the same, with its type named on it:
+     - **Action item**: a new kind of item, below.
+     - **Review**: a PR that asks for the user's review and that the user
+       has not reviewed yet (`reasons` has `review` and `myReview` is
+       null).
+     - **Your PR · approved** / **Your PR · changes requested**: a PR
+       assigned to the user that someone approved or asked changes on
+       (`reasons` has `assigned` and `prReview` is `approved` or
+       `changesRequested`).
+     - **Deployment**: a run the Deployments tab lists as waiting for the
+       user (not a dismissed one).
+  2. **Awaiting decision**: the board's Awaiting cards, drawn by the
+     board's own card code.
+  3. **Completed**: the board's Completed cards, the same way.
+- Above the to-do list, a **Sessions** row with the Idle column's two
+  buttons: **+** (New session) and **Resume** (resume a past session).
+- The user can add an action item from the top of the list: a title, and
+  optionally a detail, a link and a folder.
+- An item linked to a session has an **Open session** button that opens
+  that session's window. An item with no session has none.
+- A done item stays in the list for a day, at the bottom, ticked, struck
+  through and faded; then it leaves the list. This holds for every type.
 - Action items are shared across the user's own Mayas (the main, its
   assistants, the phone). One list, kept on the main.
 - Agents add, list, edit, complete, reopen and delete action items
@@ -53,6 +55,7 @@ it.
   out later, but nothing here builds it.
 - A count on the tab.
 - Ticking off a PR or deployment row by hand: those follow the forge.
+- Grouping or filtering the to-do list by type.
 - Install buttons for Kiro, OpenCode, Grok and Antigravity. Settings
   shows their config snippet; buttons come later.
 - GitLab deployments (the Deployments tab does not cover them either).
@@ -140,7 +143,8 @@ pub struct Origin { pub pid: u32, pub cwd: String }
   Request::Action(op) }` and the main answers with the item or an error.
   When the main is unreachable, the op stays in the inbox folder (below)
   and is sent on reconnect, oldest first.
-- Reopen is the page's Undo and the way to recover a deleted item.
+- Reopen is what clicking a done item's tick sends, and the way to
+  recover a deleted item.
 
 ## The inbox
 
@@ -226,62 +230,110 @@ they cannot parse and say so.
 ## The My Work page
 
 `src/mywork.ts` renders, `src/mywork-model.ts` holds the pure parts
-(filters, the session action, ordering) for tests. The tab button goes
+(the filters, building one item list from the four sources, ordering,
+the 24-hour done window, `openSession`) for tests. The tab button goes
 first in `index.html`, with a `mywork` pane, added to `Tab` and `PANES`
 in `src/tabs.ts`. Repaints use `morph` from `src/morph.ts`.
 
+The mockups are in the
+[Maya My Work mockups](https://claude.ai/artifact/BwGf2s6hRPnz5fwB8D5XKv)
+artifact (desktop, phone, states, Settings).
+
+### The board
+
+Three columns in a grid, `1.5fr 1fr 1fr`, with the Sessions board's
+column styles (`.column`, `.column__head`, `.column__title`,
+`.column__count`): **To do** with a gold top border, **Awaiting
+decision** orange, **Completed** green. Each column scrolls on its own.
+
 ### To do
 
-- An **Add an action item** line on top: a title box; Enter adds.
-  **More** opens detail, link and a folder picker (the New session
-  dialog's folder list).
-- The four groups, in the order of the Goals, each with a heading and
-  hidden when empty. Inside a group, oldest first.
+From the top of the column down:
 
-| Group | Row | Buttons |
-|---|---|---|
-| Action items | checkbox, title, detail (first line), who added it and when, source label | the session action, Edit, Delete; the link opens in the browser |
-| Review requested | repo, PR ref, title, author, waiting since | **Review** (the Pull Requests tab's one-click review); open on the forge |
-| Your PRs, reviewed | review dot, reviewers, repo, PR ref, title | the session action; open on the forge |
-| Deployments | repo, environment, run title, waiting since | **Approve**, **Reject**, **Dismiss** (the Deployments tab's) |
+- A **Sessions** row: the Idle column's **+** and **Resume** buttons
+  (`.column__add`, the `resume` icon), doing what they do there.
+- The list, one panel (`.reviews__list`-like) of rows split by
+  hairlines:
+  - first an **Add an action item** row: a + mark and a title box (Enter
+    adds), and **More** (⋯) for detail, link and a folder picker (the
+    New session dialog's folder list);
+  - then the open items, newest first;
+  - then the items done in the last 24 hours, most recently done first.
 
-- Ticking an item closes it as done and shows **Undo** for 5 s (a
-  Reopen). Delete closes it as deleted, with the same Undo.
-- Edit opens the same fields as More, filled in.
-- A forge error shows inside its group, in the Pull Requests tab's
-  words. Deployments on a Maya that does not check them says so in its
-  group.
+Every item row has the same shape:
 
-### The session action
+- **The tick** on the left: a round box.
+  - An action item's is solid; clicking it closes the item as done.
+  - A PR or deployment row's is dashed and cannot be clicked: its title
+    says what ticks it ("Ticks itself when you submit your review", "…
+    when the PR is merged or closed", "… when the deployment is
+    answered").
+- **The title**, and under it a line: the type in its colour, then who
+  or where, then its age.
+  - Action item (gold): who added it (`<agent> in <session label>`,
+    Maya, or you), the link if any.
+  - Review (blue): `repo #n · author`.
+  - Your PR · approved / changes requested (with a green or red dot):
+    `repo #n · reviewers`.
+  - Deployment (purple): `repo · branch`, the environment in the title.
+- **The buttons** on the right, symbols with a `title` and an
+  `aria-label` (Maya's `iconButton`):
 
-`sessionAction(row, board, remembered) -> { kind: "bringUp", card } |
-{ kind: "resume", row } | { kind: "start", dir, prompt }`:
+| Type | Buttons |
+|---|---|
+| Action item | Open session (when linked), Edit (pencil) |
+| Review | Review (magnifier, gold: the Pull Requests tab's one-click review), open on the forge (its mark) |
+| Your PR | Open session (when a card's PR badge has the row's URL), open on the forge |
+| Deployment | Approve (check-circle, gold), Reject (x-circle, red), as the Deployments tab's |
 
-- An action item with `source.session`: **Bring up** if a card on the
-  board has that session id; else **Resume** if a "was running" row has
-  it, or the item has `source.dir`, `harness` and `session` (resume by
-  id, as Resume from history does); else **Start session**.
-- An action item without `source.session`: **Start session** in
-  `source.dir`, or with no folder picked when it has none.
-- A "Your PRs, reviewed" row: **Bring up** a card whose PR badge's URL is
-  the row's URL; else **Resume** a "was running" row whose PR is that
-  URL; else **Start session**.
-- Start's prompt: the item's title, detail and link, one per line; for a
-  PR row, `Address the review on <url>`. The New session dialog opens with
-  it filled in; the user starts it.
+- New icons: `edit` (a pencil) and `more` (⋯), added to
+  `src/assets/icons/` and `src/icons.ts`.
+- Delete for an action item is in the Edit form, not on the row.
+- A forge error shows as a line at the top of the list, in the Pull
+  Requests tab's words. A Maya that does not check deployments shows no
+  deployment rows and no error.
+
+### Done items
+
+- A done item stays at the bottom for 24 hours: a filled tick (gold for
+  an action item, grey for one that ticked itself), the title struck
+  through, the row faded, and "done \<age\> ago" in its line. A ticked
+  PR row says why ("you approved", "merged", "closed"); a deployment row
+  says "approved" or "rejected" when Maya answered it, else "answered".
+- Clicking a done action item's tick reopens it. A done PR or
+  deployment row cannot be clicked.
+- Action items: `closed.at` within 24 hours of now.
+- PR and deployment rows: the main remembers each row that left its list
+  as `{ kind, key, title, line, why, at }` in `recent`, kept 24 hours
+  in memory and in `actions.json` (`"recent": [...]`), and sends it in
+  `Down::Work`. `key` is the PR URL or the run id. A row that comes back
+  (a new review request on the same PR) is taken out of `recent`.
+
+### Open session
+
+`openSession(item, board, remembered)`:
+
+- An action item with `source.session`, or a Your PR row, whose session
+  is a card on the board: opens that card's session window, as a click
+  on the card does.
+- An action item whose session is closed: opens the session window on
+  its history (`CommandKind::History`), which shows the conversation and
+  a **Resume** button.
+- No session: no button.
 
 ### Awaiting decision and Completed
 
-One compact row per card, from the board the page already holds: label,
-project, the question's first line (Awaiting) or the last reply's first
-line (Completed), how long ago. A click opens the session window.
-Completed rows also have the card's Close button.
+The board's own cards: `renderCard` from `src/card.ts`, with the same
+click, option, Stop, terminal and close handling as the Sessions board
+(the handlers move to a helper both pages call). Only the cards in that
+state show, in the board's order.
 
 ## Assistants and the phone
 
 - `Down::Work { actions: Vec<ActionItem>, prs: Vec<ReviewPr>,
-  deployments: Vec<DeploymentRun>, errors: Vec<ForgeError>,
-  deployments_checked: bool }` goes from the main to every Maya whose
+  deployments: Vec<DeploymentRun>, recent: Vec<RecentDone>,
+  errors: Vec<ForgeError>, deployments_checked: bool }` goes from the
+  main to every Maya whose
   `hello` (or the phone's mirror request) carries the new
   `CAP_WORK = "work"`. `prs` and `deployments` are the main's lists with
   the To do filters applied. It is sent on connect and whenever its
@@ -291,17 +343,20 @@ Completed rows also have the card's Close button.
   and Completed use the board as today.
 - The buttons on an assistant and the phone:
   - action changes: `Request::Action(op)`;
-  - Start and Resume: the existing `CommandKind::Start` and
-    `CommandKind::Resume`;
-  - Bring up: the existing session window (on the phone, its session
-    pane);
-  - **Approve / Reject / Dismiss**: new `Request::Deployment { run_id,
-    repo, answer }`, answered by the main with what the Deployments tab's
+  - + and Resume: what the Idle column's buttons do there today
+    (`CommandKind::Start`, `CommandKind::Resume`);
+  - Open session: the existing session window (on the phone, its
+    session pane), or `CommandKind::History` for a closed one;
+  - **Approve / Reject**: new `Request::Deployment { run_id, repo,
+    answer }`, answered by the main with what the Deployments tab's
     buttons do, with the same refusal when the environments changed;
   - **Review**: new `Request::Review { pr: ReviewPr }`; the main starts
     the review as its Pull Requests tab does.
 - The phone gets a My Work tab between Sessions and Chat
-  (`mobile/web/index.html`), using the same `src/mywork.ts`.
+  (`mobile/web/index.html`), using the same `src/mywork.ts`. As on its
+  Sessions tab, a strip of three column buttons (To do, Awaiting,
+  Completed, each with its count and colour) shows one column at a
+  time. Rows put their buttons under the text, in 44 px squares.
 - An older peer sends no `CAP_WORK` and gets no `Down::Work`. An older
   main never sends it, and the page on an assistant says "Your main
   Maya is too old for My Work."
@@ -350,9 +405,15 @@ Rust:
 Web (vitest):
 
 - The two PR filters and the deployment filter.
-- `sessionAction` for every case above.
-- Add, tick with Undo, Edit, Delete.
-- Empty groups hidden; forge errors inside their group.
+- One list from four sources: newest first, done items after the open
+  ones, gone after 24 hours.
+- The tick: solid and clickable for action items, dashed and inert for
+  the rest; a done item's tick reopens it.
+- `openSession` for an open card, a closed session and none.
+- Add, Edit, Delete.
+- The Awaiting and Completed columns render the board's cards and their
+  buttons work.
+- A forge error line at the top of the list.
 - An assistant and the phone render the To do section from
   `Down::Work`; the old-main message.
 
@@ -360,7 +421,10 @@ By hand (in the release's hand-check memory):
 
 - A real Claude Code and a real Codex session add an item through MCP,
   on the main and on an assistant.
-- Bring up, Resume and Start from an item and from a reviewed PR.
+- Open session from an item with an open session, with a closed one,
+  and from a reviewed PR; + and Resume above the list.
+- A ticked item and a reviewed PR stay at the bottom for a day, then
+  leave.
 - The phone's buttons: tick, Approve, Review, Start.
 - The banner on the Mac when an agent adds an item.
 - Maya adds and ticks off an item by voice.
