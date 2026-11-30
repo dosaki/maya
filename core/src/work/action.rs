@@ -357,6 +357,9 @@ pub fn open_and_recently_done(file: &WorkFile, now: u64) -> Vec<ActionItem> {
 
 /// What an assistant's page and commands say when its main sent no `CAP_WORK`.
 pub const WORK_TOO_OLD: &str = "Your main Maya is too old for My Work.";
+/// What an assistant (a computer or the phone) shows while it is away
+/// from its main and has only the last list the main sent.
+pub const LAST_LIST: &str = "Not connected to the main Maya; this is the last list it sent.";
 /// What Approve or Reject says on an assistant its main does not let mirror.
 pub const ON_THE_MAIN: &str = "Answer it on the main.";
 

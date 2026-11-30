@@ -22,7 +22,8 @@ pub fn path(claude_dir: &Path) -> PathBuf {
 
 /// Reads the file. One that is read but does not parse is renamed to
 /// `<name>.bad` (or `.bad.1`, `.bad.2` … when one is kept already). One that
-/// cannot be read at all, or cannot be set aside, is left where it is.
+/// cannot be read at all, or cannot be set aside, or is of a newer version
+/// (whose fields this Maya would drop on saving), is left where it is.
 pub fn load(path: &Path) -> Loaded {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -30,6 +31,9 @@ pub fn load(path: &Path) -> Loaded {
         Err(e) => return Loaded::Unreadable(format!("{}: {e}", path.display())),
     };
     match serde_json::from_slice::<WorkFile>(&bytes) {
+        Ok(f) if f.version > VERSION => {
+            Loaded::Unreadable(format!("{} is from a newer Maya (version {}); update Maya", path.display(), f.version))
+        }
         Ok(f) => Loaded::Ok(f),
         Err(_) => set_aside(path),
     }
@@ -163,6 +167,19 @@ mod tests {
         let f = WorkFile { recent: vec![], ..WorkFile::default() };
         save(&p, &f).unwrap();
         assert_eq!(read_only(&p), Ok(f));
+    }
+
+    #[test]
+    fn a_newer_file_is_left_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let p = path(t.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let newer = r#"{"version":2,"items":[],"future":true}"#;
+        std::fs::write(&p, newer).unwrap();
+        let Loaded::Unreadable(why) = load(&p) else { panic!("expected Unreadable") };
+        assert!(why.contains("newer"), "{why}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), newer, "untouched");
+        assert!(!p.with_file_name("actions.json.bad").exists(), "not set aside");
     }
 
     #[cfg(unix)]

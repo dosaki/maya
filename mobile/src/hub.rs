@@ -20,7 +20,7 @@ use maya_core::reviews::ReviewPr;
 use maya_core::store::now_ms;
 use maya_core::transcript::{Turn, TurnKind};
 use maya_core::config::GitProvider;
-use maya_core::work::action::{self, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, ON_THE_MAIN, WORK_TOO_OLD};
+use maya_core::work::action::{self, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD};
 use maya_core::work::WorkSnapshot;
 use serde::Serialize;
 use serde_json::Value;
@@ -128,6 +128,7 @@ pub struct WorkView {
     pub role: &'static str,
     /// The main lets this phone mirror, which answering a deployment needs.
     pub can_answer_deployments: bool,
+    /// The link is down and the list is the last one the main sent.
     pub notice: Option<String>,
 }
 
@@ -140,8 +141,10 @@ struct WorkHeld {
     /// The items seen on this connection; `None` until its first list,
     /// which seeds it, so what already waits is not announced.
     seen: Option<HashSet<String>>,
-    /// `(main_too_old, can_answer_deployments)` as the page last got them.
-    shown: Option<(bool, bool)>,
+    /// The main sent a list since this link began: `snapshot` is its.
+    has_list: bool,
+    /// `(main_too_old, can_answer_deployments, notice)` as the page last got them.
+    shown: Option<(bool, bool, Option<String>)>,
 }
 
 
@@ -528,32 +531,43 @@ impl Hub {
 
     /// `(main_too_old, can_answer_deployments)` now. Takes `link`, then `work`, each alone.
     fn work_flags(&self) -> (bool, bool) {
+        let (too_old, mirror, _) = self.work_state();
+        (too_old, mirror)
+    }
+
+    /// `(main_too_old, can_answer_deployments, notice)` now: the notice
+    /// while the link is down and the main's last list is shown. Takes
+    /// `link`, then `work`, each alone.
+    fn work_state(&self) -> (bool, bool, Option<String>) {
         let (connected, mirror) = {
             let l = self.link.lock().unwrap();
             (l.connected, l.mirror == Some(MirrorAccess::Allowed))
         };
-        (connected && self.work.lock().unwrap().main_work == Some(false), mirror)
+        let w = self.work.lock().unwrap();
+        let notice = (!connected && w.has_list).then(|| LAST_LIST.to_string());
+        (connected && w.main_work == Some(false), mirror, notice)
     }
 
     /// My Work as the page shows it.
     pub fn work_view(&self) -> WorkView {
-        let (main_too_old, can_answer_deployments) = self.work_flags();
+        let (main_too_old, can_answer_deployments, notice) = self.work_state();
         let snapshot = self.work.lock().unwrap().snapshot.clone();
-        WorkView { snapshot, main_too_old, role: "assistant", can_answer_deployments, notice: None }
+        WorkView { snapshot, main_too_old, role: "assistant", can_answer_deployments, notice }
     }
 
     /// Tells the page My Work.
     fn show_work(&self) {
         let view = self.work_view();
-        self.work.lock().unwrap().shown = Some((view.main_too_old, view.can_answer_deployments));
+        self.work.lock().unwrap().shown = Some((view.main_too_old, view.can_answer_deployments, view.notice.clone()));
         self.sink.work(&view);
     }
 
     /// Tells the page My Work when a change of the link moved what it says
-    /// about the main; the list itself comes with `take_work`.
+    /// about the main (a link that goes down or comes back included); the
+    /// list itself comes with `take_work`.
     fn work_flags_moved(&self) {
-        let flags = Some(self.work_flags());
-        if self.work.lock().unwrap().shown != flags {
+        let state = Some(self.work_state());
+        if self.work.lock().unwrap().shown != state {
             self.show_work();
         }
     }
@@ -577,6 +591,7 @@ impl Hub {
                 vec![]
             };
             w.snapshot = snap;
+            w.has_list = true;
             fresh
         };
         self.announce_work(&fresh);
@@ -1648,6 +1663,22 @@ mod tests {
         hub.start_client();
         assert!(hub.work_view().snapshot.actions.is_empty());
         hub.stop_client();
+    }
+
+    #[test]
+    fn a_lost_link_shows_the_last_list_with_a_notice_and_tells_the_page() {
+        let (hub, _, page, notify) = work_hub(true);
+        notify.disconnected("Lost the connection to the main Maya.");
+        assert_eq!(hub.work_view().notice, None, "no list yet: nothing to call the last");
+        notify.connected("desk");
+        let snap = snapshot(vec![work_item("a", serde_json::json!({"kind": "you"}))]);
+        notify.work(snap.clone());
+        assert_eq!(hub.work_view().notice, None);
+        notify.disconnected("Lost the connection to the main Maya.");
+        let told = page.0.lock().unwrap().last().cloned().expect("the page is told");
+        assert_eq!((told.snapshot, told.notice.as_deref()), (snap, Some(LAST_LIST)));
+        notify.connected("desk");
+        assert_eq!(page.0.lock().unwrap().last().unwrap().notice, None, "back: the notice goes");
     }
 
     #[test]

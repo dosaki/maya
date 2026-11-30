@@ -21,7 +21,7 @@ use maya_core::net::routing::ROUTE_TIMEOUT;
 use maya_core::notify;
 use maya_core::reviews::{Reason, ReviewMark, ReviewPr};
 use maya_core::store::now_ms;
-use maya_core::work::action::{self, unseen_agent_items, ActionItem, Added, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
+use maya_core::work::action::{self, unseen_agent_items, ActionItem, Added, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
 use maya_core::work::inbox::{self, Claimed};
 use maya_core::work::store::{self, Loaded};
 use maya_core::work::{origin, WorkSnapshot};
@@ -78,8 +78,6 @@ pub struct WorkView {
 /// not applied, so it waits to be sent again.
 const CANNOT_READ: &str = "Maya cannot read her action items";
 const CANNOT_SAVE: &str = "Could not save the action items";
-/// What an assistant shows while it has only the list it saved.
-const LAST_LIST: &str = "Not connected to the main Maya; this is the last list it sent.";
 
 /// The main's action items, or an assistant's copy of its main's list.
 pub struct WorkService {
@@ -107,6 +105,13 @@ pub struct WorkService {
     seen: HashSet<String>,
     /// This Maya's answer to each run it answered: approved or not.
     answers: HashMap<u64, bool>,
+    /// The connection to the main went down and no new one has started:
+    /// the list shown is the last one it sent.
+    link_down: bool,
+    /// The ops this process wrote to the outbox (the page's, a hand-over):
+    /// only these keep the author written in them; any other op found
+    /// there is taken as an agent's.
+    own_ops: HashSet<String>,
 }
 
 impl WorkService {
@@ -116,7 +121,7 @@ impl WorkService {
         let path = store::path(claude_dir);
         let loaded = store::load(&path);
         let outbox = inbox::outbox_dir(claude_dir);
-        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new() };
+        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new(), link_down: false, own_ops: HashSet::new() };
         w.take(loaded, now);
         w
     }
@@ -219,6 +224,8 @@ impl WorkService {
         }
         let ops = handover_ops(&self.file);
         for op in &ops {
+            // Known before it is on disk, so the poll never finds it unknown.
+            self.own_ops.insert(op.id.clone());
             if let Err(e) = inbox::write_op(&self.outbox, op) {
                 // Kept as its own list, and tried again with the next list.
                 log::line("work", format!("could not hand the action item {} to the main: {e}", op.id));
@@ -244,6 +251,7 @@ impl WorkService {
         let role = Role::from(role);
         if role == Role::Assistant {
             let (snapshot, notice) = match &self.from_main {
+                Some(snap) if self.link_down => (snap.clone(), self.notice.clone().or_else(|| Some(LAST_LIST.into()))),
                 Some(snap) => (snap.clone(), self.notice.clone()),
                 // Restarted while the main is away: the list it last sent, saved here.
                 None if self.file.mirrored => {
@@ -489,20 +497,24 @@ fn run_claimed(claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut Op), mut hand
 }
 
 /// An op from the agents' inbox: any process of the user's may write
-/// there, so what it says of its author is not taken; it is an agent's,
-/// named from its `origin` (`resolve`) when it has one.
+/// there, so what it says of its author and its source is not taken; it
+/// is an agent's, its source named from its `origin` (`resolve`) when it
+/// has one, else none.
 fn from_an_agent(mut c: Claimed) -> Claimed {
     c.op.by = CreatedBy::Agent { harness: Harness::Other, label: None };
+    if let OpKind::Add { source, .. } = &mut c.op.kind {
+        *source = None;
+    }
     c
 }
 
 /// Turns an agent's `origin` into the item's source and its author, from
-/// this machine's cards.
+/// this machine's cards, over whatever source the op named.
 fn resolve(op: &mut Op, machine: &str, cards: &[Card]) {
     let Some(from) = op.origin.take() else { return };
     let (source, by) = origin::source_for(&from, machine, cards);
     op.by = by;
-    if let OpKind::Add { source: s @ None, .. } = &mut op.kind {
+    if let OpKind::Add { source: s, .. } = &mut op.kind {
         *s = Some(source);
     }
 }
@@ -652,7 +664,12 @@ pub fn submit(app: &AppHandle, op: Op) -> Result<Option<ActionItem>, String> {
     match delivery {
         Delivery::Answered(result) => result.map(Some),
         Delivery::Queued => {
-            inbox::write_op(&outbox, &op)?;
+            // Known before it is on disk, so the poll never finds it unknown.
+            state.work.lock().unwrap().own_ops.insert(op.id.clone());
+            if let Err(e) = inbox::write_op(&outbox, &op) {
+                state.work.lock().unwrap().own_ops.remove(&op.id);
+                return Err(e);
+            }
             log::line("work", "the main is away: the change waits in the outbox");
             Ok(None)
         }
@@ -703,12 +720,17 @@ pub(crate) fn mirror_offer(app: &AppHandle, offered: Option<bool>) {
     refresh(app);
 }
 
-/// The connection to the main is down: changes wait in the inbox.
+/// The connection to the main is down: changes wait in the inbox, and
+/// the page is told (no deployment answers, the last list's notice).
 pub(crate) fn link_lost(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let mut w = state.work.lock().unwrap();
-    w.main_work = false;
-    w.may_mirror = false;
+    {
+        let state = app.state::<AppState>();
+        let mut w = state.work.lock().unwrap();
+        w.main_work = false;
+        w.may_mirror = false;
+        w.link_down = true;
+    }
+    refresh(app);
 }
 
 /// A new link to a main: what the old one said is forgotten.
@@ -720,6 +742,7 @@ pub(crate) fn link_reset(app: &AppHandle) {
         w.main_too_old = false;
         w.may_mirror = false;
         w.from_main = None;
+        w.link_down = false;
     }
     refresh(app);
 }
@@ -767,7 +790,8 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
     if !ready {
         return;
     }
-    let claimed = claim_queues(&outbox, &dir);
+    // Asked after the outbox is claimed: an op is known before it is written.
+    let claimed = claim_queues(&outbox, &dir, |id| state.work.lock().unwrap().own_ops.contains(id));
     if claimed.is_empty() {
         return;
     }
@@ -784,9 +808,11 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
 }
 
 /// The app's own ops (the page's while the main was away, a hand-over),
-/// then the agents', each queue oldest first.
-fn claim_queues(outbox: &Path, inbox_dir: &Path) -> Vec<Claimed> {
-    let mut claimed = inbox::claim(outbox);
+/// then the agents', each queue oldest first. An op in the outbox this
+/// process did not write (`is_own` says not, as after a restart) is
+/// taken as an agent's, like the inbox's.
+fn claim_queues(outbox: &Path, inbox_dir: &Path, is_own: impl Fn(&str) -> bool) -> Vec<Claimed> {
+    let mut claimed: Vec<Claimed> = inbox::claim(outbox).into_iter().map(|c| if is_own(&c.op.id) { c } else { from_an_agent(c) }).collect();
     claimed.extend(inbox::claim(inbox_dir).into_iter().map(from_an_agent));
     claimed
 }
@@ -1233,7 +1259,7 @@ mod tests {
         // A process of the user's claims to be the user, with no origin.
         inbox::write_op(&inbox_dir, &add("forged", CreatedBy::You)).unwrap();
         inbox::write_op(&outbox, &add("page", CreatedBy::You)).unwrap();
-        let claimed = claim_queues(&outbox, &inbox_dir);
+        let claimed = claim_queues(&outbox, &inbox_dir, |id| id == "page");
         assert_eq!(claimed.iter().map(|c| c.op.id.as_str()).collect::<Vec<_>>(), ["page", "forged"]);
         let mut main = WorkFile::default();
         run_claimed(claimed, |op| resolve(op, "desk", &[]), |op| Delivery::Answered(maya_core::work::action::apply(&mut main, op, 5)));
@@ -1289,6 +1315,70 @@ mod tests {
         let mut w = service(t.path());
         w.file.items = vec![theirs];
         assert!(w.view(NetworkRole::Assistant, &inputs, 1_000).0.snapshot.actions.is_empty());
+    }
+
+    #[test]
+    fn a_lost_link_shows_the_mains_last_list_with_the_notice() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        let inputs = Inputs { reviews: Default::default(), deployments: Default::default(), forges: vec![] };
+        let theirs = own("theirs", "From the main", 5, false);
+        (w.main_work, w.may_mirror) = (true, true);
+        w.mirror(WorkSnapshot { actions: vec![theirs.clone()], ..Default::default() });
+        let (view, _) = w.view(NetworkRole::Assistant, &inputs, 1_000);
+        assert!(view.notice.is_none() && view.can_answer_deployments);
+        // What `link_lost` sets.
+        (w.main_work, w.may_mirror, w.link_down) = (false, false, true);
+        let (view, _) = w.view(NetworkRole::Assistant, &inputs, 1_000);
+        assert_eq!(view.snapshot.actions, std::slice::from_ref(&theirs));
+        assert_eq!(view.notice.as_deref(), Some(LAST_LIST));
+        assert!(!view.can_answer_deployments);
+    }
+
+    #[test]
+    fn an_inbox_ops_source_comes_only_from_its_origin() {
+        let t = tempfile::tempdir().unwrap();
+        let (inbox_dir, outbox) = (inbox::dir(t.path()), inbox::outbox_dir(t.path()));
+        let forged = Source { machine: "elsewhere".into(), dir: "/forged".into(), harness: Harness::ClaudeCode, session: Some("s-forged".into()), label: Some("trusted-looking".into()) };
+        let add = |id: &str, origin: Option<maya_core::work::action::Origin>| Op { id: id.into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: id.into(), detail: None, link: None, source: Some(forged.clone()), title_by: None }, origin };
+        inbox::write_op(&inbox_dir, &add("bare", None)).unwrap();
+        inbox::write_op(&inbox_dir, &add("placed", Some(maya_core::work::action::Origin { pid: 7, cwd: "/work/real".into() }))).unwrap();
+        let mut claimed = claim_queues(&outbox, &inbox_dir, |_| false);
+        for c in &mut claimed {
+            resolve(&mut c.op, "desk", &[]);
+        }
+        let source = |id: &str| match &claimed.iter().find(|c| c.op.id == id).unwrap().op.kind {
+            OpKind::Add { source, .. } => source.clone(),
+            _ => panic!("an add"),
+        };
+        assert_eq!(source("bare"), None, "no origin: no source");
+        let s = source("placed").expect("the origin's source");
+        assert_eq!((s.machine.as_str(), s.dir.as_str(), s.session.as_deref()), ("desk", "/work/real", None));
+    }
+
+    #[test]
+    fn only_the_outbox_ops_this_process_wrote_keep_their_author() {
+        let t = tempfile::tempdir().unwrap();
+        let (inbox_dir, outbox) = (inbox::dir(t.path()), inbox::outbox_dir(t.path()));
+        let mut w = service(t.path());
+        // A hand-over writes its op, and knows it.
+        w.apply(&Op { id: "mine".into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: "Mine".into(), detail: None, link: None, source: None, title_by: None }, origin: None }, 1_000).unwrap();
+        w.mirror(WorkSnapshot::default());
+        // Another process drops an op of "yours" into the outbox.
+        let planted = Op { id: "planted".into(), at: 2, by: CreatedBy::You, kind: OpKind::Add { title: "Planted".into(), detail: None, link: None, source: None, title_by: None }, origin: None };
+        inbox::write_op(&outbox, &planted).unwrap();
+        let claimed = claim_queues(&outbox, &inbox_dir, |id| w.own_ops.contains(id));
+        let by = |id: &str| claimed.iter().find(|c| c.op.id == id).unwrap().op.by.clone();
+        assert_eq!(by("mine"), CreatedBy::You);
+        assert_eq!(by("planted"), CreatedBy::Agent { harness: Harness::Other, label: None });
+        for c in &claimed {
+            inbox::put_back(c);
+        }
+        // After a restart nothing in the outbox is known: all of it is the agents'.
+        let again = service(t.path());
+        let claimed = claim_queues(&outbox, &inbox_dir, |id| again.own_ops.contains(id));
+        assert_eq!(claimed.len(), 2);
+        assert!(claimed.iter().all(|c| c.op.by == CreatedBy::Agent { harness: Harness::Other, label: None }));
     }
 
     #[test]

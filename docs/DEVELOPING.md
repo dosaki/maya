@@ -229,9 +229,11 @@ copy is in `mobile/`.
   (`DONE_SHOWN_MS`). `recent` keeps the marks of recently done PRs and
   deployments for the same 24 hours, so a PR that was handled does not
   come back as new. A file that does not parse is set aside as `.bad`
-  and never overwritten; a read error is an error, not corruption. A
-  reader beside the app (`maya-hook`) uses `store::read_only`, which
-  never moves the file and refuses one of a newer version.
+  and never overwritten; a read error is an error, not corruption, and so
+  is a file of a newer version: it stays where it is, unchanged, and
+  nothing is saved over it until it can be read. A reader beside the app
+  (`maya-hook`) uses `store::read_only`, which never moves the file and
+  refuses one of a newer version.
 - **The inbox.** An agent never writes `actions.json`. It writes one
   operation per file into `<claude dir>/maya/actions/inbox/`: `<id>.json`.
   Maya claims a file by renaming it to `<id>.claimed`, applies it and
@@ -239,16 +241,24 @@ copy is in `mobile/`.
   claim. A file that is not a good operation goes to `rejected/` with a
   `.result` that says why. An operation is idempotent by its id: Add
   uses the op id as the item id, so a re-delivery finds the same item.
-  Whatever a file in the inbox says of its author, Maya takes it as an
-  agent's (named from its `origin`), since any process of the user's can
-  write there. The app's own queue (the page's changes while the main is
-  away, the hand-over of a joining Maya's items) is a sibling folder,
+  Whatever a file in the inbox says of its author and its source, Maya
+  takes it as an agent's, its source named only from its `origin` (none
+  without one), since any process of the user's can write there. The
+  app's own queue (the page's changes while the main is away, the
+  hand-over of a joining Maya's items) is a sibling folder,
   `actions/outbox/`; each second's tick sends the outbox first, then the
-  inbox, each oldest first. On an assistant the operations wait until
+  inbox, each oldest first. Only the outbox ops this process wrote keep
+  the author written in them (their ids are kept in memory); any other
+  op found there, as all of them after a restart, is taken as an
+  agent's. This guards the queues only: a process running as the user
+  can still edit `actions.json` itself, and no check on the file
+  prevents that. On an assistant the operations wait until
   the main lists `CAP_WORK`; then they go up as `Request::Action`, and
   the main holds them to the inbox's checks (`inbox::check`). A main
   that cannot read or save its list answers with an error the assistant
-  treats as "not yet": the op is sent again.
+  treats as "not yet": the op is sent again. While the link is down, an
+  assistant and the phone show the main's last list with the notice
+  `action::LAST_LIST`, and the deployment buttons are disabled.
 - **`maya-hook mcp`.** An MCP server over stdio (`hook/src/mcp.rs`) with
   six tools: `add_action_item`, `update_action_item`,
   `complete_action_item`, `reopen_action_item`, `delete_action_item` and
@@ -280,7 +290,10 @@ copy is in `mobile/`.
   title; or any item on an assistant, whose list is the main's) is a
   restricted turn (`core/src/brain/notes.rs`), and titles show quoted, on
   one line. So does `todo_done`'s note, unless the validated action
-  carries `trustedTitle`.
+  carries `trustedTitle`. Whether a `todo_list` answer is untrusted is
+  decided when it runs, from the items it rendered: the run marks its
+  action (`brain_route::run_todo_list`, `listedUntrusted`), and the
+  batch is restricted on that mark, not on the list as it is later.
 - **The banner.** The main raises "an agent added an item" under the same
   switches as the session banners (quiet, Focus, mute); an assistant
   raises none, and the phone raises its own on `Down::Work`. Several new
