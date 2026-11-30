@@ -73,7 +73,7 @@ mod tests {
         let p = path(t.path());
         assert!(p.ends_with(std::path::Path::new("maya").join("actions.json")));
         assert!(matches!(load(&p), Loaded::Fresh(f) if f.items.is_empty() && f.version == 1));
-        let mut f = WorkFile { version: 1, items: vec![], applied: vec![], recent: vec![] };
+        let mut f = WorkFile::default();
         let op = Op {
             id: "o1".into(),
             at: 1,

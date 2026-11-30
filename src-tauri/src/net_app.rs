@@ -195,6 +195,13 @@ impl ClientNotify for TauriClientNotify {
         caps_list()
     }
 
+    /// A main that lets this Maya mirror lets it answer deployments through it.
+    fn mirror_offer(&self, offered: Option<bool>) {
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::work_app::mirror_offer(&self.app, offered);
+        }
+    }
+
     /// Changes to the action items go up only to a main that keeps them.
     fn main_caps(&self, caps: &[String]) {
         if !self.stop.load(Ordering::SeqCst) {

@@ -231,7 +231,8 @@ pub enum Request {
     /// A change to the main's action items, from any member.
     Action(crate::work::action::Op),
     /// Approves (or rejects) a run waiting for the environments with these
-    /// ids, from any member; refused when the run now waits for others.
+    /// ids, from a Maya the main lets mirror; refused when the run now
+    /// waits for others.
     Deployment { run_id: u64, repo: String, environment_ids: Vec<u64>, approve: bool },
     /// Starts a review of the pull request on the main (a mirroring Maya only).
     Review { pr: crate::reviews::ReviewPr },

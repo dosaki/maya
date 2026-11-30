@@ -343,6 +343,7 @@ mod tests {
             items: vec![item("a", "open one", None), item("b", "closed now", closed(now)), item("c", "closed long ago", closed(now - 8 * 86_400_000))],
             applied: vec![],
             recent: vec![],
+            mirrored: false,
         };
         store::save(&store::path(t.path()), &file).unwrap();
         let r = run(&e, &[call(1, "list_action_items", json!({})), call(2, "list_action_items", json!({"include_closed":true}))]);

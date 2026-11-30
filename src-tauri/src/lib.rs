@@ -1299,6 +1299,8 @@ fn stop_main(app: &AppHandle) {
 
 /// Starts the assistant's client with the stored link, replacing any running one.
 fn start_assistant(app: &AppHandle) {
+    // Before the client starts: what an early `welcome` says must stay.
+    work_app::link_reset(app);
     let handle = net_app::start(app.clone());
     let displaced = {
         let state = app.state::<AppState>();
@@ -1309,7 +1311,6 @@ fn start_assistant(app: &AppHandle) {
     if let Some(old) = displaced {
         old.stop();
     }
-    work_app::link_reset(app);
     let _ = app.emit("network", network_status_of(&app.state::<AppState>()));
 }
 

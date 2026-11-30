@@ -1644,10 +1644,11 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             };
             send_down(ch, &down)?;
         }
-        // Any member may change the action items or answer a deployment,
-        // mirroring or not: a desktop assistant does not mirror, and its
-        // agents' items must still reach the list. Also before the gate.
-        Up::Request { id, request: request @ (Request::Action(_) | Request::Deployment { .. }), .. } => {
+        // Any member may change the action items, mirroring or not: a
+        // desktop assistant does not mirror, and its agents' items must
+        // still reach the list. Also before the gate. Answering a deployment
+        // acts on GitHub as the main's user, so it stays behind the gate.
+        Up::Request { id, request: request @ Request::Action(_), .. } => {
             let tx = {
                 let mut s = lock(&ctx.shared);
                 s.touch(&link.id);
@@ -5151,23 +5152,41 @@ mod tests {
     }
 
     #[test]
-    fn an_assistant_without_mirror_may_send_actions_and_deployments() {
+    fn an_assistant_without_mirror_may_send_actions_only() {
         let counter = Arc::new(Counter::default());
         let (handle, port) = test_server_with(counter.clone());
         let (mut ch, _, _, offer) = pair_client_caps(&handle, port, "laptop", &[CAP_WORK]);
         assert_eq!(offer, None, "it did not ask to mirror");
-        let deploy = Request::Deployment { run_id: 99, repo: "Org/bedrock".into(), environment_ids: vec![11], approve: true };
         send(&mut ch, &Up::Request { id: 1, machine: None, request: Request::Action(close_op("op1")) });
         assert!(matches!(recv(&mut ch), Down::Response { id: 1, ok: true, .. }));
-        send(&mut ch, &Up::Request { id: 2, machine: None, request: deploy.clone() });
-        assert!(matches!(recv(&mut ch), Down::Response { id: 2, ok: true, .. }));
+        // Answering a deployment, or starting a review, needs the mirror switch.
+        let deploy = Request::Deployment { run_id: 99, repo: "Org/bedrock".into(), environment_ids: vec![11], approve: true };
+        for (id, request) in [(2, deploy), (3, Request::Review { pr: crate::work::testing::pr(451) })] {
+            send(&mut ch, &Up::Request { id, machine: None, request });
+            let Down::Response { id: got, ok: false, error: Some(e), .. } = recv(&mut ch) else { panic!("expected a refusal") };
+            assert_eq!(got, id);
+            assert!(e.ends_with("has not allowed this Maya to control its sessions."), "{e}");
+        }
         let asked: Vec<Request> = counter.requests.lock().unwrap().iter().map(|(_, r)| r.clone()).collect();
-        assert_eq!(asked, [Request::Action(close_op("op1")), deploy]);
-        // A review starts a session on the main: that needs the mirror switch.
-        send(&mut ch, &Up::Request { id: 3, machine: None, request: Request::Review { pr: crate::work::testing::pr(451) } });
-        let Down::Response { id: 3, ok: false, error: Some(e), .. } = recv(&mut ch) else { panic!("expected a refusal") };
-        assert!(e.ends_with("has not allowed this Maya to control its sessions."), "{e}");
-        assert_eq!(counter.requests.lock().unwrap().len(), 2);
+        assert_eq!(asked, [Request::Action(close_op("op1"))]);
+        handle.stop();
+    }
+
+    #[test]
+    fn a_mirroring_phones_deployment_answer_is_answered() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_WORK]);
+        let deploy = Request::Deployment { run_id: 99, repo: "Org/bedrock".into(), environment_ids: vec![11], approve: false };
+        send(&mut phone, &Up::Request { id: 1, machine: None, request: deploy.clone() });
+        let resp = loop {
+            match recv(&mut phone) {
+                r @ Down::Response { .. } => break r,
+                _ => continue,
+            }
+        };
+        assert!(matches!(resp, Down::Response { id: 1, ok: true, .. }), "{resp:?}");
+        assert_eq!(counter.requests.lock().unwrap().iter().map(|(_, r)| r.clone()).collect::<Vec<_>>(), [deploy]);
         handle.stop();
     }
 

@@ -38,6 +38,7 @@ const POLL: Duration = Duration::from_secs(5);
 /// How often old results are tidied and closed items forgotten.
 const TIDY_EVERY: Duration = Duration::from_secs(3600);
 const TOO_OLD: &str = "Your main Maya is too old for My Work.";
+const ON_THE_MAIN: &str = "Answer it on the main.";
 
 /// Which Maya the page is on: it decides where the To do list comes from.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +67,9 @@ pub struct WorkView {
     /// This assistant's main sent no `CAP_WORK`: it keeps no list.
     pub main_too_old: bool,
     pub role: Role,
+    /// Approve and Reject can be used here: on a main or a standalone
+    /// Maya, and on an assistant its main lets mirror.
+    pub can_answer_deployments: bool,
     /// Why the list started empty (the file was kept aside) or cannot be
     /// changed (it cannot be read); none when all is well.
     pub notice: Option<String>,
@@ -74,6 +78,8 @@ pub struct WorkView {
 /// The main's action items, or an assistant's copy of its main's list.
 pub struct WorkService {
     path: PathBuf,
+    /// The inbox folder, where a joining Maya hands its own items over.
+    inbox: PathBuf,
     file: WorkFile,
     /// Why `actions.json` cannot be read: while set nothing is changed or
     /// saved over it, and the inbox waits.
@@ -88,6 +94,9 @@ pub struct WorkService {
     main_work: bool,
     /// The main connected without `CAP_WORK`.
     main_too_old: bool,
+    /// The main lets this assistant mirror (its `welcome` said so), which
+    /// answering a deployment needs.
+    may_mirror: bool,
     /// The items seen so far, so an agent's item is announced once.
     seen: HashSet<String>,
     /// This Maya's answer to each run it answered: approved or not.
@@ -100,7 +109,8 @@ impl WorkService {
     pub fn load(claude_dir: &Path, now: u64) -> WorkService {
         let path = store::path(claude_dir);
         let loaded = store::load(&path);
-        let mut w = WorkService { path, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, seen: HashSet::new(), answers: HashMap::new() };
+        let inbox = inbox::dir(claude_dir);
+        let mut w = WorkService { path, inbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new() };
         w.take(loaded, now);
         w
     }
@@ -156,6 +166,8 @@ impl WorkService {
         }
         let mut next = self.file.clone();
         let item = action::apply(&mut next, op, now)?;
+        // Changed here, it is this Maya's own list.
+        next.mirrored = false;
         action::purge(&mut next, now);
         store::save(&self.path, &next).map_err(|e| format!("Could not save the action items: {e}"))?;
         self.file = next;
@@ -175,15 +187,33 @@ impl WorkService {
     }
 
     /// Keeps the main's `Down::Work`, and writes its items here as well so
-    /// `maya-hook mcp` can list them on this machine.
+    /// `maya-hook mcp` can list them on this machine. A list of this
+    /// Maya's own (it was a main or on its own) is handed over first: each
+    /// open item goes into the inbox as an `Add` with the item's id, for
+    /// the poll to send up in order; only then is the main's list taken.
     fn mirror(&mut self, snap: WorkSnapshot) {
         self.seen.extend(snap.actions.iter().map(|i| i.id.clone()));
-        if self.unreadable.is_none() && (self.file.items != snap.actions || self.file.recent != snap.recent) {
-            self.file.items = snap.actions.clone();
-            self.file.recent = snap.recent.clone();
+        self.from_main = Some(snap.clone());
+        if self.unreadable.is_some() {
+            return;
+        }
+        let ops = handover_ops(&self.file);
+        for op in &ops {
+            if let Err(e) = inbox::write_op(&self.inbox, op) {
+                // Kept as its own list, and tried again with the next list.
+                log::line("work", format!("could not hand the action item {} to the main: {e}", op.id));
+                return;
+            }
+        }
+        if !ops.is_empty() {
+            log::line("work", format!("handing {} action items of this Maya's own to the main", ops.len()));
+        }
+        if !self.file.mirrored || self.file.items != snap.actions || self.file.recent != snap.recent {
+            self.file.items = snap.actions;
+            self.file.recent = snap.recent;
+            self.file.mirrored = true;
             self.save();
         }
-        self.from_main = Some(snap);
     }
 
     /// The page's view as `role` sees it, and the agents' items not seen
@@ -194,7 +224,12 @@ impl WorkService {
         let role = Role::from(role);
         if role == Role::Assistant {
             let snapshot = self.from_main.clone().unwrap_or_default();
-            return (WorkView { snapshot, main_too_old: self.main_too_old, role, notice: self.notice.clone() }, vec![]);
+            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice: self.notice.clone() }, vec![]);
+        }
+        // A list kept as an assistant is this Maya's own once it is the main.
+        if self.file.mirrored && self.unreadable.is_none() {
+            self.file.mirrored = false;
+            self.save();
         }
         let mut snap = build(&self.file, &inputs.reviews, &inputs.deployments, now);
         if let Some(last) = &self.last {
@@ -212,7 +247,7 @@ impl WorkService {
         snap.recent = self.file.recent.clone();
         let fresh = unseen_agent_items(&mut self.seen, &snap.actions);
         self.last = Some(snap.clone());
-        (WorkView { snapshot: snap, main_too_old: false, role, notice: self.notice.clone() }, fresh)
+        (WorkView { snapshot: snap, main_too_old: false, role, can_answer_deployments: true, notice: self.notice.clone() }, fresh)
     }
 }
 
@@ -222,6 +257,37 @@ struct Inputs {
     deployments: DeploymentState,
     /// The forges switched on.
     forges: Vec<GitProvider>,
+}
+
+/// The ops that hand a Maya's own list to its first main: an `Add` per open
+/// item, oldest first, with the item's id as the op id (the main finds an
+/// item it already has by that id) and the item's author and source. None
+/// for a list that is already a main's copy.
+fn handover_ops(file: &WorkFile) -> Vec<Op> {
+    if file.mirrored {
+        return vec![];
+    }
+    let mut open: Vec<&ActionItem> = file.items.iter().filter(|i| i.closed.is_none()).collect();
+    open.sort_by_key(|i| i.created_at);
+    open.into_iter()
+        .map(|i| Op {
+            id: i.id.clone(),
+            at: i.created_at,
+            by: i.created_by.clone(),
+            kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone() },
+            origin: None,
+        })
+        .collect()
+}
+
+/// Ops wait in the inbox, or are being sent from it: a new one goes behind them.
+fn inbox_busy(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        e.file_type().is_ok_and(|t| t.is_file()) && (name.ends_with(".json") || name.ends_with(".claimed"))
+    })
 }
 
 /// The pull requests To do shows: the ones asking for the user's review
@@ -507,10 +573,13 @@ pub fn submit(app: &AppHandle, op: Op) -> Result<Option<ActionItem>, String> {
     if role_of(&state) != NetworkRole::Assistant {
         return apply_here(app, &op).map(Some);
     }
-    match send_up(app, &op) {
+    let dir = inbox_dir(&state);
+    // Behind the ops already waiting, so it cannot overtake them.
+    let delivery = if inbox_busy(&dir) { Delivery::Queued } else { send_up(app, &op) };
+    match delivery {
         Delivery::Answered(result) => result.map(Some),
         Delivery::Queued => {
-            inbox::write_op(&inbox_dir(&state), &op)?;
+            inbox::write_op(&dir, &op)?;
             log::line("work", "the main is away: the change waits in the inbox");
             Ok(None)
         }
@@ -534,6 +603,10 @@ pub(crate) fn answered(app: &AppHandle, run_id: u64, approve: bool) {
 
 /// The main said at `welcome` whether it keeps My Work.
 pub(crate) fn main_caps(app: &AppHandle, keeps_work: bool) {
+    // A late word from a main this Maya no longer follows changes nothing.
+    if role_of(&app.state::<AppState>()) != NetworkRole::Assistant {
+        return;
+    }
     {
         let state = app.state::<AppState>();
         let mut w = state.work.lock().unwrap();
@@ -546,9 +619,22 @@ pub(crate) fn main_caps(app: &AppHandle, keeps_work: bool) {
     refresh(app);
 }
 
+/// What the main said at `welcome` about mirroring: `Some(true)` lets
+/// this assistant answer deployments through it.
+pub(crate) fn mirror_offer(app: &AppHandle, offered: Option<bool>) {
+    if role_of(&app.state::<AppState>()) != NetworkRole::Assistant {
+        return;
+    }
+    app.state::<AppState>().work.lock().unwrap().may_mirror = offered == Some(true);
+    refresh(app);
+}
+
 /// The connection to the main is down: changes wait in the inbox.
 pub(crate) fn link_lost(app: &AppHandle) {
-    app.state::<AppState>().work.lock().unwrap().main_work = false;
+    let state = app.state::<AppState>();
+    let mut w = state.work.lock().unwrap();
+    w.main_work = false;
+    w.may_mirror = false;
 }
 
 /// A new link to a main: what the old one said is forgotten.
@@ -558,13 +644,19 @@ pub(crate) fn link_reset(app: &AppHandle) {
         let mut w = state.work.lock().unwrap();
         w.main_work = false;
         w.main_too_old = false;
+        w.may_mirror = false;
         w.from_main = None;
     }
     refresh(app);
 }
 
-/// The main's `Down::Work`.
+/// The main's `Down::Work`. A late one from a main this Maya no longer
+/// follows (it was promoted, or left the group) is dropped: it must not
+/// overwrite the list this Maya now keeps.
 pub(crate) fn from_main(app: &AppHandle, snap: WorkSnapshot) {
+    if role_of(&app.state::<AppState>()) != NetworkRole::Assistant {
+        return;
+    }
     app.state::<AppState>().work.lock().unwrap().mirror(snap);
     refresh(app);
 }
@@ -666,12 +758,15 @@ pub(crate) fn work_deployment(app: AppHandle, repo: String, run_id: u64, environ
     if role_of(&state) != NetworkRole::Assistant {
         return crate::review_deployment_cmd(&app, &repo, run_id, &environment_ids, approve);
     }
-    let (ready, too_old) = {
+    let (ready, too_old, may_mirror) = {
         let w = state.work.lock().unwrap();
-        (w.main_work, w.main_too_old)
+        (w.main_work, w.main_too_old, w.may_mirror)
     };
     if !ready {
         return Err(if too_old { TOO_OLD } else { NOT_CONNECTED }.into());
+    }
+    if !may_mirror {
+        return Err(ON_THE_MAIN.into());
     }
     let lane = state.lane.clone();
     lane.request(None, Request::Deployment { run_id, repo, environment_ids, approve }, ROUTE_TIMEOUT).map(|_| ())
@@ -865,9 +960,10 @@ mod tests {
 
     #[test]
     fn the_view_is_camel_case_with_its_role() {
-        let view = WorkView { snapshot: WorkSnapshot::default(), main_too_old: true, role: Role::Assistant, notice: None };
+        let view = WorkView { snapshot: WorkSnapshot::default(), main_too_old: true, role: Role::Assistant, can_answer_deployments: false, notice: None };
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["mainTooOld"], true);
+        assert_eq!(v["canAnswerDeployments"], false);
         assert_eq!(v["role"], "assistant");
         assert!(v["snapshot"]["deploymentsChecked"].is_boolean());
         assert_eq!(serde_json::to_value(Role::Standalone).unwrap(), "standalone");
@@ -908,5 +1004,88 @@ mod tests {
         let (view, fresh) = w.view(maya_core::config::NetworkRole::Assistant, &inputs, 2_000);
         assert_eq!((view.role, view.snapshot.actions.clone(), fresh.len()), (Role::Assistant, vec![item.clone()], 0));
         assert_eq!(service(t.path()).file.items, [item], "written for maya-hook's list");
+    }
+
+    fn own(id: &str, title: &str, created_at: u64, closed: bool) -> maya_core::work::action::ActionItem {
+        maya_core::work::action::ActionItem {
+            id: id.into(),
+            title: title.into(),
+            detail: Some("why".into()),
+            link: Some("https://coral.example.com/QLG-1".into()),
+            source: Some(maya_core::work::action::Source { machine: "laptop".into(), dir: "/work/coral".into(), harness: maya_core::model::Harness::Codex, session: Some("s1".into()), label: Some("coral".into()) }),
+            created_by: CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: Some("coral".into()) },
+            created_at,
+            updated_at: created_at,
+            closed: closed.then(|| maya_core::work::action::Closed { how: maya_core::work::action::CloseHow::Done, by: CreatedBy::You, at: created_at + 1 }),
+        }
+    }
+
+    #[test]
+    fn a_maya_hands_its_own_open_items_to_its_first_main() {
+        let file = WorkFile { items: vec![own("late", "Second", 20, false), own("done", "Ticked", 5, true), own("early", "First", 10, false)], ..WorkFile::default() };
+        let ops = handover_ops(&file);
+        assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["early", "late"], "open items, oldest first, by their own ids");
+        let item = &file.items[2];
+        assert_eq!(ops[0], Op { id: "early".into(), at: 10, by: item.created_by.clone(), kind: OpKind::Add { title: "First".into(), detail: item.detail.clone(), link: item.link.clone(), source: item.source.clone() }, origin: None });
+        // The main applies it once, and a repeat finds the same item.
+        let mut main = WorkFile::default();
+        let first = maya_core::work::action::apply(&mut main, &ops[0], 99).unwrap();
+        assert_eq!(maya_core::work::action::apply(&mut main, &ops[0], 100).unwrap(), first);
+        assert_eq!((first.id.as_str(), first.created_by.clone(), first.source.clone()), ("early", item.created_by.clone(), item.source.clone()));
+        // A main's copy is not handed back.
+        assert!(handover_ops(&WorkFile { mirrored: true, ..file }).is_empty());
+    }
+
+    #[test]
+    fn joining_queues_the_own_items_then_takes_the_mains_list() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        w.apply(&Op { id: "mine".into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: "Mine".into(), detail: None, link: None, source: None }, origin: None }, 1_000).unwrap();
+        assert!(!w.file.mirrored);
+        let theirs = own("theirs", "From the main", 5, false);
+        w.mirror(WorkSnapshot { actions: vec![theirs.clone()], ..Default::default() });
+        let queued = inbox::claim(&inbox::dir(t.path()));
+        assert_eq!(queued.iter().map(|c| c.op.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        assert!(matches!(&queued[0].op.kind, OpKind::Add { title, .. } if title == "Mine"));
+        let again = service(t.path());
+        assert!(again.file.mirrored);
+        assert_eq!(again.file.items, std::slice::from_ref(&theirs));
+        // The next list hands nothing over again.
+        w.mirror(WorkSnapshot { actions: vec![theirs], ..Default::default() });
+        assert!(inbox::claim(&inbox::dir(t.path())).is_empty());
+        // Promoted to main, the copy is its own list again.
+        let inputs = Inputs { reviews: Default::default(), deployments: Default::default(), forges: vec![] };
+        let (view, _) = w.view(maya_core::config::NetworkRole::Main, &inputs, 2_000);
+        assert!(view.can_answer_deployments);
+        assert!(!service(t.path()).file.mirrored);
+    }
+
+    #[test]
+    fn deployments_are_answered_on_an_assistant_only_with_the_mirror_switch() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        let inputs = Inputs { reviews: Default::default(), deployments: Default::default(), forges: vec![] };
+        assert!(!w.view(maya_core::config::NetworkRole::Assistant, &inputs, 1).0.can_answer_deployments);
+        w.may_mirror = true;
+        assert!(w.view(maya_core::config::NetworkRole::Assistant, &inputs, 1).0.can_answer_deployments);
+        assert!(w.view(maya_core::config::NetworkRole::Off, &inputs, 1).0.can_answer_deployments);
+    }
+
+    #[test]
+    fn a_waiting_or_claimed_op_keeps_a_new_one_behind_it() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("inbox");
+        assert!(!inbox_busy(&dir), "no inbox yet");
+        std::fs::create_dir_all(dir.join("rejected")).unwrap();
+        for name in ["old.result", "half.json.tmp"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        std::fs::write(dir.join("rejected").join("bad.json"), "{}").unwrap();
+        assert!(!inbox_busy(&dir), "results, temp files and rejected ops do not wait");
+        std::fs::write(dir.join("a.claimed"), "{}").unwrap();
+        assert!(inbox_busy(&dir), "being sent");
+        std::fs::remove_file(dir.join("a.claimed")).unwrap();
+        std::fs::write(dir.join("b.json"), "{}").unwrap();
+        assert!(inbox_busy(&dir), "waiting");
     }
 }

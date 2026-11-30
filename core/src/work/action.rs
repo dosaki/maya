@@ -167,11 +167,15 @@ pub struct WorkFile {
     pub applied: Vec<String>,
     #[serde(default)]
     pub recent: Vec<RecentDone>,
+    /// The items are an assistant's copy of its main's list. False for a
+    /// Maya's own list, which it hands to its first main when it joins one.
+    #[serde(default)]
+    pub mirrored: bool,
 }
 
 impl Default for WorkFile {
     fn default() -> Self {
-        WorkFile { version: 1, items: vec![], applied: vec![], recent: vec![] }
+        WorkFile { version: 1, items: vec![], applied: vec![], recent: vec![], mirrored: false }
     }
 }
 
@@ -299,7 +303,7 @@ mod tests {
         op(id, 1_000, OpKind::Add { title: title.into(), detail: None, link: None, source: None })
     }
     fn file() -> WorkFile {
-        WorkFile { version: 1, items: vec![], applied: vec![], recent: vec![] }
+        WorkFile::default()
     }
     fn edit(id: &str, item: &str, title: Option<&str>, detail: Option<Option<&str>>, link: Option<Option<&str>>) -> Op {
         op(
