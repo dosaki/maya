@@ -296,11 +296,33 @@ pub fn install_to(claude_dir: &Path) -> Result<(), String> {
     install_with(claude_dir, &source)
 }
 
+/// Puts `bytes` at `target` on Windows, where a running `maya-hook.exe` (a
+/// hook, or an MCP server an agent keeps open) cannot be overwritten or
+/// deleted but can be renamed: the old file becomes `maya-hook.old-<n>.exe`
+/// first. Older `maya-hook.old-*.exe` are deleted best-effort; one still
+/// running stays until a later install.
+#[cfg(windows)]
+fn replace_running_exe(maya_dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    for entry in std::fs::read_dir(maya_dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("maya-hook.old-") && name.ends_with(".exe") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    if target.exists() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let old = maya_dir.join(format!("maya-hook.old-{n}.exe"));
+        std::fs::rename(target, &old).map_err(|e| format!("cannot move the running {HOOK_EXE} aside: {e}"))?;
+    }
+    std::fs::write(target, bytes).map_err(|e| format!("cannot write {HOOK_EXE}: {e}"))
+}
+
 /// Copies the `maya-hook` binary at `source` to `claude_dir/maya`, and
 /// returns where it now is. The copy is skipped when the installed one is
-/// already identical, since Windows refuses to overwrite a binary a running
-/// hook holds open; on unix the new one is renamed into place for the same
-/// reason and made executable.
+/// already identical. A running binary cannot be overwritten on Windows (the
+/// old one is renamed aside first, see `replace_running_exe`); on unix the
+/// new one is renamed into place for the same reason and made executable.
 pub fn copy_hook_binary(claude_dir: &Path, source: &Path) -> Result<PathBuf, String> {
     let maya_dir = claude_dir.join("maya");
     std::fs::create_dir_all(&maya_dir).map_err(|e| format!("cannot create {}: {e}", maya_dir.display()))?;
@@ -308,7 +330,7 @@ pub fn copy_hook_binary(claude_dir: &Path, source: &Path) -> Result<PathBuf, Str
     let target = maya_dir.join(HOOK_EXE);
     if std::fs::read(&target).ok().as_deref() != Some(&bytes[..]) {
         #[cfg(windows)]
-        std::fs::write(&target, &bytes).map_err(|e| format!("cannot write {HOOK_EXE} (a hook may be running; try again): {e}"))?;
+        replace_running_exe(&maya_dir, &target, &bytes)?;
         #[cfg(unix)]
         {
             let fresh = maya_dir.join(format!("{HOOK_EXE}.new"));
@@ -353,6 +375,24 @@ pub fn status(claude_dir: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_running_hook_is_renamed_aside_and_older_leftovers_go() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src-hook.exe");
+        std::fs::write(&src, b"one").unwrap();
+        let claude = d.path().join(".claude");
+        let at = copy_hook_binary(&claude, &src).unwrap();
+        std::fs::write(&src, b"two").unwrap();
+        copy_hook_binary(&claude, &src).unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), b"two");
+        let olds = |c: &Path| std::fs::read_dir(c.join("maya")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("maya-hook.old-")).count();
+        assert_eq!(olds(&claude), 1);
+        std::fs::write(&src, b"three").unwrap();
+        copy_hook_binary(&claude, &src).unwrap();
+        assert_eq!(olds(&claude), 1);
+    }
 
     #[test]
     fn copy_hook_binary_puts_it_in_the_maya_folder() {

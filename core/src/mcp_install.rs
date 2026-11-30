@@ -56,29 +56,35 @@ pub struct McpStatus {
     pub error: Option<String>,
 }
 
-/// The file `agent`'s server is kept in. Codex's folder honours `CODEX_HOME`,
-/// and falls back to `home/.codex`.
-pub fn file_for(agent: McpAgent, home: &Path) -> PathBuf {
+/// The file `agent`'s server is kept in, as the agent itself finds it:
+/// Claude Code's is in `$CLAUDE_CONFIG_DIR` when that is set, else in the
+/// home folder; Codex's is in its settings folder (`CODEX_HOME` honoured).
+pub fn config_file(agent: McpAgent) -> PathBuf {
     match agent {
-        // Where `claude mcp add -s user` writes.
-        McpAgent::ClaudeCode => home.join(".claude.json"),
-        McpAgent::Codex => {
-            let dir = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
-            dir.join("config.toml")
-        }
+        McpAgent::ClaudeCode => claude_file(std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from), &dirs::home_dir().unwrap_or_default()),
+        McpAgent::Codex => crate::codex_hooks::dir().join("config.toml"),
     }
 }
 
-pub fn status(agent: McpAgent, home: &Path) -> McpStatus {
-    status_in(agent, &file_for(agent, home))
+/// Claude Code's `.claude.json`: in `config_dir` when set (and not empty),
+/// else in `home`.
+fn claude_file(config_dir: Option<PathBuf>, home: &Path) -> PathBuf {
+    match config_dir.filter(|d| !d.as_os_str().is_empty()) {
+        Some(d) => d.join(".claude.json"),
+        None => home.join(".claude.json"),
+    }
 }
 
-pub fn install(agent: McpAgent, home: &Path, command: &Path) -> Result<(), String> {
-    install_in(agent, &file_for(agent, home), command)
+pub fn status(agent: McpAgent) -> McpStatus {
+    status_in(agent, &config_file(agent))
 }
 
-pub fn remove(agent: McpAgent, home: &Path) -> Result<(), String> {
-    remove_in(agent, &file_for(agent, home))
+pub fn install(agent: McpAgent, command: &Path) -> Result<(), String> {
+    install_in(agent, &config_file(agent), command)
+}
+
+pub fn remove(agent: McpAgent) -> Result<(), String> {
+    remove_in(agent, &config_file(agent))
 }
 
 pub fn status_in(agent: McpAgent, file: &Path) -> McpStatus {
@@ -203,22 +209,36 @@ fn write_json(file: &Path, v: &Value) -> Result<(), String> {
     write_text(file, &(text + "\n"))
 }
 
-/// Writes to a temp name beside `file`, then renames, keeping the file's
-/// mode: Claude Code and Codex rewrite these files themselves, so a reader
-/// must never see half of one.
+/// Writes `text` over `file` without anyone seeing half of it, and without
+/// the account data these files hold ever being readable by others. The
+/// text goes to a new randomly named temp file beside it (created 0600 on
+/// unix), which takes the file's mode (0600 for a new file) before it is
+/// renamed over it; the old file is first copied to
+/// `<name>.maya-backup-<epoch seconds>`.
 fn write_text(file: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
     let dir = file.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("settings");
-    let tmp = dir.join(format!(".{name}.maya-tmp"));
-    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-    if let Ok(meta) = std::fs::metadata(file) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    let existing = std::fs::metadata(file).ok();
+    if existing.is_some() {
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("settings");
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let backup = dir.join(format!("{name}.maya-backup-{stamp}"));
+        std::fs::copy(file, &backup).map_err(|e| format!("cannot back up {}: {e}", file.display()))?;
     }
-    std::fs::rename(&tmp, file).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("cannot write {}: {e}", file.display())
-    })
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("cannot write in {}: {e}", dir.display()))?;
+    tmp.write_all(text.as_bytes()).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = existing.map_or(0o600, |m| m.permissions().mode() & 0o7777);
+        tmp.as_file().set_permissions(std::fs::Permissions::from_mode(mode)).map_err(|e| format!("cannot set the mode of {}: {e}", file.display()))?;
+    }
+    #[cfg(not(unix))]
+    if let Some(m) = existing {
+        tmp.as_file().set_permissions(m.permissions()).map_err(|e| format!("cannot set the mode of {}: {e}", file.display()))?;
+    }
+    tmp.persist(file).map(|_| ()).map_err(|e| format!("cannot write {}: {}", file.display(), e.error))
 }
 
 #[cfg(test)]
@@ -329,9 +349,32 @@ mod tests {
     }
 
     #[test]
-    fn the_claude_file_is_in_home() {
+    fn the_claude_file_follows_claude_config_dir_else_home() {
         let h = PathBuf::from("/home/me");
-        assert_eq!(status(McpAgent::ClaudeCode, &h).file, h.join(".claude.json"));
+        assert_eq!(claude_file(None, &h), h.join(".claude.json"));
+        assert_eq!(claude_file(Some(PathBuf::new()), &h), h.join(".claude.json"));
+        assert_eq!(claude_file(Some(PathBuf::from("/cfg")), &h), PathBuf::from("/cfg").join(".claude.json"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_file_keeps_its_mode_is_private_when_new_and_is_backed_up() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let d = tempfile::tempdir().unwrap();
+        let fresh = d.path().join(".claude.json");
+        install_in(McpAgent::ClaudeCode, &fresh, &cmd()).unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        let old = d.path().join("config.toml");
+        std::fs::write(&old, "a = 1\n").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o640)).unwrap();
+        install_in(McpAgent::Codex, &old, &cmd()).unwrap();
+        assert_eq!(mode(&old), 0o640);
+        let backups: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("config.toml.maya-backup-")).collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), "a = 1\n");
+        // No temp file is left behind.
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 3);
     }
 
     #[test]

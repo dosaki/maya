@@ -1697,10 +1697,6 @@ struct McpRow {
     snippet: Option<String>,
 }
 
-fn mcp_home() -> Result<std::path::PathBuf, String> {
-    dirs::home_dir().ok_or_else(|| "cannot find your home folder".to_string())
-}
-
 /// `maya-hook` as an agent runs it: the copy in the Claude folder.
 fn mcp_command(claude_dir: &std::path::Path) -> std::path::PathBuf {
     claude_dir.join("maya").join(hook_install::HOOK_EXE)
@@ -1708,12 +1704,11 @@ fn mcp_command(claude_dir: &std::path::Path) -> std::path::PathBuf {
 
 #[tauri::command(async)]
 fn mcp_status(state: TauriState<AppState>) -> Result<Vec<McpRow>, String> {
-    let home = mcp_home()?;
     let command = mcp_command(state.store.lock().unwrap().claude_dir());
     let mut rows: Vec<McpRow> = [("claude-code", mcp_install::McpAgent::ClaudeCode), ("codex", mcp_install::McpAgent::Codex)]
         .into_iter()
         .map(|(name, agent)| {
-            let s = mcp_install::status(agent, &home);
+            let s = mcp_install::status(agent);
             McpRow { agent: name.into(), installed: s.installed, file: s.file.display().to_string(), error: s.error, snippet: None }
         })
         .collect();
@@ -1740,7 +1735,7 @@ fn mcp_install(state: TauriState<AppState>, agent: String) -> Result<(), String>
     let claude_dir = state.store.lock().unwrap().claude_dir().to_path_buf();
     let command = mcp_copy_binary(&claude_dir)?;
     match mcp_install::McpAgent::from_name(&agent) {
-        Some(a) => mcp_install::install(a, &mcp_home()?, &command),
+        Some(a) => mcp_install::install(a, &command),
         None if mcp_install::OtherAgent::from_name(&agent).is_some() => Ok(()),
         None => Err(format!("unknown agent {agent}")),
     }
@@ -1749,7 +1744,7 @@ fn mcp_install(state: TauriState<AppState>, agent: String) -> Result<(), String>
 #[tauri::command(async)]
 fn mcp_remove(agent: String) -> Result<(), String> {
     let a = mcp_install::McpAgent::from_name(&agent).ok_or_else(|| format!("unknown agent {agent}"))?;
-    mcp_install::remove(a, &mcp_home()?)
+    mcp_install::remove(a)
 }
 
 #[tauri::command(async)]
