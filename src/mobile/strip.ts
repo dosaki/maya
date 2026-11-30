@@ -65,3 +65,47 @@ export function renderStrip(counts: Record<CardState, number>, visible: number[]
   });
   return nav;
 }
+
+/** The My Work tab's columns, in the strip's order. */
+export type WorkColumn = "todo" | "awaiting" | "completed";
+export const WORK_COLUMNS: { column: WorkColumn; title: string }[] = [
+  { column: "todo", title: "To do" },
+  { column: "awaiting", title: "Awaiting" },
+  { column: "completed", title: "Completed" },
+];
+
+/**
+ * The My Work strip: one button per column with its count, the shown one
+ * pressed. Clicks are heard by `wireWorkStrip` on the host, so a repaint
+ * may patch these buttons in place.
+ */
+export function renderWorkStrip(counts: Record<WorkColumn, number>, active: WorkColumn): HTMLElement {
+  const nav = document.createElement("nav");
+  nav.className = "strip strip--work";
+  nav.setAttribute("aria-label", "Columns");
+  for (const { column, title } of WORK_COLUMNS) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `strip__tab strip__tab--${column}`;
+    b.dataset.workColumn = column;
+    b.setAttribute("aria-pressed", String(column === active));
+    const name = document.createElement("span");
+    name.className = "strip__name";
+    name.textContent = title;
+    const count = document.createElement("span");
+    count.className = "strip__count";
+    count.textContent = String(counts[column]);
+    b.append(name, count);
+    nav.append(b);
+  }
+  return nav;
+}
+
+/** Hears the My Work strip's buttons in `host`, once. */
+export function wireWorkStrip(host: HTMLElement, onPick: (column: WorkColumn) => void): void {
+  host.addEventListener("click", (ev) => {
+    const b = (ev.target as Element).closest<HTMLElement>("[data-work-column]");
+    const column = WORK_COLUMNS.find((c) => c.column === b?.dataset.workColumn)?.column;
+    if (column) onPick(column);
+  });
+}

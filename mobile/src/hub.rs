@@ -11,14 +11,19 @@ use maya_core::model::Card;
 use maya_core::net::identity::{self, Keypair};
 use maya_core::net::client::{check_pair_args, pair_with, reconnect, ClientHandle, ClientNotify, Executor, RequestLane, NOT_CONNECTED, NOT_PAIRED, NO_SUCH_TERMINAL, REMOVED, REQUEST_TIMEOUT};
 use maya_core::net::live::{FrameSink, TermEvent, TermFrame};
-use maya_core::net::protocol::{CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_MIRROR, DEFAULT_PORT};
+use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_MIRROR, CAP_WORK, DEFAULT_PORT};
 use maya_core::net::routing::MachineInfo;
 use maya_core::remembered::{self, RememberedRow, ResumeOutcome};
 use maya_core::net::{AssistantLink, MirrorAccess, NetworkStatus};
 use maya_core::notify::Notifier;
+use maya_core::reviews::ReviewPr;
+use maya_core::store::now_ms;
 use maya_core::transcript::{Turn, TurnKind};
+use maya_core::work::action::{self, ActionItem, CloseHow, CreatedBy, Op, OpKind};
+use maya_core::work::WorkSnapshot;
+use serde::Serialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -38,6 +43,8 @@ pub trait Sink: Send + Sync {
     fn brain(&self, _status: &Value) {}
     /// The main's whole Chat, in place of what the page shows.
     fn chat_reset(&self, _turns: &[Value]) {}
+    /// My Work as the page shows it.
+    fn work(&self, _view: &WorkView) {}
 }
 
 /// The config and where it is saved.
@@ -104,9 +111,49 @@ fn keep_last(turns: &mut Vec<Value>) {
 }
 
 /// What this phone says it can do: follow a moved main, mirror the main's
-/// board, and show its Chat.
+/// board, show its Chat and its My Work.
 fn phone_caps() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_MIRROR.into(), CAP_CHAT.into()]
+    vec![CAP_FOLLOW.into(), CAP_MIRROR.into(), CAP_CHAT.into(), CAP_WORK.into()]
+}
+
+/// What the page gets over `"work"` and `work_state`, in the desktop page's
+/// shape: the phone is always an assistant of its main.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkView {
+    pub snapshot: WorkSnapshot,
+    /// Connected to a main whose `welcome` lacked `CAP_WORK`: it keeps no list.
+    pub main_too_old: bool,
+    pub role: &'static str,
+    /// The main lets this phone mirror, which answering a deployment needs.
+    pub can_answer_deployments: bool,
+    pub notice: Option<String>,
+}
+
+/// The joined main's My Work.
+#[derive(Default)]
+struct WorkHeld {
+    snapshot: WorkSnapshot,
+    /// Whether the main's `welcome` listed `CAP_WORK`; `None` until it says.
+    main_work: Option<bool>,
+    /// The items seen on this connection; `None` until its first list,
+    /// which seeds it, so what already waits is not announced.
+    seen: Option<HashSet<String>>,
+    /// `(main_too_old, can_answer_deployments)` as the page last got them.
+    shown: Option<(bool, bool)>,
+}
+
+const WORK_TOO_OLD: &str = "Your main Maya is too old for My Work.";
+const ON_THE_MAIN: &str = "Answer it on the main.";
+
+/// A change the user made on the phone.
+fn by_you(kind: OpKind) -> Op {
+    Op { id: new_id(), at: now_ms(), by: CreatedBy::You, kind, origin: None }
+}
+
+/// A blank box is no value.
+fn given(v: Option<String>) -> Option<String> {
+    v.filter(|s| !s.trim().is_empty())
 }
 
 /// What opening a live terminal says for a card that cannot show one here.
@@ -133,7 +180,7 @@ pub struct Hub {
     /// Serializes `refresh`, so a stale snapshot never overtakes a newer one.
     /// Lock order: `refresh` first, alone (its callers hold no other lock);
     /// `settings`, `notifier`, `posted`, `client`, `client_error`, `link`,
-    /// `mirror`, `chat` and `terms` are taken alone, never while holding another hub lock. `stop_client`
+    /// `mirror`, `work`, `chat` and `terms` are taken alone, never while holding another hub lock. `stop_client`
     /// joins the client thread, which may be in a callback that calls
     /// `refresh`, so it holds no hub lock while it joins. `lane` has its own
     /// lock, never held here.
@@ -148,6 +195,8 @@ pub struct Hub {
     pub link: Mutex<AssistantLink>,
     /// The joined main's last board; empty otherwise.
     pub mirror: Mutex<MirrorView>,
+    /// The joined main's My Work, taken alone.
+    work: Mutex<WorkHeld>,
     /// The joined main's Chat. The page's `chat` and `chat-reset` events are
     /// sent while it is held, so they reach the page in the order it changed.
     pub chat: Mutex<ChatView>,
@@ -185,6 +234,9 @@ pub struct Hub {
     /// What `send_up` was given, in a test: the lane has no link there. Taken alone.
     #[cfg(test)]
     sent: Mutex<Vec<Up>>,
+    /// What `request` was given, in a test. Taken alone.
+    #[cfg(test)]
+    pub(crate) requested: Mutex<Vec<Request>>,
 }
 
 /// Whether board events may be spoken at all: Speak is on and the phone is
@@ -198,11 +250,13 @@ impl Hub {
     pub fn new(maya_dir: PathBuf, settings: Settings, alerts: Arc<dyn Alerts>, sink: Arc<dyn Sink>) -> Arc<Hub> {
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
-            maya_dir, settings: Mutex::new(settings), client: Mutex::new(None), client_error: Mutex::new(None), link: Mutex::new(AssistantLink::default()), refresh: Mutex::new(()), mirror: Mutex::new(MirrorView::default()), chat: Mutex::new(ChatView::default()), chat_fetch: AtomicU64::new(0), lane: Arc::new(RequestLane::default()), terms: Mutex::new(HashMap::new()), next_term: AtomicU64::new(1), identity: Mutex::new(None), mirror_seeded: AtomicBool::new(false), notifier: Mutex::new(Notifier::default()), posted: Mutex::new(Posted::default()), alerts, sink, voice: OnceLock::new(), silenced: OnceLock::new(),
+            maya_dir, settings: Mutex::new(settings), client: Mutex::new(None), client_error: Mutex::new(None), link: Mutex::new(AssistantLink::default()), refresh: Mutex::new(()), mirror: Mutex::new(MirrorView::default()), work: Mutex::new(WorkHeld::default()), chat: Mutex::new(ChatView::default()), chat_fetch: AtomicU64::new(0), lane: Arc::new(RequestLane::default()), terms: Mutex::new(HashMap::new()), next_term: AtomicU64::new(1), identity: Mutex::new(None), mirror_seeded: AtomicBool::new(false), notifier: Mutex::new(Notifier::default()), posted: Mutex::new(Posted::default()), alerts, sink, voice: OnceLock::new(), silenced: OnceLock::new(),
             #[cfg(test)]
             joined_override: Mutex::new(None),
             #[cfg(test)]
             sent: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            requested: Mutex::new(Vec::new()),
         })
     }
 
@@ -468,7 +522,147 @@ impl Hub {
                 return Err(format!("{main} runs an older Maya that cannot share its sessions. Update it."));
             }
         }
+        #[cfg(test)]
+        self.requested.lock().unwrap().push(request.clone());
         self.lane.request(machine.map(str::to_string), request, REQUEST_TIMEOUT)
+    }
+
+    /// `(main_too_old, can_answer_deployments)` now. Takes `link`, then `work`, each alone.
+    fn work_flags(&self) -> (bool, bool) {
+        let (connected, mirror) = {
+            let l = self.link.lock().unwrap();
+            (l.connected, l.mirror == Some(MirrorAccess::Allowed))
+        };
+        (connected && self.work.lock().unwrap().main_work == Some(false), mirror)
+    }
+
+    /// My Work as the page shows it.
+    pub fn work_view(&self) -> WorkView {
+        let (main_too_old, can_answer_deployments) = self.work_flags();
+        let snapshot = self.work.lock().unwrap().snapshot.clone();
+        WorkView { snapshot, main_too_old, role: "assistant", can_answer_deployments, notice: None }
+    }
+
+    /// Tells the page My Work.
+    fn show_work(&self) {
+        let view = self.work_view();
+        self.work.lock().unwrap().shown = Some((view.main_too_old, view.can_answer_deployments));
+        self.sink.work(&view);
+    }
+
+    /// Tells the page My Work when a change of the link moved what it says
+    /// about the main; the list itself comes with `take_work`.
+    fn work_flags_moved(&self) {
+        let flags = Some(self.work_flags());
+        if self.work.lock().unwrap().shown != flags {
+            self.show_work();
+        }
+    }
+
+    /// Drops the last main's My Work, here and on the page.
+    fn forget_work(&self) {
+        *self.work.lock().unwrap() = WorkHeld::default();
+        self.show_work();
+    }
+
+    /// Keeps the main's `Down::Work`, shows it, and announces each open
+    /// item an agent added since the connection's first list.
+    pub(crate) fn take_work(&self, snap: WorkSnapshot) {
+        let fresh: Vec<ActionItem> = {
+            let mut held = self.work.lock().unwrap();
+            let w = &mut *held;
+            let fresh = if let Some(seen) = w.seen.as_mut() {
+                snap.actions.iter().filter(|i| seen.insert(i.id.clone()) && matches!(i.created_by, CreatedBy::Agent { .. }) && i.closed.is_none()).cloned().collect()
+            } else {
+                w.seen = Some(snap.actions.iter().map(|i| i.id.clone()).collect());
+                vec![]
+            };
+            w.snapshot = snap;
+            fresh
+        };
+        self.announce_work(&fresh);
+        self.show_work();
+    }
+
+    /// A notification for each item an agent added, behind the switch and
+    /// spoken as an ask's notification is. Takes `settings` alone.
+    fn announce_work(&self, fresh: &[ActionItem]) {
+        if fresh.is_empty() {
+            return;
+        }
+        let (awaiting, speak_on) = {
+            let s = self.settings.lock().unwrap();
+            (s.config.notify_on_awaiting, s.config.speak_notifications)
+        };
+        for item in fresh {
+            log::line("work", format!("{} added an action item", alerts::agent_label(&item.created_by)));
+        }
+        if !awaiting {
+            return;
+        }
+        let may_speak = speaks_events(speak_on, || self.silenced.get().is_some_and(|f| f()));
+        for item in fresh {
+            let mut p = alerts::work_post(item);
+            if let (true, Some(v), Some(line)) = (may_speak, self.voice.get(), p.spoken.as_deref()) {
+                p.quiet = v.announce(line);
+            }
+            self.alerts.post(&p);
+        }
+    }
+
+    /// Sends a change of the list to the main, as the user's.
+    fn work_action(&self, kind: OpKind) -> Result<(), String> {
+        if self.work_flags().0 {
+            return Err(WORK_TOO_OLD.into());
+        }
+        self.request(None, Request::Action(by_you(kind))).map(|_| ())
+    }
+
+    pub fn work_add(&self, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
+        let (detail, link) = (given(detail), given(link));
+        action::validate(&title, detail.as_deref(), link.as_deref())?;
+        self.work_action(OpKind::Add { title, detail, link, source: None })
+    }
+
+    /// Saves the Edit form: every field as it stands, a blank one cleared.
+    pub fn work_edit(&self, id: String, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
+        let (detail, link) = (given(detail), given(link));
+        action::validate(&title, detail.as_deref(), link.as_deref())?;
+        self.work_action(OpKind::Edit { item: id, title: Some(title), detail: Some(detail), link: Some(link) })
+    }
+
+    pub fn work_close(&self, id: String, how: CloseHow) -> Result<(), String> {
+        self.work_action(OpKind::Close { item: id, how })
+    }
+
+    pub fn work_reopen(&self, id: String) -> Result<(), String> {
+        self.work_action(OpKind::Reopen { item: id })
+    }
+
+    /// Approve or Reject on a deployment row, answered by the main.
+    pub fn work_deployment(&self, repo: String, run_id: u64, environment_ids: Vec<u64>, approve: bool) -> Result<(), String> {
+        let (too_old, may_mirror) = self.work_flags();
+        if too_old {
+            return Err(WORK_TOO_OLD.into());
+        }
+        if !may_mirror {
+            return Err(ON_THE_MAIN.into());
+        }
+        self.request(None, Request::Deployment { run_id, repo, environment_ids, approve }).map(|_| ())
+    }
+
+    /// Review on a review row: the main starts the review.
+    pub fn work_review(&self, pr: ReviewPr) -> Result<(), String> {
+        if self.work_flags().0 {
+            return Err(WORK_TOO_OLD.into());
+        }
+        self.request(None, Request::Review { pr }).map(|_| ())
+    }
+
+    /// A listed pull request's page, from the main's list, never from the page.
+    pub fn work_pr_url(&self, repo: &str, number: u64) -> Result<String, String> {
+        let w = self.work.lock().unwrap();
+        w.snapshot.prs.iter().find(|p| p.repo == repo && p.number == number).map(|p| p.url.clone()).ok_or_else(|| "That pull request is no longer listed.".into())
     }
 
     /// Opens the live terminal of the board's `session` to `sink`, through
@@ -536,8 +730,12 @@ impl Hub {
         sub
     }
 
-    /// The session whose notification has this id, if its card is on the board.
+    /// The session whose notification has this id, if its card is on the
+    /// board; `MY_WORK_TAP` for an action item's.
     pub fn session_for_notification(&self, id: i32) -> Option<String> {
+        if alerts::is_work_notification(id) {
+            return Some(alerts::MY_WORK_TAP.into());
+        }
         self.cards().into_iter().map(|c| c.session_id).find(|s| alerts::notification_id(s) == id)
     }
 
@@ -712,6 +910,7 @@ impl Hub {
         // client is stopped, not joined, and its `disconnected` is silenced.
         self.lose_terms();
         self.forget_chat();
+        self.forget_work();
         let key = match self.identity() {
             Ok(k) => k,
             Err(e) => {
@@ -801,6 +1000,7 @@ impl Hub {
         *self.link.lock().unwrap() = AssistantLink::default();
         *self.mirror.lock().unwrap() = MirrorView::default();
         self.forget_chat();
+        self.forget_work();
         self.lose_terms();
         self.refresh();
     }
@@ -869,12 +1069,20 @@ impl HubClientNotify {
         };
         h.alerts.service_line(&line);
         h.sink.network(&h.status());
+        h.work_flags_moved();
     }
 }
 
 impl ClientNotify for HubClientNotify {
     fn paired(&self, _: &str) {}
     fn connected(&self, main_name: &str) {
+        // The new connection's main says again whether it keeps My Work,
+        // and its first list is what already waits.
+        if let Some(h) = self.hub.upgrade().filter(|_| !self.stop.load(Ordering::SeqCst)) {
+            let mut w = h.work.lock().unwrap();
+            w.main_work = None;
+            w.seen = None;
+        }
         let name = main_name.to_string();
         self.set(|l| *l = AssistantLink { connected: true, main_name: Some(name), error: None, retrying: false, mirror: None, voice: false, chat: false, wake_word: None });
         self.refresh();
@@ -919,6 +1127,7 @@ impl ClientNotify for HubClientNotify {
         // A removed phone mirrors nothing: its board and Chat go, and the tab hides.
         if let Some(h) = self.hub.upgrade() {
             h.forget_mirror();
+            h.forget_work();
             h.lose_terms();
         }
         self.set(|l| {
@@ -950,6 +1159,9 @@ impl ClientNotify for HubClientNotify {
     fn main_caps(&self, caps: &[String]) {
         let voice = caps.iter().any(|c| c == maya_core::net::protocol::CAP_VOICE);
         let chat = caps.iter().any(|c| c == CAP_CHAT);
+        if let Some(h) = self.hub.upgrade().filter(|_| !self.stop.load(Ordering::SeqCst)) {
+            h.work.lock().unwrap().main_work = Some(caps.iter().any(|c| c == CAP_WORK));
+        }
         self.set(|l| {
             l.voice = voice;
             l.chat = chat;
@@ -1075,6 +1287,14 @@ impl ClientNotify for HubClientNotify {
         let open = (sink.lock().unwrap_or_else(|e| e.into_inner()))(frame);
         if !open && !ends && h.terms.lock().unwrap().remove(&sub).is_some() {
             let _ = h.send_up(Up::TermDetach { sub });
+        }
+    }
+    fn work(&self, snap: WorkSnapshot) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(h) = self.hub.upgrade() {
+            h.take_work(snap);
         }
     }
     fn moved(&self, host: &str, port: u16, key: &str) -> Result<(), String> {
@@ -1371,8 +1591,169 @@ mod tests {
     }
 
     #[test]
-    fn the_phone_asks_to_follow_mirror_and_chat_but_not_lead() {
-        assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into()]);
+    fn the_phone_asks_to_follow_mirror_chat_and_my_work_but_not_lead() {
+        assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into(), maya_core::net::protocol::CAP_WORK.into()]);
+    }
+
+    /// The page's `work` events.
+    #[derive(Default)]
+    struct Works(Mutex<Vec<WorkView>>);
+    impl Sink for Works {
+        fn sessions(&self, _: &[Card]) {}
+        fn network(&self, _: &NetworkStatus) {}
+        fn service_start(&self, _: &str) {}
+        fn service_stop(&self) {}
+        fn work(&self, view: &WorkView) {
+            self.0.lock().unwrap().push(view.clone());
+        }
+    }
+
+    fn work_item(id: &str, by: Value) -> maya_core::work::action::ActionItem {
+        serde_json::from_value(serde_json::json!({"id": id, "title": format!("item {id}"), "createdBy": by, "createdAt": 1, "updatedAt": 1})).unwrap()
+    }
+
+    fn snapshot(items: Vec<maya_core::work::action::ActionItem>) -> WorkSnapshot {
+        WorkSnapshot { actions: items, ..WorkSnapshot::default() }
+    }
+
+    fn codex() -> Value {
+        serde_json::json!({"kind": "agent", "harness": "codex", "label": "Codex in hexgrid"})
+    }
+
+    /// A hub joined to a main that lets it mirror, with Posts for alerts and
+    /// Works for the page.
+    fn work_hub(awaiting: bool) -> (Arc<Hub>, Arc<Posts>, Arc<Works>, HubClientNotify) {
+        let dir = std::env::temp_dir().join(format!("maya-hub-work-test-{}-{}-{awaiting}", std::process::id(), now_ms()));
+        let config = Config { notify_on_awaiting: awaiting, speak_notifications: false, ..Config::default() };
+        let (posts, page) = (Arc::new(Posts::default()), Arc::new(Works::default()));
+        let hub = Hub::new(dir.clone(), Settings { path: settings_path(&dir), config, existed: true }, posts.clone(), page.clone());
+        hub.set_link_for_test(AssistantLink { connected: true, main_name: Some("desk".into()), mirror: Some(MirrorAccess::Allowed), ..Default::default() }, true);
+        let notify = HubClientNotify { hub: Arc::downgrade(&hub), stop: Arc::new(AtomicBool::new(false)) };
+        (hub, posts, page, notify)
+    }
+
+    #[test]
+    fn work_snapshot_is_kept_and_emitted() {
+        let (hub, _, page, notify) = work_hub(true);
+        let snap = snapshot(vec![work_item("a", serde_json::json!({"kind": "you"}))]);
+        notify.work(snap.clone());
+        let view = hub.work_view();
+        assert_eq!(view.snapshot, snap);
+        assert_eq!((view.role, view.main_too_old, view.can_answer_deployments, view.notice.clone()), ("assistant", false, true, None));
+        assert_eq!(page.0.lock().unwrap().last(), Some(&view), "the page is told");
+        let json = serde_json::to_value(&view).unwrap();
+        for key in ["snapshot", "mainTooOld", "role", "canAnswerDeployments", "notice"] {
+            assert!(json.get(key).is_some(), "the page reads {key}: {json}");
+        }
+        // A new link starts with no list.
+        hub.start_client();
+        assert!(hub.work_view().snapshot.actions.is_empty());
+        hub.stop_client();
+    }
+
+    #[test]
+    fn a_main_without_my_work_is_too_old_while_connected() {
+        let (hub, _, page, notify) = work_hub(true);
+        notify.main_caps(&[]);
+        assert!(hub.work_view().main_too_old);
+        assert!(page.0.lock().unwrap().last().is_some_and(|v| v.main_too_old), "the page is told");
+        notify.main_caps(&[maya_core::net::protocol::CAP_WORK.into()]);
+        assert!(!hub.work_view().main_too_old);
+        notify.main_caps(&[]);
+        notify.disconnected("Lost the connection to the main Maya.");
+        assert!(!hub.work_view().main_too_old, "not while the link is down: it may come back newer");
+    }
+
+    #[test]
+    fn deployments_are_answered_only_where_the_main_lets_this_phone_mirror() {
+        let (hub, _, page, notify) = work_hub(true);
+        assert!(hub.work_view().can_answer_deployments);
+        notify.mirror_offer(Some(false));
+        assert!(!hub.work_view().can_answer_deployments);
+        assert!(page.0.lock().unwrap().last().is_some_and(|v| !v.can_answer_deployments), "the page is told");
+        assert_eq!(hub.work_deployment("o/r".into(), 9, vec![1], true), Err("Answer it on the main.".to_string()));
+        assert!(hub.requested.lock().unwrap().is_empty(), "nothing went to the main");
+    }
+
+    #[test]
+    fn an_agents_new_item_is_announced_once_and_a_reconnect_announces_nothing() {
+        let (hub, posts, _, notify) = work_hub(true);
+        // The first list after connecting is what already waits.
+        notify.work(snapshot(vec![work_item("old", codex())]));
+        assert!(posts.0.lock().unwrap().is_empty());
+        notify.work(snapshot(vec![work_item("old", codex()), work_item("new", codex()), work_item("mine", serde_json::json!({"kind": "you"}))]));
+        {
+            let posts = posts.0.lock().unwrap();
+            assert_eq!(posts.len(), 1, "{posts:?}");
+            assert_eq!(posts[0].title, "Codex in hexgrid added an action item");
+            assert_eq!(posts[0].body, "item new");
+            assert_eq!(posts[0].id, alerts::work_notification_id("new"));
+            assert_eq!(hub.session_for_notification(posts[0].id).as_deref(), Some(alerts::MY_WORK_TAP), "a tap opens My Work");
+        }
+        notify.work(snapshot(vec![work_item("old", codex()), work_item("new", codex())]));
+        assert_eq!(posts.0.lock().unwrap().len(), 1, "once");
+        notify.connected("desk");
+        notify.work(snapshot(vec![work_item("old", codex()), work_item("away", codex())]));
+        assert_eq!(posts.0.lock().unwrap().len(), 1, "what came while away is not news");
+        notify.work(snapshot(vec![work_item("later", serde_json::json!({"kind": "agent", "harness": "other"}))]));
+        assert_eq!(posts.0.lock().unwrap().last().unwrap().title, "An agent added an action item");
+    }
+
+    #[test]
+    fn an_agents_item_is_not_announced_with_the_awaiting_switch_off() {
+        let (_, posts, _, notify) = work_hub(false);
+        notify.work(snapshot(vec![]));
+        notify.work(snapshot(vec![work_item("new", codex())]));
+        assert!(posts.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_phones_changes_go_to_the_main_as_yours() {
+        use maya_core::work::action::{CloseHow, CreatedBy, OpKind};
+        let (hub, _, _, _) = work_hub(true);
+        assert!(hub.work_add("  ".into(), None, None).is_err(), "a blank title");
+        assert!(hub.work_add("t".into(), None, Some("javascript:alert(1)".into())).is_err(), "a link that is not the web");
+        assert!(hub.requested.lock().unwrap().is_empty(), "refused here");
+        // No main listens in the test: each reaches the lane, which says so.
+        assert_eq!(hub.work_add("Rotate the token".into(), Some(" ".into()), Some("https://x.test".into())), Err(NOT_CONNECTED.to_string()));
+        assert_eq!(hub.work_close("a".into(), CloseHow::Done), Err(NOT_CONNECTED.to_string()));
+        assert_eq!(hub.work_reopen("a".into()), Err(NOT_CONNECTED.to_string()));
+        assert_eq!(hub.work_edit("a".into(), "New".into(), None, None), Err(NOT_CONNECTED.to_string()));
+        let sent = hub.requested.lock().unwrap().clone();
+        let ops: Vec<_> = sent.into_iter().map(|r| match r {
+            Request::Action(op) => op,
+            other => panic!("not an action: {other:?}"),
+        }).collect();
+        assert!(ops.iter().all(|o| o.by == CreatedBy::You && !o.id.is_empty() && o.at > 0 && o.origin.is_none()));
+        assert_eq!(ops[0].kind, OpKind::Add { title: "Rotate the token".into(), detail: None, link: Some("https://x.test".into()), source: None });
+        assert_eq!(ops[1].kind, OpKind::Close { item: "a".into(), how: CloseHow::Done });
+        assert_eq!(ops[2].kind, OpKind::Reopen { item: "a".into() });
+        assert_eq!(ops[3].kind, OpKind::Edit { item: "a".into(), title: Some("New".into()), detail: Some(None), link: Some(None) });
+        assert_ne!(ops[0].id, ops[1].id);
+        // A deployment and a review go as their own requests.
+        assert_eq!(hub.work_deployment("o/r".into(), 9, vec![1, 2], false), Err(NOT_CONNECTED.to_string()));
+        let pr: maya_core::reviews::ReviewPr = serde_json::from_value(serde_json::json!({"number": 4, "forge": "github", "repo": "o/r", "title": "t", "author": "a", "url": "https://github.com/o/r/pull/4", "isDraft": false, "updatedAt": "", "reasons": [], "myReview": null, "prReview": null, "prReviewers": []})).unwrap();
+        assert_eq!(hub.work_review(pr.clone()), Err(NOT_CONNECTED.to_string()));
+        let sent = hub.requested.lock().unwrap();
+        assert_eq!(sent[4], Request::Deployment { run_id: 9, repo: "o/r".into(), environment_ids: vec![1, 2], approve: false });
+        assert_eq!(sent[5], Request::Review { pr });
+    }
+
+    #[test]
+    fn a_main_too_old_for_my_work_is_not_sent_a_change() {
+        let (hub, _, _, notify) = work_hub(true);
+        notify.main_caps(&[]);
+        assert_eq!(hub.work_close("a".into(), maya_core::work::action::CloseHow::Done), Err("Your main Maya is too old for My Work.".to_string()));
+        assert!(hub.requested.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_pull_request_opens_from_the_mains_list_only() {
+        let (hub, _, _, notify) = work_hub(true);
+        let pr: maya_core::reviews::ReviewPr = serde_json::from_value(serde_json::json!({"number": 4, "forge": "github", "repo": "o/r", "title": "t", "author": "a", "url": "https://github.com/o/r/pull/4", "isDraft": false, "updatedAt": "", "reasons": [], "myReview": null, "prReview": null, "prReviewers": []})).unwrap();
+        notify.work(WorkSnapshot { prs: vec![pr], ..WorkSnapshot::default() });
+        assert_eq!(hub.work_pr_url("o/r", 4), Ok("https://github.com/o/r/pull/4".to_string()));
+        assert!(hub.work_pr_url("o/r", 5).is_err());
     }
 
     #[test]

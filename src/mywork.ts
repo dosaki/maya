@@ -31,9 +31,18 @@ export interface MyWorkDeps {
   nextFor?(card: Card): number;
 }
 
-/** How the page is laid out; only the desktop's so far. */
+/** One of the page's three columns. */
+export type MyWorkColumn = "todo" | "awaiting" | "completed";
+
+/**
+ * How the page is laid out: the desktop's three columns side by side, or
+ * the phone's one column at a time (chosen by its strip), with each row's
+ * buttons under its text and no folder in the add row's More.
+ */
 export interface MyWorkOptions {
-  layout?: "desktop";
+  layout?: "desktop" | "phone";
+  /** The phone's shown column; To do when not said. */
+  column?: MyWorkColumn;
 }
 
 export const TOO_OLD = "Your main Maya is too old for My Work.";
@@ -105,10 +114,20 @@ export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Ca
   paint(root, page);
 }
 
+function phone(page: Page): boolean {
+  return page.opts.layout === "phone";
+}
+
 function paint(root: HTMLElement, page: Page): void {
   page.rows = page.view && !page.view.mainTooOld ? buildTodo(page.view, page.board, page.now) : [];
-  const fresh = el("div", "mywork");
-  fresh.append(renderTodo(page), cardColumn(page, "awaiting", "Awaiting decision"), cardColumn(page, "completed", "Completed"));
+  const fresh = el("div", phone(page) ? "mywork mywork--phone" : "mywork");
+  const columns: Record<MyWorkColumn, () => HTMLElement> = {
+    todo: () => renderTodo(page),
+    awaiting: () => cardColumn(page, "awaiting", "Awaiting decision"),
+    completed: () => cardColumn(page, "completed", "Completed"),
+  };
+  const shown: MyWorkColumn[] = phone(page) ? [page.opts.column ?? "todo"] : ["todo", "awaiting", "completed"];
+  fresh.append(...shown.map((c) => columns[c]()));
   const old = root.querySelector(":scope > .mywork");
   if (old) morph(old, fresh);
   else root.append(fresh);
@@ -164,14 +183,14 @@ function renderTodo(page: Page): HTMLElement {
   if (view.notice) scroll.append(el("div", "todo__notice", view.notice));
   for (const e of view.snapshot.errors) scroll.append(el("div", "reviews__error", e.message));
   const list = el("div", "todo");
-  list.append(addRow(ui));
-  if (ui.more) list.append(moreFields(ui));
+  list.append(addRow(ui, phone(page)));
+  if (ui.more) list.append(moreFields(ui, phone(page)));
   for (const r of rows) list.append(renderRow(r, page));
   scroll.append(list);
   return col;
 }
 
-function addRow(ui: Ui): HTMLElement {
+function addRow(ui: Ui, onPhone: boolean): HTMLElement {
   const row = el("div", "todo__add");
   row.dataset.row = "add";
   const plus = el("span", "todo__plus", "+");
@@ -182,14 +201,14 @@ function addRow(ui: Ui): HTMLElement {
   input.placeholder = "Add an action item";
   input.setAttribute("aria-label", "New action item");
   input.disabled = ui.busy.has("add");
-  const more = action(iconButton("more", "More: detail, link, folder", "todo__btn todo__btn--quiet"), "todo-more");
+  const more = action(iconButton("more", onPhone ? "More: detail, link" : "More: detail, link, folder", "todo__btn todo__btn--quiet"), "todo-more");
   more.setAttribute("aria-expanded", String(ui.more));
   row.append(plus, input, more);
   return row;
 }
 
-/** The add row's More: a detail, a link, and the folder the item is about. */
-function moreFields(ui: Ui): HTMLElement {
+/** The add row's More: a detail, a link, and (not on the phone, which has no folders to pick) the folder the item is about. */
+function moreFields(ui: Ui, onPhone: boolean): HTMLElement {
   const box = el("div", "todo__more");
   const detail = el("textarea", "todo__field");
   detail.name = "detail";
@@ -201,6 +220,17 @@ function moreFields(ui: Ui): HTMLElement {
   link.name = "link";
   link.placeholder = "Link (https://…)";
   link.setAttribute("aria-label", "Link");
+  const bar = el("div", "todo__bar");
+  if (onPhone) bar.append(el("span", "todo__spacer"));
+  else bar.append(folderPicker(ui));
+  const add = textButton("card__btn card__btn--primary", "todo-add", "Add");
+  add.disabled = ui.busy.has("add");
+  bar.append(add);
+  box.append(detail, link, bar);
+  return box;
+}
+
+function folderPicker(ui: Ui): HTMLSelectElement {
   const dir = el("select", "todo__field");
   dir.name = "dir";
   dir.setAttribute("aria-label", "Folder");
@@ -212,12 +242,7 @@ function moreFields(ui: Ui): HTMLElement {
     o.value = d;
     dir.append(o);
   }
-  const bar = el("div", "todo__bar");
-  const add = textButton("card__btn card__btn--primary", "todo-add", "Add");
-  add.disabled = ui.busy.has("add");
-  bar.append(dir, add);
-  box.append(detail, link, bar);
-  return box;
+  return dir;
 }
 
 function tick(r: TodoRow, now: number): HTMLElement {
@@ -398,7 +423,8 @@ async function addItem(root: HTMLElement, page: Page): Promise<void> {
   const title = given(input?.value);
   if (!input || !title) return;
   const more = page.ui.more ? root.querySelector(".todo__more") : null;
-  const args = { title, detail: given(field(more, "detail")), link: given(field(more, "link")), dir: given(field(more, "dir")) };
+  const fields = { title, detail: given(field(more, "detail")), link: given(field(more, "link")) };
+  const args = phone(page) ? fields : { ...fields, dir: given(field(more, "dir")) };
   if (!(await run(root, page, "add", "work_add", args))) return;
   input.value = "";
   for (const f of more?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea") ?? []) f.value = "";
@@ -418,7 +444,7 @@ async function saveEdit(root: HTMLElement, page: Page, r: TodoRow, form: Element
 function toggleMore(root: HTMLElement, page: Page): void {
   page.ui.more = !page.ui.more;
   paint(root, page);
-  if (!page.ui.more || page.ui.dirs !== null) return;
+  if (!page.ui.more || page.ui.dirs !== null || phone(page)) return;
   page.deps.listDirs().then(
     (dirs) => {
       page.ui.dirs = dirs;

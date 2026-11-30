@@ -3,9 +3,10 @@
 //! the Android side is behind `Alerts`, so this is tested on the host.
 
 use maya_core::answer::Pick;
-use maya_core::model::{AwaitKind, Card, State};
+use maya_core::model::{AwaitKind, Card, Harness, State};
 use maya_core::net::protocol::CommandKind;
 use maya_core::notify::body_for;
+use maya_core::work::action::{ActionItem, CreatedBy};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -201,6 +202,54 @@ fn post_for(c: &Card, kind: Kind, body: String) -> Post {
         Kind::Finished => body.clone(),
     };
     Post { id: notification_id(&c.session_id), kind, title: title_for(c), body, long_body, buttons: buttons_for(c, kind), session_id: c.session_id.clone(), spoken: maya_core::notify::spoken_line(c), quiet: false, update: false }
+}
+
+/// What a tap on an action item's notification hands the page in place of
+/// a session: open the My Work tab.
+pub const MY_WORK_TAP: &str = "maya:my-work";
+
+/// An action item's notification id: below zero, so it is never a
+/// session's, and a tap on it opens My Work with nothing to look up.
+pub fn work_notification_id(item_id: &str) -> i32 {
+    -notification_id(&format!("my-work:{item_id}"))
+}
+
+pub fn is_work_notification(id: i32) -> bool {
+    id < 0
+}
+
+/// Who added an item, as its notification names them.
+pub fn agent_label(by: &CreatedBy) -> String {
+    match by {
+        CreatedBy::Agent { label: Some(l), .. } if !l.trim().is_empty() => l.trim().to_string(),
+        CreatedBy::Agent { harness: Harness::Other, .. } => "An agent".into(),
+        CreatedBy::Agent { harness, .. } => maya_core::launch::label(*harness).into(),
+        CreatedBy::You => "You".into(),
+        CreatedBy::Maya => "Maya".into(),
+    }
+}
+
+/// The notification for an item an agent added: who added it over its
+/// title, its detail pulled down. On the Decisions channel, behind the
+/// switch an ask's notification follows; no buttons.
+pub fn work_post(item: &ActionItem) -> Post {
+    let who = agent_label(&item.created_by);
+    let long_body = match item.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => format!("{}\n\n{d}", item.title),
+        None => item.title.clone(),
+    };
+    Post {
+        id: work_notification_id(&item.id),
+        kind: Kind::Decision,
+        title: format!("{who} added an action item"),
+        body: item.title.clone(),
+        long_body: maya_core::state::truncate(&long_body, LONG_BODY_CHARS),
+        buttons: vec![],
+        session_id: MY_WORK_TAP.into(),
+        spoken: Some(format!("{who} added: {}", item.title)),
+        quiet: false,
+        update: false,
+    }
 }
 
 impl Posted {
