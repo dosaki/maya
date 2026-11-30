@@ -132,6 +132,8 @@ describe("buildTodo", () => {
     expect(line("u")).toEqual(["Codex"]);
     expect(line("y")).toEqual(["You"]);
     expect(rows.find((r) => r.kind === "review")!.line).toEqual(["acme/web #88 · omar"]);
+    expect(rows.find((r) => r.kind === "deployment")!.title).toBe("fix: rotate to production");
+    expect(buildTodo(view({ prs: [pr(6, { reasons: ["assigned"], prReview: "approved" })] }), [], NOW)[0].line).toEqual(["acme/web #6"]);
     expect(rows.find((r) => r.kind === "deployment")!.line).toEqual(["acme/billing-api · main"]);
   });
 });
@@ -161,6 +163,9 @@ describe("openSession", () => {
     const c = card("s2", { pr: { number: 7, url: mine.url, state: "open" } });
     expect(openSession(r, [card("s3"), c])).toEqual({ kind: "card", card: c });
     expect(openSession(r, [card("s3")])).toBeNull();
+    const gone = buildTodo(view({ recent: [{ kind: "myPr", key: mine.url, title: "t", line: "l", why: "merged", at: NOW - H }] }), [], NOW)[0];
+    expect(openSession(gone, [card("s3")])).toBeNull();
+    expect(openSession(gone, [card("s3"), c])).toEqual({ kind: "card", card: c });
     const rev = buildTodo(view({ prs: [pr(8)] }), [], NOW)[0];
     expect(openSession(rev, [card("s2", { pr: { number: 8, url: rev.link!, state: "open" } })])).toBeNull();
   });

@@ -404,9 +404,9 @@ fn pr_done(pr: &ReviewPr, why: &str, now: u64) -> RecentDone {
 fn run_done(run: &DeploymentRun, why: &str, now: u64) -> RecentDone {
     let title = match &run.wait {
         RunWait::Approval { environments } if !environments.is_empty() => {
-            format!("{} to {}", run.workflow, environments.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "))
+            format!("{} to {}", run.title, environments.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", "))
         }
-        _ => run.workflow.clone(),
+        _ => run.title.clone(),
     };
     RecentDone { kind: RecentKind::Deployment, key: run.run_id.to_string(), title, line: format!("{} · {}", run.repo, run.branch), why: why.into(), at: now }
 }
@@ -854,7 +854,7 @@ mod tests {
         );
         assert!(recent.iter().all(|r| r.at == 1_000));
         assert_eq!((recent[0].title.as_str(), recent[0].line.as_str()), ("PR 1", "acme/web #1 · omar"));
-        assert_eq!((recent[2].title.as_str(), recent[2].line.as_str()), ("Deploy to production", "acme/billing-api · main"));
+        assert_eq!((recent[2].title.as_str(), recent[2].line.as_str()), ("fix: rotate to production", "acme/billing-api · main"));
     }
 
     #[test]

@@ -79,7 +79,7 @@ function prRow(p: ReviewPr): TodoRow | null {
     return { ...base, key: p.url, kind: "review", line: [`${p.repo} ${prRef(p)} · ${p.author}`], tickHint: TICK_HINT.review };
   }
   if (p.reasons.includes("assigned") && (p.prReview === "approved" || p.prReview === "changesRequested")) {
-    return { ...base, key: p.url, kind: "myPr", line: [`${p.repo} ${prRef(p)} · ${p.prReviewers.join(", ")}`], review: p.prReview, tickHint: TICK_HINT.myPr };
+    return { ...base, key: p.url, kind: "myPr", line: [p.prReviewers.length ? `${p.repo} ${prRef(p)} · ${p.prReviewers.join(", ")}` : `${p.repo} ${prRef(p)}`], review: p.prReview, tickHint: TICK_HINT.myPr };
   }
   return null;
 }
@@ -89,7 +89,7 @@ function runRow(r: DeploymentRun): TodoRow {
   return {
     key: String(r.runId),
     kind: "deployment",
-    title: envs ? `Deploy to ${envs}: ${r.title}` : `Deploy: ${r.title}`,
+    title: envs ? `${r.title} to ${envs}` : r.title,
     line: [`${r.repo} · ${r.branch}`],
     age: time(r.since),
     done: null,
@@ -136,7 +136,9 @@ export function buildTodo(view: WorkView, board: Card[], now: number): TodoRow[]
  */
 export function openSession(row: TodoRow, board: Card[]): OpenTarget | null {
   if (row.kind === "myPr") {
-    const c = board.find((c) => c.pr?.url === row.pr?.url);
+    const url = row.pr?.url ?? row.key;
+    if (!url) return null;
+    const c = board.find((c) => c.pr?.url === url);
     return c ? { kind: "card", card: c } : null;
   }
   if (row.kind !== "action") return null;
