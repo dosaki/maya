@@ -4,7 +4,7 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
 import { setLocalMachine } from "./machines";
-import { closeResume, openResume, renderResume } from "./resume";
+import { closeResume, openResume, openResumeAt, renderResume } from "./resume";
 import { setNativeOpener } from "./nativeopen";
 
 const NOW = Date.parse("2026-09-29T11:00:00Z");
@@ -394,5 +394,31 @@ describe("resume flow", () => {
     const sessionCalls = invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions");
     expect(sessionCalls).toHaveLength(1);
     expect(sessionCalls[0][1]).toEqual({ dir: "maya", machine: "", agent: "codex" });
+  });
+
+  it("opens at a given session: its machine, folder and agent, with its row marked", async () => {
+    localStorage.setItem("maya.resume.dir", "eye");
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "l", platform: "macos", connected: true }]);
+      if (cmd === "get_config") return Promise.resolve({ agent: null });
+      if (cmd === "list_agents") return Promise.resolve({ agents: [{ harness: "claude-code", models: [], efforts: [], modes: [] }, { harness: "codex", models: [], efforts: [], modes: [] }], names: true });
+      if (cmd === "list_project_dirs") return Promise.resolve(["eye"]);
+      if (cmd === "list_resumable_sessions") return Promise.resolve([{ id: "other", title: "O", lastActiveMs: 1, running: false }, { id: "s9", title: "T", lastActiveMs: 1, running: false }]);
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openResumeAt({ machine: "laptop", dir: "/w/maya", agent: "codex", session: "s9" });
+    await flush();
+    const calls = invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions");
+    expect(calls.map((c) => c[1])).toEqual([{ dir: "/w/maya", machine: "laptop", agent: "codex" }]);
+    expect(document.querySelector<HTMLSelectElement>("select[name=machine]")!.value).toBe("laptop");
+    expect(document.querySelector<HTMLSelectElement>("select[name=dir]")!.value).toBe("/w/maya");
+    expect(document.querySelector<HTMLSelectElement>("select[name=agent]")!.value).toBe("codex");
+    expect([...document.querySelectorAll<HTMLElement>(".resume__row--focus")].map((r) => r.dataset.id)).toEqual(["s9"]);
+    closeResume();
+    // A machine that is not connected (or this one, by its name) is this Mac.
+    invoke.mockClear();
+    await openResumeAt({ machine: "my-mac", dir: "/w/maya", agent: "claude-code", session: "s9" });
+    await flush();
+    expect(invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions").map((c) => c[1])).toEqual([{ dir: "/w/maya", machine: "", agent: "claude-code" }]);
   });
 });

@@ -1,0 +1,342 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cardActionFor } from "./actions";
+import { renderCard } from "./card";
+import { makeClickGuard } from "./clickguard";
+import { TICK_HINT } from "./mywork-model";
+import { renderMyWork, type MyWorkDeps } from "./mywork";
+import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
+
+const H = 3_600_000;
+const NOW = Date.parse("2026-11-30T12:00:00Z");
+
+const item = (id: string, over: Partial<ActionItem> = {}): ActionItem => ({
+  id,
+  title: `item ${id}`,
+  createdBy: { kind: "you" },
+  createdAt: NOW - H,
+  updatedAt: NOW - H,
+  ...over,
+});
+const pr = (n: number, over: Partial<ReviewPr> = {}): ReviewPr => ({
+  number: n,
+  forge: "github",
+  repo: "acme/web",
+  title: `pr ${n}`,
+  author: "omar",
+  url: `https://github.com/acme/web/pull/${n}`,
+  isDraft: false,
+  updatedAt: new Date(NOW - 2 * H).toISOString(),
+  reasons: ["review"],
+  myReview: null,
+  prReview: null,
+  prReviewers: [],
+  ...over,
+});
+const run = (id: number): DeploymentRun => ({
+  repo: "acme/billing-api",
+  runId: id,
+  runNumber: id,
+  workflow: "Deploy",
+  branch: "main",
+  sha: "abc",
+  title: "Release 2.14.0",
+  actor: "jane",
+  url: `https://github.com/acme/billing-api/actions/runs/${id}`,
+  since: new Date(NOW - 3 * H).toISOString(),
+  wait: { kind: "approval", environments: [{ id: 11, name: "production" }, { id: 12, name: "eu" }] },
+});
+const view = (snap: Partial<WorkView["snapshot"]> = {}, over: Partial<WorkView> = {}): WorkView => ({
+  snapshot: { actions: [], prs: [], deployments: [], recent: [], errors: [], deploymentsChecked: true, ...snap },
+  mainTooOld: false,
+  role: "main",
+  canAnswerDeployments: true,
+  notice: null,
+  ...over,
+});
+const card = (sessionId: string, over: Partial<Card> = {}): Card => ({
+  sessionId,
+  pid: 1,
+  name: `card ${sessionId}`,
+  cwd: "/Users/x/dev/eye",
+  state: "idle",
+  stateSince: NOW - 90_000,
+  snippet: "",
+  awaiting: null,
+  hasInbox: false,
+  harness: "claude-code",
+  pr: null,
+  context: null,
+  ...over,
+});
+const asking = (sessionId: string): Card =>
+  card(sessionId, {
+    state: "awaiting",
+    awaiting: { kind: "question", detail: "Which one?", questions: [{ question: "Which one?", header: "Pick", options: [{ label: "A", description: "" }, { label: "B", description: "" }], multiSelect: false }] },
+  });
+
+function deps(): MyWorkDeps & { invoke: ReturnType<typeof vi.fn> } {
+  return {
+    invoke: vi.fn(async () => null),
+    toast: vi.fn(),
+    review: vi.fn(),
+    openSession: vi.fn(),
+    listDirs: vi.fn(async () => ["/Users/x/dev/eye"]),
+    cards: { guard: makeClickGuard(), act: vi.fn(), newSession: vi.fn(), resumeSession: vi.fn() },
+  };
+}
+
+let root: HTMLElement;
+beforeEach(() => {
+  document.body.innerHTML = "";
+  root = document.createElement("section");
+  root.id = "mywork";
+  document.body.append(root);
+});
+
+const row = (key: string) => root.querySelector<HTMLElement>(`.todo__row[data-row="${CSS.escape(key)}"]`)!;
+const flush = () => new Promise((r) => setTimeout(r, 0));
+
+describe("renderMyWork", () => {
+  it("renders_three_columns_with_counts", () => {
+    const v = view({ actions: [item("a"), item("b"), item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })], prs: [pr(1)] });
+    const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4")];
+    renderMyWork(root, v, board, NOW, deps());
+    const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Awaiting decision", "Completed"]);
+    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "1"]);
+    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--awaiting", "column column--completed"]);
+    // The board's own order: the most recent state change first.
+    expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
+    expect(root.querySelectorAll(".todo__row").length).toBe(4);
+    expect(row("action:d").classList.contains("todo__row--done")).toBe(true);
+  });
+
+  it("a_hostile_title_is_text", () => {
+    const hostile = "<img src=x onerror=alert(1)>";
+    renderMyWork(root, view({ actions: [item("h", { title: hostile, createdBy: { kind: "agent", harness: "codex", label: "<b>x</b>" } })] }), [], NOW, deps());
+    expect(root.querySelector("img")).toBeNull();
+    expect(root.querySelector("b")).toBeNull();
+    expect(row("action:h").querySelector(".todo__title")?.textContent).toBe(hostile);
+    expect(row("action:h").querySelector(".todo__meta")?.textContent).toContain("Codex in <b>x</b>");
+  });
+
+  it("ticking_an_action_item_closes_it", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a1")] }), [], NOW, d);
+    const tick = row("action:a1").querySelector<HTMLButtonElement>("button.tick")!;
+    expect(tick.getAttribute("aria-label")).toBe("Done: item a1");
+    tick.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_close", { id: "a1", how: "done" });
+  });
+
+  it("ticking_a_done_item_reopens_it", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a1", { closed: { how: "done", by: { kind: "you" }, at: NOW - 40 * 60_000 } })] }), [], NOW, d);
+    const r = row("action:a1");
+    expect(r.querySelector(".todo__meta")?.textContent).toContain("done 40m ago");
+    const tick = r.querySelector<HTMLButtonElement>("button.tick")!;
+    expect(tick.classList.contains("tick--done")).toBe(true);
+    expect(tick.getAttribute("aria-pressed")).toBe("true");
+    tick.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_reopen", { id: "a1" });
+  });
+
+  it("auto rows' tick is inert, with its hint as title", () => {
+    const d = deps();
+    const v = view({ prs: [pr(1)], deployments: [run(9)], recent: [{ kind: "review", key: "https://github.com/acme/web/pull/5", title: "old", line: "acme/web #5 · omar", why: "you approved", at: NOW - 3 * H }] });
+    renderMyWork(root, v, [], NOW, d);
+    const review = row("https://github.com/acme/web/pull/1").querySelector<HTMLElement>(".tick")!;
+    expect(review.tagName).toBe("SPAN");
+    expect(review.classList.contains("tick--auto")).toBe(true);
+    expect(review.title).toBe(TICK_HINT.review);
+    expect(row("9").querySelector<HTMLElement>(".tick")!.title).toBe(TICK_HINT.deployment);
+    review.click();
+    const done = row("https://github.com/acme/web/pull/5");
+    expect(done.querySelector(".tick")?.tagName).toBe("SPAN");
+    expect(done.querySelector(".todo__meta")?.textContent).toContain("you approved");
+    done.querySelector<HTMLElement>(".tick")!.click();
+    expect(d.invoke).not.toHaveBeenCalled();
+  });
+
+  it("buttons_are_icons_with_labels", () => {
+    const linked = item("a", { source: { machine: "mac", dir: "/w", harness: "claude-code", session: "s1" } });
+    const mine = pr(2, { reasons: ["assigned"], prReview: "approved", prReviewers: ["priya"] });
+    const v = view({ actions: [linked], prs: [pr(1), mine], deployments: [run(9)] });
+    renderMyWork(root, v, [card("s1"), card("s2", { pr: { number: 2, url: mine.url, state: "open", forge: "github" } as Card["pr"] })], NOW, deps());
+    const buttons = [...root.querySelectorAll<HTMLButtonElement>(".todo__row button, .todo__add button")];
+    expect(buttons.length).toBeGreaterThan(0);
+    for (const b of buttons) {
+      expect(b.getAttribute("aria-label"), b.outerHTML).toBeTruthy();
+      expect(b.querySelector("svg"), b.outerHTML).not.toBeNull();
+      expect(b.textContent?.trim(), b.outerHTML).toBe("");
+    }
+    const labels = (key: string) => [...row(key).querySelectorAll(".todo__acts button")].map((b) => b.getAttribute("aria-label"));
+    expect(labels("action:a")).toEqual(["Open session", "Edit"]);
+    expect(labels(pr(1).url)).toEqual(["Review", "Open on GitHub"]);
+    expect(labels(mine.url)).toEqual(["Open session", "Open on GitHub"]);
+    expect(labels("9")).toEqual(["Approve", "Reject"]);
+    expect(root.querySelector(".todo__add button")?.getAttribute("aria-label")).toBe("More: detail, link, folder");
+  });
+
+  it("awaiting_and_completed_use_render_card", () => {
+    const d = deps();
+    const c = asking("s1");
+    const done = card("s3", { state: "completed", snippet: "All green." });
+    renderMyWork(root, view(), [c, done], NOW, d);
+    const shown = root.querySelector<HTMLElement>(".column--awaiting .card")!;
+    expect(shown.outerHTML).toBe(renderCard(c, NOW).outerHTML);
+    expect(root.querySelector(".column--completed .card")!.outerHTML).toBe(renderCard(done, NOW).outerHTML);
+    const option = shown.querySelector<HTMLButtonElement>("[data-action=answer]")!;
+    option.click();
+    expect(d.cards.act).toHaveBeenCalledWith(option);
+    expect(cardActionFor(option)).toMatchObject({ kind: "answer", sessionId: "s1", optionIndex: 0 });
+  });
+
+  it("the Sessions row's buttons do what the Idle column's do", () => {
+    const d = deps();
+    renderMyWork(root, view(), [], NOW, d);
+    const sessions = root.querySelector(".todo__sessions")!;
+    const add = sessions.querySelector<HTMLButtonElement>(".column__add[data-action=new-session]")!;
+    const resume = sessions.querySelector<HTMLButtonElement>(".column__add[data-action=resume-session]")!;
+    expect(resume.querySelector("svg.icon-resume")).not.toBeNull();
+    add.click();
+    resume.click();
+    expect(d.cards.newSession).toHaveBeenCalledTimes(1);
+    expect(d.cards.resumeSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("repaint_keeps_nodes", () => {
+    const d = deps();
+    const v = view({ actions: [item("a"), item("b")], prs: [pr(1)] });
+    const board = [asking("s1")];
+    renderMyWork(root, v, board, NOW, d);
+    const before = [row("action:a"), row("action:b"), row(pr(1).url), root.querySelector(".card")];
+    const input = root.querySelector<HTMLInputElement>(".todo__input")!;
+    input.value = "half typed";
+    renderMyWork(root, view({ actions: [item("c", { createdAt: NOW }), item("a"), item("b")], prs: [pr(1)] }), board, NOW + 1000, d);
+    expect([row("action:a"), row("action:b"), row(pr(1).url), root.querySelector(".card")]).toEqual(before);
+    expect(root.querySelector<HTMLInputElement>(".todo__input")).toBe(input);
+    expect(input.value).toBe("half typed");
+    expect(root.querySelectorAll(".mywork").length).toBe(1);
+  });
+
+  it("too_old_main_message", () => {
+    renderMyWork(root, view({ actions: [item("a")] }, { mainTooOld: true, role: "assistant" }), [asking("s1")], NOW, deps());
+    expect(root.querySelector(".column--todo")?.textContent).toContain("Your main Maya is too old for My Work.");
+    expect(root.querySelector(".todo__row")).toBeNull();
+    expect(root.querySelector(".todo__add")).toBeNull();
+    expect(root.querySelector(".column--awaiting .card")).not.toBeNull();
+  });
+
+  it("shows the notice and the forge errors at the top of the list", () => {
+    renderMyWork(root, view({ errors: [{ forge: "gitlab", message: "GitLab check failed: 401" }] }, { notice: "The list could not be read." }), [], NOW, deps());
+    const lines = [...root.querySelectorAll(".column--todo .todo__notice, .column--todo .reviews__error")].map((n) => n.textContent);
+    expect(lines).toEqual(["The list could not be read.", "GitLab check failed: 401"]);
+  });
+
+  it("a deployment it cannot answer has its buttons off, saying where to answer", () => {
+    const d = deps();
+    renderMyWork(root, view({ deployments: [run(9)] }, { role: "assistant", canAnswerDeployments: false }), [], NOW, d);
+    const [approve, reject] = [...row("9").querySelectorAll<HTMLButtonElement>(".todo__acts button")];
+    for (const [b, label] of [[approve, "Approve"], [reject, "Reject"]] as const) {
+      expect(b.disabled).toBe(true);
+      expect(b.title).toBe("Answer it on the main");
+      expect(b.getAttribute("aria-label")).toBe(label);
+    }
+  });
+
+  it("approve and reject answer the deployment with the environments shown", async () => {
+    const d = deps();
+    renderMyWork(root, view({ deployments: [run(9)] }), [], NOW, d);
+    row("9").querySelector<HTMLButtonElement>("[aria-label=Reject]")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_deployment", { repo: "acme/billing-api", runId: 9, environmentIds: [11, 12], approve: false });
+    // In flight: the row's buttons wait for the answer.
+    expect(row("9").querySelector<HTMLButtonElement>("[aria-label=Approve]")!.disabled).toBe(true);
+    await flush();
+    expect(row("9").querySelector<HTMLButtonElement>("[aria-label=Approve]")!.disabled).toBe(false);
+    row("9").querySelector<HTMLButtonElement>("[aria-label=Approve]")!.click();
+    expect(d.invoke).toHaveBeenLastCalledWith("work_deployment", { repo: "acme/billing-api", runId: 9, environmentIds: [11, 12], approve: true });
+  });
+
+  it("drops a row click just after a repaint moved a row under the pointer", () => {
+    const d = deps();
+    renderMyWork(root, view({ deployments: [run(9)] }), [], NOW, d);
+    d.cards.guard.markPaint(Date.now());
+    row("9").querySelector<HTMLButtonElement>("[aria-label=Approve]")!.click();
+    expect(d.invoke).not.toHaveBeenCalled();
+  });
+
+  it("review, open on the forge and open session go where the row points", () => {
+    const d = deps();
+    const linked = item("a", { source: { machine: "laptop", dir: "/w", harness: "codex", session: "gone" } });
+    renderMyWork(root, view({ actions: [linked], prs: [pr(1, { forge: "gitlab", repo: "g/sub/r" })] }), [], NOW, d);
+    const r = row(pr(1).url);
+    r.querySelector<HTMLButtonElement>("[aria-label=Review]")!.click();
+    expect(d.review).toHaveBeenCalledWith(expect.objectContaining({ number: 1, repo: "g/sub/r" }));
+    r.querySelector<HTMLButtonElement>("[aria-label='Open on GitLab']")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("open_review_pr", { forge: "gitlab", repo: "g/sub/r", number: 1 });
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label='Open session']")!.click();
+    expect(d.openSession).toHaveBeenCalledWith({ kind: "history", machine: "laptop", dir: "/w", harness: "codex", session: "gone" });
+  });
+
+  it("Enter in the add box adds an item, with the More fields when open", async () => {
+    const d = deps();
+    renderMyWork(root, view(), [], NOW, d);
+    const input = root.querySelector<HTMLInputElement>(".todo__input")!;
+    input.value = "  ";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(d.invoke).not.toHaveBeenCalled();
+    input.value = "Rotate the token";
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(d.invoke).toHaveBeenCalledWith("work_add", { title: "Rotate the token", detail: null, link: null, dir: null });
+    await flush();
+    expect(input.value).toBe("");
+
+    root.querySelector<HTMLButtonElement>("[aria-label='More: detail, link, folder']")!.click();
+    await flush();
+    const more = root.querySelector<HTMLElement>(".todo__more")!;
+    expect([...more.querySelectorAll("option")].map((o) => o.value)).toEqual(["", "/Users/x/dev/eye"]);
+    input.value = "Read it";
+    more.querySelector<HTMLTextAreaElement>("textarea")!.value = "the detail";
+    more.querySelector<HTMLInputElement>("input[name=link]")!.value = "https://example.com/a";
+    more.querySelector<HTMLSelectElement>("select")!.value = "/Users/x/dev/eye";
+    more.querySelector<HTMLButtonElement>("[data-action=todo-add]")!.click();
+    expect(d.invoke).toHaveBeenLastCalledWith("work_add", { title: "Read it", detail: "the detail", link: "https://example.com/a", dir: "/Users/x/dev/eye" });
+  });
+
+  it("the Edit form saves, cancels and deletes", async () => {
+    const d = deps();
+    const v = view({ actions: [item("a", { detail: "why", link: "https://example.com/x" })] });
+    renderMyWork(root, v, [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    const form = row("action:a").querySelector<HTMLFormElement>("form.todo__edit")!;
+    expect(form.querySelector<HTMLInputElement>("input[name=title]")!.value).toBe("item a");
+    expect(form.querySelector<HTMLTextAreaElement>("textarea[name=detail]")!.value).toBe("why");
+    expect(form.querySelector<HTMLInputElement>("input[name=link]")!.value).toBe("https://example.com/x");
+    // A repaint while editing keeps the form and what was typed.
+    form.querySelector<HTMLInputElement>("input[name=title]")!.value = "item A";
+    renderMyWork(root, v, [], NOW + 1000, d);
+    expect(row("action:a").querySelector("form.todo__edit")).toBe(form);
+    form.querySelector<HTMLButtonElement>("[data-action=todo-save]")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_edit", { id: "a", title: "item A", detail: "why", link: "https://example.com/x" });
+    await flush();
+    expect(row("action:a").querySelector("form.todo__edit")).toBeNull();
+
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-cancel]")!.click();
+    expect(row("action:a").querySelector("form.todo__edit")).toBeNull();
+
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-delete]")!.click();
+    expect(d.invoke).toHaveBeenLastCalledWith("work_close", { id: "a", how: "deleted" });
+  });
+
+  it("a failed command says why", async () => {
+    const d = deps();
+    d.invoke.mockRejectedValueOnce("no such action item");
+    renderMyWork(root, view({ actions: [item("a")] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("button.tick")!.click();
+    await flush();
+    expect(d.toast).toHaveBeenCalledWith("no such action item");
+  });
+});
