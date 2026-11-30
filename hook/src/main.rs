@@ -6,6 +6,7 @@
 //! As `maya-hook statusline` it is Claude Code's status line on Windows:
 //! it runs the user's own status line command, records the payload's usage
 //! and limits for Maya, and prints that command's output unchanged.
+mod mcp;
 use maya_core::hook_install::{append_record, event_name, record_token, TOKEN_ONLY_EVENTS};
 use maya_core::statusline::{recorded_from, write_recorded, INNER_FILE};
 use std::io::{Read, Write};
@@ -17,6 +18,10 @@ use std::time::Duration;
 const INNER_CAP: Duration = Duration::from_secs(5);
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        run_mcp();
+        return;
+    }
     let mut payload = String::new();
     if std::io::stdin().read_to_string(&mut payload).is_err() {
         return;
@@ -88,4 +93,28 @@ fn run_inner(inner: &str, payload: &str) -> Vec<u8> {
             Vec::new()
         }
     }
+}
+
+/// `maya-hook mcp`: the action item tools over stdio. It never reads
+/// stdin as a hook payload.
+fn run_mcp() {
+    let Some(home) = dirs::home_dir() else { return };
+    let env = mcp::McpEnv {
+        claude_dir: home.join(".claude"),
+        ppid: parent_pid(),
+        cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        wait: Duration::from_secs(2),
+    };
+    mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &env);
+}
+
+#[cfg(unix)]
+fn parent_pid() -> u32 {
+    std::os::unix::process::parent_id()
+}
+
+#[cfg(windows)]
+fn parent_pid() -> u32 {
+    let me = std::process::id();
+    maya_core::win_process::tree().into_iter().find(|(pid, _)| *pid == me).map(|(_, parent)| parent).unwrap_or(0)
 }
