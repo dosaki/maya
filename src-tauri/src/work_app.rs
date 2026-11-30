@@ -108,10 +108,11 @@ pub struct WorkService {
     /// The connection to the main went down and no new one has started:
     /// the list shown is the last one it sent.
     link_down: bool,
-    /// The ops this process wrote to the outbox (the page's, a hand-over):
-    /// only these keep the author written in them; any other op found
-    /// there is taken as an agent's.
-    own_ops: HashSet<String>,
+    /// The ops this process wrote to the outbox (the page's, a hand-over),
+    /// by id, as written: only an op found there with its id and exactly
+    /// this content keeps the author written in it, and only until it is
+    /// delivered once; any other op found there is taken as an agent's.
+    own_ops: HashMap<String, Op>,
 }
 
 impl WorkService {
@@ -121,7 +122,7 @@ impl WorkService {
         let path = store::path(claude_dir);
         let loaded = store::load(&path);
         let outbox = inbox::outbox_dir(claude_dir);
-        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new(), link_down: false, own_ops: HashSet::new() };
+        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new(), link_down: false, own_ops: HashMap::new() };
         w.take(loaded, now);
         w
     }
@@ -225,7 +226,7 @@ impl WorkService {
         let ops = handover_ops(&self.file);
         for op in &ops {
             // Known before it is on disk, so the poll never finds it unknown.
-            self.own_ops.insert(op.id.clone());
+            self.own_ops.insert(op.id.clone(), op.clone());
             if let Err(e) = inbox::write_op(&self.outbox, op) {
                 // Kept as its own list, and tried again with the next list.
                 log::line("work", format!("could not hand the action item {} to the main: {e}", op.id));
@@ -479,8 +480,10 @@ pub(crate) fn deliver(op: &Op, ask: impl FnOnce(Request) -> Result<Option<Value>
 /// Runs the claimed ops in order: `resolve` fills in where each came
 /// from, `handle` applies it or sends it up. An answered op gets its
 /// result file beside it; one that has to wait goes back to its folder,
-/// and every op after it with it, so they still go up in order.
-fn run_claimed(claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut Op), mut handle: impl FnMut(&Op) -> Delivery) {
+/// and every op after it with it, so they still go up in order; the ids
+/// put back are returned.
+fn run_claimed(claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut Op), mut handle: impl FnMut(&Op) -> Delivery) -> Vec<String> {
+    let mut waiting = Vec::new();
     let mut queue = claimed.into_iter();
     while let Some(mut c) = queue.next() {
         resolve(&mut c.op);
@@ -488,12 +491,15 @@ fn run_claimed(claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut Op), mut hand
             Delivery::Answered(result) => inbox::finish(c.path.parent().unwrap_or(Path::new(".")), &c, &result),
             Delivery::Queued => {
                 inbox::put_back(&c);
+                waiting.push(c.op.id.clone());
                 for rest in queue.by_ref() {
                     inbox::put_back(&rest);
+                    waiting.push(rest.op.id.clone());
                 }
             }
         }
     }
+    waiting
 }
 
 /// An op from the agents' inbox: any process of the user's may write
@@ -665,7 +671,7 @@ pub fn submit(app: &AppHandle, op: Op) -> Result<Option<ActionItem>, String> {
         Delivery::Answered(result) => result.map(Some),
         Delivery::Queued => {
             // Known before it is on disk, so the poll never finds it unknown.
-            state.work.lock().unwrap().own_ops.insert(op.id.clone());
+            state.work.lock().unwrap().own_ops.insert(op.id.clone(), op.clone());
             if let Err(e) = inbox::write_op(&outbox, &op) {
                 state.work.lock().unwrap().own_ops.remove(&op.id);
                 return Err(e);
@@ -791,13 +797,19 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
         return;
     }
     // Asked after the outbox is claimed: an op is known before it is written.
-    let claimed = claim_queues(&outbox, &dir, |id| state.work.lock().unwrap().own_ops.contains(id));
+    // Each outbox op checked, and which of them were Maya's own as written.
+    let checked = std::cell::RefCell::new(Vec::<(String, bool)>::new());
+    let claimed = claim_queues(&outbox, &dir, |op| {
+        let own = state.work.lock().unwrap().own_ops.get(&op.id) == Some(op);
+        checked.borrow_mut().push((op.id.clone(), own));
+        own
+    });
     if claimed.is_empty() {
         return;
     }
     let machine = this_name(&state);
     let cards = if claimed.iter().any(|c| c.op.origin.is_some()) { crate::local_cards(&mut state.store.lock().unwrap()) } else { vec![] };
-    run_claimed(
+    let waiting = run_claimed(
         claimed,
         |op| resolve(op, &machine, &cards),
         |op| match role {
@@ -805,14 +817,21 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
             _ => Delivery::Answered(apply_here(app, op)),
         },
     );
+    // Trusted once: only an own op put back to wait stays known.
+    let mut w = state.work.lock().unwrap();
+    for (id, own) in checked.into_inner() {
+        if !(own && waiting.contains(&id)) {
+            w.own_ops.remove(&id);
+        }
+    }
 }
 
 /// The app's own ops (the page's while the main was away, a hand-over),
 /// then the agents', each queue oldest first. An op in the outbox this
-/// process did not write (`is_own` says not, as after a restart) is
-/// taken as an agent's, like the inbox's.
-fn claim_queues(outbox: &Path, inbox_dir: &Path, is_own: impl Fn(&str) -> bool) -> Vec<Claimed> {
-    let mut claimed: Vec<Claimed> = inbox::claim(outbox).into_iter().map(|c| if is_own(&c.op.id) { c } else { from_an_agent(c) }).collect();
+/// process did not write, or not as it is now (`is_own` says not, as after
+/// a restart), is taken as an agent's, like the inbox's.
+fn claim_queues(outbox: &Path, inbox_dir: &Path, is_own: impl Fn(&Op) -> bool) -> Vec<Claimed> {
+    let mut claimed: Vec<Claimed> = inbox::claim(outbox).into_iter().map(|c| if is_own(&c.op) { c } else { from_an_agent(c) }).collect();
     claimed.extend(inbox::claim(inbox_dir).into_iter().map(from_an_agent));
     claimed
 }
@@ -1259,7 +1278,7 @@ mod tests {
         // A process of the user's claims to be the user, with no origin.
         inbox::write_op(&inbox_dir, &add("forged", CreatedBy::You)).unwrap();
         inbox::write_op(&outbox, &add("page", CreatedBy::You)).unwrap();
-        let claimed = claim_queues(&outbox, &inbox_dir, |id| id == "page");
+        let claimed = claim_queues(&outbox, &inbox_dir, |op| op.id == "page");
         assert_eq!(claimed.iter().map(|c| c.op.id.as_str()).collect::<Vec<_>>(), ["page", "forged"]);
         let mut main = WorkFile::default();
         run_claimed(claimed, |op| resolve(op, "desk", &[]), |op| Delivery::Answered(maya_core::work::action::apply(&mut main, op, 5)));
@@ -1367,7 +1386,7 @@ mod tests {
         // Another process drops an op of "yours" into the outbox.
         let planted = Op { id: "planted".into(), at: 2, by: CreatedBy::You, kind: OpKind::Add { title: "Planted".into(), detail: None, link: None, source: None, title_by: None }, origin: None };
         inbox::write_op(&outbox, &planted).unwrap();
-        let claimed = claim_queues(&outbox, &inbox_dir, |id| w.own_ops.contains(id));
+        let claimed = claim_queues(&outbox, &inbox_dir, |op| w.own_ops.get(&op.id) == Some(op));
         let by = |id: &str| claimed.iter().find(|c| c.op.id == id).unwrap().op.by.clone();
         assert_eq!(by("mine"), CreatedBy::You);
         assert_eq!(by("planted"), CreatedBy::Agent { harness: Harness::Other, label: None });
@@ -1376,9 +1395,54 @@ mod tests {
         }
         // After a restart nothing in the outbox is known: all of it is the agents'.
         let again = service(t.path());
-        let claimed = claim_queues(&outbox, &inbox_dir, |id| again.own_ops.contains(id));
+        let claimed = claim_queues(&outbox, &inbox_dir, |op| again.own_ops.get(&op.id) == Some(op));
         assert_eq!(claimed.len(), 2);
         assert!(claimed.iter().all(|c| c.op.by == CreatedBy::Agent { harness: Harness::Other, label: None }));
+    }
+
+    fn own_add(id: &str, title: &str) -> Op {
+        Op { id: id.into(), at: 1, by: CreatedBy::You, kind: OpKind::Add { title: title.into(), detail: None, link: None, source: None, title_by: None }, origin: None }
+    }
+
+    fn agent() -> CreatedBy {
+        CreatedBy::Agent { harness: Harness::Other, label: None }
+    }
+
+    #[test]
+    fn an_outbox_file_rewritten_under_the_same_id_is_an_agents() {
+        let t = tempfile::tempdir().unwrap();
+        let (inbox_dir, outbox) = (inbox::dir(t.path()), inbox::outbox_dir(t.path()));
+        let mut w = service(t.path());
+        w.own_ops.insert("mine".into(), own_add("mine", "As written"));
+        inbox::write_op(&outbox, &own_add("mine", "Swapped in")).unwrap();
+        let claimed = claim_queues(&outbox, &inbox_dir, |op| w.own_ops.get(&op.id) == Some(op));
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].op.by, agent());
+    }
+
+    #[test]
+    fn trust_is_spent_once_the_op_is_delivered_and_kept_while_it_waits() {
+        let t = tempfile::tempdir().unwrap();
+        let (inbox_dir, outbox) = (inbox::dir(t.path()), inbox::outbox_dir(t.path()));
+        let mut w = service(t.path());
+        let op = own_add("mine", "Mine");
+        w.own_ops.insert(op.id.clone(), op.clone());
+        let is_own = |w: &WorkService, o: &Op| w.own_ops.get(&o.id) == Some(o);
+        // Put back to wait: still trusted on the next tick.
+        inbox::write_op(&outbox, &op).unwrap();
+        let claimed = claim_queues(&outbox, &inbox_dir, |o| is_own(&w, o));
+        assert_eq!(claimed[0].op.by, CreatedBy::You);
+        let waiting = run_claimed(claimed, |_| {}, |_| Delivery::Queued);
+        assert_eq!(waiting, ["mine"]);
+        let claimed = claim_queues(&outbox, &inbox_dir, |o| is_own(&w, o));
+        assert_eq!(claimed[0].op.by, CreatedBy::You, "a put-back op keeps its trust");
+        // Delivered: the entry goes, and a replay of the same op is an agent's.
+        let waiting = run_claimed(claimed, |_| {}, |_| Delivery::Answered(Err("no".into())));
+        assert!(waiting.is_empty());
+        w.own_ops.remove("mine");
+        inbox::write_op(&outbox, &op).unwrap();
+        let claimed = claim_queues(&outbox, &inbox_dir, |o| is_own(&w, o));
+        assert_eq!(claimed[0].op.by, agent());
     }
 
     #[test]
