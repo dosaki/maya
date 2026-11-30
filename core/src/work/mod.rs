@@ -5,30 +5,147 @@ pub mod store;
 pub mod inbox;
 pub mod origin;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// What the main sends its assistants and the phone for their To do
 /// section (`Down::Work`): its action items, its pull request and
 /// deployment lists with the To do filters applied, what was finished
-/// lately, and the forges that failed. Every field may be missing, so a
-/// main of another version still reads.
+/// lately, and the forges that failed.
+///
+/// A main of another version still reads: a missing field is empty, an
+/// unknown field is ignored, and a row this Maya cannot read (a newer
+/// main's new reason, wait or forge, a field it no longer sends) is left
+/// out of its list, not the whole snapshot. How many were left out is
+/// logged once per snapshot.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "RawWorkSnapshot")]
 pub struct WorkSnapshot {
-    #[serde(default)]
     pub actions: Vec<action::ActionItem>,
-    #[serde(default)]
     pub prs: Vec<crate::reviews::ReviewPr>,
-    #[serde(default)]
     pub deployments: Vec<crate::deployments::DeploymentRun>,
-    #[serde(default)]
     pub recent: Vec<action::RecentDone>,
-    #[serde(default)]
     pub errors: Vec<crate::forge::ForgeError>,
     /// The main has checked its deployments at least once, so an empty
     /// list means none wait.
-    #[serde(default)]
     pub deployments_checked: bool,
+}
+
+/// A snapshot as it came, each list still unread.
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RawWorkSnapshot {
+    actions: Value,
+    prs: Value,
+    deployments: Value,
+    recent: Value,
+    errors: Value,
+    deployments_checked: bool,
+}
+
+/// The rows of `list` this Maya can read; `skipped` counts the rest. A
+/// value that is not a list reads as none, its absence too.
+fn readable<T: DeserializeOwned>(list: Value, skipped: &mut usize) -> Vec<T> {
+    let Value::Array(rows) = list else {
+        *skipped += usize::from(!list.is_null());
+        return vec![];
+    };
+    let total = rows.len();
+    let read: Vec<T> = rows.into_iter().filter_map(|r| serde_json::from_value(r).ok()).collect();
+    *skipped += total - read.len();
+    read
+}
+
+impl RawWorkSnapshot {
+    /// The snapshot, and how many rows (or lists) it left out.
+    fn read(self) -> (WorkSnapshot, usize) {
+        let mut skipped = 0;
+        let snap = WorkSnapshot {
+            actions: readable(self.actions, &mut skipped),
+            prs: readable(self.prs, &mut skipped),
+            deployments: readable(self.deployments, &mut skipped),
+            recent: readable(self.recent, &mut skipped),
+            errors: readable(self.errors, &mut skipped),
+            deployments_checked: self.deployments_checked,
+        };
+        (snap, skipped)
+    }
+}
+
+impl From<RawWorkSnapshot> for WorkSnapshot {
+    fn from(raw: RawWorkSnapshot) -> Self {
+        let (snap, skipped) = raw.read();
+        if skipped > 0 {
+            crate::log::line("network", format!("main: left out {skipped} My Work rows this Maya cannot read"));
+        }
+        snap
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{pr, run, snapshot};
+    use super::*;
+
+    fn read(text: &str) -> (WorkSnapshot, usize) {
+        serde_json::from_str::<RawWorkSnapshot>(text).unwrap().read()
+    }
+
+    /// `snap` encoded, with `field`'s rows replaced by `rows`.
+    fn with_rows(snap: &WorkSnapshot, field: &str, rows: Vec<Value>) -> String {
+        let mut v = serde_json::to_value(snap).unwrap();
+        v[field] = Value::Array(rows);
+        v.to_string()
+    }
+
+    #[test]
+    fn a_pr_with_a_reason_this_maya_does_not_know_is_left_out_alone() {
+        let good = serde_json::to_value(pr(451)).unwrap();
+        let mut newer = serde_json::to_value(pr(452)).unwrap();
+        newer["reasons"] = serde_json::json!(["mentioned"]);
+        let text = with_rows(&snapshot(2), "prs", vec![good, newer]);
+        let (snap, skipped) = read(&text);
+        assert_eq!(snap.prs, [pr(451)]);
+        assert_eq!(snap.actions.len(), 2, "the other lists are kept");
+        assert_eq!(skipped, 1);
+        // The same through the frame's own decoding.
+        let frame = format!(r#"{{"type":"work",{}"#, &text[1..]);
+        let Ok(crate::net::protocol::Down::Work(got)) = crate::net::protocol::decode_down(&frame) else { panic!("the frame decodes") };
+        assert_eq!(got.prs, [pr(451)]);
+    }
+
+    #[test]
+    fn a_deployment_with_a_wait_this_maya_does_not_know_is_left_out_alone() {
+        let good = serde_json::to_value(run(99)).unwrap();
+        let mut newer = serde_json::to_value(run(100)).unwrap();
+        newer["wait"] = serde_json::json!({"kind": "scheduled", "at": "2026-12-01T09:00:00Z"});
+        let text = with_rows(&snapshot(1), "deployments", vec![good, newer]);
+        let (snap, skipped) = read(&text);
+        assert_eq!(snap.deployments, [run(99)]);
+        assert_eq!(skipped, 1);
+        // The same through the frame's own decoding.
+        assert_eq!(serde_json::from_str::<WorkSnapshot>(&text).unwrap().deployments, [run(99)]);
+    }
+
+    #[test]
+    fn unknown_and_missing_fields_and_a_list_that_is_not_one() {
+        let mut v = serde_json::to_value(snapshot(1)).unwrap();
+        v["somethingNew"] = serde_json::json!({"x": 1});
+        let (snap, skipped) = read(&v.to_string());
+        assert_eq!(snap, snapshot(1), "an unknown field is ignored");
+        assert_eq!(skipped, 0);
+        assert_eq!(read("{}"), (WorkSnapshot::default(), 0), "missing fields are empty");
+        let (snap, skipped) = read(r#"{"prs":{"not":"a list"},"deploymentsChecked":true}"#);
+        assert!(snap.prs.is_empty() && snap.deployments_checked);
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn a_snapshot_round_trips_unchanged() {
+        let snap = snapshot(3);
+        assert_eq!(serde_json::from_str::<WorkSnapshot>(&serde_json::to_string(&snap).unwrap()).unwrap(), snap);
+    }
 }
 
 /// Snapshots for the protocol's tests: `n` action items with realistic

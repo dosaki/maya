@@ -766,7 +766,8 @@ mod tests {
         let s = encode(&down);
         assert!(s.starts_with(r#"{"type":"work""#) && s.contains(r#""deploymentsChecked":true"#), "{s}");
         assert_eq!(decode_down(&s).unwrap(), down);
-        // Every field may be missing: an older or newer main's snapshot still reads.
+        // Every field may be missing (an unreadable row is left out alone:
+        // see `work::tests`), so an older or newer main's snapshot still reads.
         assert_eq!(decode_down(r#"{"type":"work"}"#).unwrap(), Down::Work(crate::work::WorkSnapshot::default()));
         let op = Op { id: "op1".into(), at: 5, by: CreatedBy::You, kind: OpKind::Close { item: "i1".into(), how: crate::work::action::CloseHow::Done }, origin: None };
         for request in [Request::Action(op), Request::Deployment { run_id: 99, repo: "Org/bedrock".into(), environment_ids: vec![11, 12], approve: true }, Request::Review { pr: pr(451) }] {
