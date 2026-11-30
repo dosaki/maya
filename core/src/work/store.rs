@@ -11,6 +11,8 @@ pub enum Loaded {
     Ok(WorkFile),
     /// The file could not be read; it was renamed to `kept_as` and the list starts empty.
     Bad { kept_as: PathBuf },
+    /// The file could not be read, or set aside; it is untouched and nothing should overwrite it.
+    Unreadable(String),
 }
 
 /// `<claude dir>/maya/actions.json`.
@@ -18,25 +20,37 @@ pub fn path(claude_dir: &Path) -> PathBuf {
     claude_dir.join("maya").join("actions.json")
 }
 
-/// Reads the file. One that cannot be read is renamed to `<name>.bad`.
+/// Reads the file. One that is read but does not parse is renamed to
+/// `<name>.bad` (or `.bad.1`, `.bad.2` … when one is kept already). One that
+/// cannot be read at all, or cannot be set aside, is left where it is.
 pub fn load(path: &Path) -> Loaded {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Fresh(WorkFile::default()),
-        Err(_) => return set_aside(path),
+        Err(e) => return Loaded::Unreadable(format!("{}: {e}", path.display())),
     };
-    match serde_json::from_str::<WorkFile>(&text) {
+    match serde_json::from_slice::<WorkFile>(&bytes) {
         Ok(f) => Loaded::Ok(f),
         Err(_) => set_aside(path),
     }
 }
 
 fn set_aside(path: &Path) -> Loaded {
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".bad");
-    let kept_as = path.with_file_name(name);
-    let _ = std::fs::rename(path, &kept_as);
-    Loaded::Bad { kept_as }
+    let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut n = 0u32;
+    let kept_as = loop {
+        let mut candidate = name.clone();
+        candidate.push(if n == 0 { ".bad".to_string() } else { format!(".bad.{n}") });
+        let candidate = path.with_file_name(candidate);
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            break candidate;
+        }
+        n += 1;
+    };
+    match std::fs::rename(path, &kept_as) {
+        Ok(()) => Loaded::Bad { kept_as },
+        Err(e) => Loaded::Unreadable(format!("could not set {} aside: {e}", path.display())),
+    }
 }
 
 /// Writes the file to a temp name beside it, then renames it over.
@@ -84,5 +98,53 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&kept_as).unwrap(), "not json {");
         assert!(!p.exists());
         assert!(matches!(load(&p), Loaded::Fresh(_)));
+    }
+
+    #[test]
+    fn an_unreadable_path_is_an_error_not_a_bad_file() {
+        let t = tempfile::tempdir().unwrap();
+        let p = path(t.path());
+        std::fs::create_dir_all(&p).unwrap(); // a folder where the file should be
+        assert!(matches!(load(&p), Loaded::Unreadable(_)));
+        assert!(p.is_dir(), "nothing was renamed");
+        assert!(!p.with_file_name("actions.json.bad").exists());
+    }
+
+    #[test]
+    fn a_second_bad_file_does_not_overwrite_the_first() {
+        let t = tempfile::tempdir().unwrap();
+        let p = path(t.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "first {").unwrap();
+        let Loaded::Bad { kept_as: one } = load(&p) else { panic!("expected Bad") };
+        std::fs::write(&p, "second {").unwrap();
+        let Loaded::Bad { kept_as: two } = load(&p) else { panic!("expected Bad") };
+        std::fs::write(&p, "third {").unwrap();
+        let Loaded::Bad { kept_as: three } = load(&p) else { panic!("expected Bad") };
+        assert!(one.ends_with("actions.json.bad"));
+        assert!(two.ends_with("actions.json.bad.1"));
+        assert!(three.ends_with("actions.json.bad.2"));
+        assert_eq!(std::fs::read_to_string(one).unwrap(), "first {");
+        assert_eq!(std::fs::read_to_string(two).unwrap(), "second {");
+        assert_eq!(std::fs::read_to_string(three).unwrap(), "third {");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_set_aside_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let p = path(t.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "not json {").unwrap();
+        let dir = p.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let got = load(&p);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if std::fs::write(dir.join("probe"), "").is_ok() && matches!(got, Loaded::Bad { .. }) {
+            return; // running as root: the folder was writable anyway
+        }
+        assert!(matches!(got, Loaded::Unreadable(_)), "got {got:?}");
+        assert!(p.exists());
     }
 }

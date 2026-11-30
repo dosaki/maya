@@ -213,6 +213,10 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
     }
     let item = match &op.kind {
         OpKind::Add { title, detail, link, source } => {
+            // Its id may have rolled out of `applied`; the item is still there.
+            if let Some(existing) = file.items.iter().find(|i| i.id == op.id) {
+                return Ok(existing.clone());
+            }
             validate(title, detail.as_deref(), link.as_deref())?;
             // The item takes the operation's id, so a repeat finds it again.
             let item = ActionItem {
@@ -308,6 +312,16 @@ mod tests {
                 link: link.map(|l| l.map(Into::into)),
             },
         )
+    }
+
+    #[test]
+    fn a_redelivered_add_after_applied_rolls_over_finds_its_item() {
+        let mut f = file();
+        let first = apply(&mut f, &add("op1", "Once"), 5_000).unwrap();
+        f.applied.clear();
+        let again = apply(&mut f, &add("op1", "Once"), 9_000).unwrap();
+        assert_eq!(f.items.len(), 1);
+        assert_eq!(again, first);
     }
 
     #[test]
