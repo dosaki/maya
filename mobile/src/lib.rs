@@ -57,6 +57,10 @@ impl Sink for TauriSink {
     fn chat_reset(&self, turns: &[Value]) {
         let _ = self.app.emit("chat-reset", turns);
     }
+
+    fn work(&self, view: &hub::WorkView) {
+        let _ = self.app.emit("work", view);
+    }
 }
 
 /// The phone's voice conversation: it asks the joined main, shows itself
@@ -154,7 +158,15 @@ pub fn run() {
             commands::chat_send,
             commands::chat_seen,
             commands::window_cancel,
-            commands::brain_stop
+            commands::brain_stop,
+            commands::work_state,
+            commands::work_add,
+            commands::work_edit,
+            commands::work_close,
+            commands::work_reopen,
+            commands::work_deployment,
+            commands::work_review,
+            commands::open_review_pr
         ])
         .setup(|app| {
             let handle = app.handle().clone();

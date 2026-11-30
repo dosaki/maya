@@ -1072,6 +1072,27 @@ pub fn project_path(store: &Store, dir: &str) -> Result<PathBuf, String> {
     Ok(root.join(dir))
 }
 
+/// The project folder (a bare name, one of `dirs`) that `cwd` lies in: the
+/// first path component under `root`. None when `cwd` is not under it or
+/// that folder is not listed.
+pub fn project_folder_in(root: &Path, dirs: &[String], cwd: &Path) -> Option<String> {
+    let rest = cwd.strip_prefix(root).ok()?;
+    let std::path::Component::Normal(name) = rest.components().next()? else { return None };
+    let name = name.to_str()?;
+    dirs.iter().any(|d| d == name).then(|| name.to_string())
+}
+
+/// The folder of this machine's projects directory that `cwd` lies in, as
+/// the Resume dialog and `list_resumable_sessions` name it; None when there
+/// is no projects directory or `cwd` is not in one of its folders. Compared
+/// as written and then with links resolved (macOS `/var` is `/private/var`).
+pub fn project_folder(store: &Store, cwd: &str) -> Option<String> {
+    let root = projects_root(store).ok()?;
+    let dirs = launch::list_project_dirs(&root);
+    let cwd = Path::new(cwd);
+    project_folder_in(&root, &dirs, cwd).or_else(|| project_folder_in(&std::fs::canonicalize(&root).ok()?, &dirs, &std::fs::canonicalize(cwd).ok()?))
+}
+
 /// A name for a new session's terminal: `maya-` and eight hex characters.
 pub fn tmux_label() -> String {
     format!("maya-{}", short_id())
@@ -1190,6 +1211,34 @@ mod tests {
         let s = ForeignSession { harness: Harness::Codex, pid: 77, tty: Some("ttys009".into()), session_id: "c1".into(), cwd: "/x".into(), name: "Say hi".into(), transcript_path: path.clone() };
         let store = Store::new(t.path().join("claude")).with_alive(|_| true).with_foreign(t.path().join("codex"), t.path().join("agy"), vec![s]);
         (t, Mutex::new(store), path)
+    }
+
+    #[test]
+    fn project_folder_in_takes_the_first_folder_under_the_root() {
+        let root = Path::new("/").join("Users").join("x").join("dev");
+        let dirs = vec!["maya".to_string(), "eye".to_string()];
+        assert_eq!(project_folder_in(&root, &dirs, &root.join("maya")), Some("maya".into()));
+        assert_eq!(project_folder_in(&root, &dirs, &root.join("maya").join("src").join("deep")), Some("maya".into()));
+        // Not a listed folder, the root itself, or outside the root: none.
+        assert_eq!(project_folder_in(&root, &dirs, &root.join("other").join("maya")), None);
+        assert_eq!(project_folder_in(&root, &dirs, &root), None);
+        assert_eq!(project_folder_in(&root, &dirs, &Path::new("/").join("tmp").join("maya")), None);
+        // A name that only starts like the root is not under it.
+        assert_eq!(project_folder_in(&root, &dirs, &Path::new("/").join("Users").join("x").join("devices").join("maya")), None);
+    }
+
+    #[test]
+    fn project_folder_reads_the_projects_directory() {
+        let (dir, store) = store_with_projects(&["proj", "eye"]);
+        let store = store.lock().unwrap();
+        let root = dir.path().join("projects");
+        assert_eq!(project_folder(&store, &root.join("proj").join("sub").to_string_lossy()), Some("proj".into()));
+        // Through a symlinked spelling of the same place (macOS /var and /private/var).
+        let real = std::fs::canonicalize(root.join("eye")).unwrap();
+        assert_eq!(project_folder(&store, &real.to_string_lossy()), Some("eye".into()));
+        assert_eq!(project_folder(&store, &dir.path().join("elsewhere").to_string_lossy()), None);
+        let (_d, none) = store_with_session("s", 1);
+        assert_eq!(project_folder(&none.lock().unwrap(), &root.join("proj").to_string_lossy()), None);
     }
 
     #[test]

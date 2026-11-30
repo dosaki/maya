@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
-import { boardCards, countable, renderBoard, swapBoard } from "./board";
+import { describe, expect, it, vi } from "vitest";
+import { boardCards, countable, renderBoard, swapBoard, wireCards } from "./board";
+import { makeClickGuard } from "./clickguard";
 import { renderCard } from "./card";
 import { formatAge, projectName } from "./format";
 import type { Card } from "./types";
@@ -353,5 +354,54 @@ describe("card styles", () => {
   it("names a long model in its tooltip, since the line may cut it short", () => {
     const model = "anthropic/claude-sonnet-4-5-20250929";
     expect(renderCard(card({ model }), NOW).querySelector<HTMLElement>(".card__model")!.title).toBe(model);
+  });
+});
+
+describe("wireCards", () => {
+  function wired() {
+    const host = document.createElement("div");
+    document.body.append(host);
+    host.append(renderBoard([card({ sessionId: "a", state: "idle" })], NOW));
+    const guard = makeClickGuard();
+    const deps = { guard, act: vi.fn(), newSession: vi.fn(), resumeSession: vi.fn(), pointer: vi.fn() };
+    wireCards(host, deps);
+    return { host, guard, deps };
+  }
+
+  it("sends a click on a card to act, and the column buttons to their dialogs", () => {
+    const { host, deps } = wired();
+    const name = host.querySelector<HTMLElement>(".card__name")!;
+    name.click();
+    expect(deps.act).toHaveBeenCalledWith(name);
+    host.querySelector<HTMLButtonElement>("[data-action=new-session]")!.click();
+    host.querySelector<HTMLButtonElement>("[data-action=resume-session]")!.click();
+    expect(deps.newSession).toHaveBeenCalledTimes(1);
+    expect(deps.resumeSession).toHaveBeenCalledTimes(1);
+    expect(deps.act).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores a click just after a repaint moved the card under the pointer, and opens a card on Enter", () => {
+    const { host, guard, deps } = wired();
+    guard.markPaint(Date.now());
+    host.querySelector<HTMLElement>(".card__name")!.click();
+    expect(deps.act).not.toHaveBeenCalled();
+    const cardEl = host.querySelector<HTMLElement>(".card")!;
+    cardEl.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(deps.act).toHaveBeenCalledWith(cardEl);
+  });
+
+  it("holds repaints while the pointer is down or moving over the host", () => {
+    const { host, guard, deps } = wired();
+    expect(guard.canPaint(Date.now())).toBe(true);
+    host.dispatchEvent(new Event("pointerdown"));
+    expect(guard.canPaint(Date.now())).toBe(false);
+    window.dispatchEvent(new Event("pointerup"));
+    expect(guard.canPaint(Date.now())).toBe(true);
+    host.dispatchEvent(new MouseEvent("pointermove", { clientX: 4, clientY: 5 }));
+    expect(guard.canPaint(Date.now())).toBe(false);
+    expect(deps.pointer).toHaveBeenLastCalledWith({ x: 4, y: 5 });
+    host.dispatchEvent(new Event("pointerleave"));
+    expect(guard.canPaint(Date.now())).toBe(true);
+    expect(deps.pointer).toHaveBeenLastCalledWith(null);
   });
 });

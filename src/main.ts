@@ -2,23 +2,25 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { cardActionFor } from "./actions";
 import { answerGuard, stopGuard } from "./answer";
-import { boardCards, countable, renderBoard, swapBoard } from "./board";
-import { makeClickGuard } from "./clickguard";
+import { boardCards, countable, renderBoard, swapBoard, wireCards } from "./board";
+import { makeClickGuard, paintUnder } from "./clickguard";
 import { openModal, openTermViewer, refreshModal, setProgress } from "./modal";
 import { bannerCard, endedText, localNativeCard, openStarted, setNativeOpener } from "./nativeopen";
 import { closeNewSession, openNewSession } from "./newsession";
-import { closeResume, openResume } from "./resume";
+import { closeResume, openResume, openResumeAt } from "./resume";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "./options";
 import { makeProgress } from "./progress";
 import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type RowUi } from "./deployments";
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
 import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
-import { makeTabs } from "./tabs";
+import { makeTabs, type Tab } from "./tabs";
+import { renderMyWork, type MyWorkDeps } from "./mywork";
+import type { OpenTarget } from "./mywork-model";
 import { initSettings } from "./settings";
 import { showToast } from "./toast";
 import { areas, guardStart, makeWorkItemsView, startWorkItem, workItemActionFor } from "./workitems";
-import { prRef, remoteTerminalToast, type Card, type DeploymentState, type GitProvider, type Pick, type ReviewState, type WorkItemsState } from "./types";
+import { prRef, remoteTerminalToast, type Card, type DeploymentState, type GitProvider, type Pick, type ReviewState, type WorkItemsState, type WorkView } from "./types";
 import { initMute } from "./mute";
 import { initVoice } from "./voice";
 import { initChat } from "./chat";
@@ -48,6 +50,11 @@ let reviewsView: ReturnType<typeof makeReviewsView> | null = null;
 const reviewUi: ReviewUi = { busy: new Set(), errors: new Map() };
 let workItemsView: ReturnType<typeof makeWorkItemsView> | null = null;
 let search: ReturnType<typeof makeSessionSearch> | null = null;
+let work: WorkView | null = null;
+/** My Work's cards have a click guard of their own: its pane is not the board. */
+const workGuard = makeClickGuard();
+let workPointer: { x: number; y: number } | null = null;
+let workRetry: ReturnType<typeof setTimeout> | undefined;
 
 function paintReviews(): void {
   const host = document.getElementById("reviews");
@@ -188,26 +195,32 @@ async function reviewAction(target: Element): Promise<void> {
     } else if (action.kind === "update-branch") {
       await updateBranch(action);
     } else {
-      const r = await invoke<{ dir: string; nativeTerm: number | null }>("review_pr", { forge: action.forge, repo: action.repo, number: action.number });
-      showToast(`Reviewing ${prRef(action)} in ${r.dir.split("/").filter(Boolean).pop() ?? r.dir}`);
-      // A review in a Native terminal shows it at once: a new clone may ask to trust its folder.
-      openStarted(r.nativeTerm, r.dir);
+      await startReview(action);
     }
   } catch (e) {
     showToast(String(e));
   }
 }
 
-/** Which card and button sit under the pointer, as a comparable key. */
-function targetUnderPointer(): string {
-  if (!pointer) return "";
-  const el = document.elementFromPoint(pointer.x, pointer.y);
-  const card = el?.closest<HTMLElement>(".card");
-  const action = el?.closest<HTMLElement>("[data-action]");
-  return `${card?.dataset.sessionId ?? ""}:${action?.dataset.action ?? ""}`;
+/** The Pull Requests tab's Review: Maya's agent reviews the PR in its checkout or a fresh clone. */
+async function startReview(pr: { forge: GitProvider; repo: string; number: number }): Promise<void> {
+  const r = await invoke<{ dir: string; nativeTerm: number | null }>("review_pr", { forge: pr.forge, repo: pr.repo, number: pr.number });
+  showToast(`Reviewing ${prRef(pr)} in ${r.dir.split("/").filter(Boolean).pop() ?? r.dir}`);
+  // A review in a Native terminal shows it at once: a new clone may ask to trust its folder.
+  openStarted(r.nativeTerm, r.dir);
 }
 
 function paint(): void {
+  paintBoard();
+  // My Work after the board, and on its own: a fault there must not stop the board.
+  try {
+    paintMyWork();
+  } catch (e) {
+    console.error("My Work could not be painted", e);
+  }
+}
+
+function paintBoard(): void {
   if (!guard.canPaint(Date.now())) {
     // The pointer is busy over the board; try again shortly rather than
     // moving cards under it.
@@ -216,13 +229,11 @@ function paint(): void {
   }
   const host = document.getElementById("board");
   if (!host) return;
-  const before = targetUnderPointer();
   const query = search?.query() ?? "";
   const shown = filterCards(boardCards(cards, debugMode), query);
-  swapBoard(host, renderBoard(shown, Date.now(), (c) => progress.next(c), query.trim() ? "No matches" : undefined));
+  paintUnder(guard, pointer, () => swapBoard(host, renderBoard(shown, Date.now(), (c) => progress.next(c), query.trim() ? "No matches" : undefined)));
   const counted = countable(cards);
   search?.setCount(countable(shown).length, counted.length);
-  guard.markPaint(Date.now(), { movedUnderPointer: targetUnderPointer() !== before });
   // Option buttons rendered inside the open delay: repaint once it has elapsed.
   const delay = nextEnableDelay(cards, Date.now());
   if (enableTimer) clearTimeout(enableTimer);
@@ -230,6 +241,61 @@ function paint(): void {
   const counts = { idle: 0, working: 0, awaiting: 0, completed: 0 };
   for (const c of counted) counts[c.state] += 1;
   tabs?.setSessionCounts(counts);
+}
+
+/** The card handling both panes of cards share; each pane brings its own click guard. */
+function cardDeps(g: ReturnType<typeof makeClickGuard>, onPointer: (at: { x: number; y: number } | null) => void) {
+  return {
+    guard: g,
+    act,
+    newSession: () => {
+      closeResume();
+      void openNewSession();
+    },
+    resumeSession: () => {
+      closeNewSession();
+      void openResume();
+    },
+    pointer: onPointer,
+  };
+}
+
+/** Opens a To do row's session: its card as a click on the card does, else the Resume dialog at that session. */
+function openWorkSession(t: OpenTarget): void {
+  if (t.kind === "card") {
+    const card = cards.find((c) => c.sessionId === t.card.sessionId) ?? t.card;
+    closeNewSession();
+    closeResume();
+    void openModal(card);
+    return;
+  }
+  // A closed session has no window to show; Resume, opened at its folder, brings it back.
+  closeNewSession();
+  void openResumeAt({ machine: t.machine, cwd: t.dir, agent: t.harness, session: t.session });
+}
+
+const myWorkDeps: MyWorkDeps = {
+  invoke: (cmd, args) => invoke(cmd, args),
+  toast: (text) => showToast(text),
+  review: (pr) => void startReview(pr).catch((e) => showToast(String(e))),
+  // An assistant reviews from its own forge list, which may lack the main's PR.
+  canReview: (pr) => work?.role !== "assistant" || reviews.prs.some((p) => p.forge === pr.forge && p.repo === pr.repo && p.number === pr.number),
+  openSession: openWorkSession,
+  listDirs: () => invoke<string[]>("list_project_dirs", { machine: "" }),
+  cards: cardDeps(workGuard, (at) => {
+    workPointer = at;
+  }),
+  nextFor: (c) => progress.next(c),
+};
+
+function paintMyWork(): void {
+  const host = document.getElementById("mywork");
+  if (!host) return;
+  if (!workGuard.canPaint(Date.now())) {
+    if (!workRetry) workRetry = setTimeout(() => { workRetry = undefined; paintMyWork(); }, 200);
+    return;
+  }
+  paintUnder(workGuard, workPointer, () => renderMyWork(host, work, boardCards(cards, debugMode), Date.now(), myWorkDeps));
 }
 
 /**
@@ -391,6 +457,7 @@ async function start(): Promise<void> {
   await listen<ReviewState>("reviews", (e) => {
     reviews = e.payload;
     paintReviews();
+    paintMyWork();
   });
   paintReviews();
   document.getElementById("issues")?.addEventListener("click", (ev) => void workItemAction(ev.target as Element));
@@ -407,6 +474,7 @@ async function start(): Promise<void> {
   await listen<DeploymentState>("deployments", (e) => {
     deployments = e.payload;
     paintDeployments();
+    paintMyWork();
   });
   paintDeployments();
   void invoke<DeploymentState>("list_deployments").then((d) => {
@@ -422,38 +490,23 @@ async function start(): Promise<void> {
     paintReviews();
   }).catch(() => undefined);
   const board = document.getElementById("board");
-  board?.addEventListener("pointerdown", () => guard.setPointerDown(true));
-  window.addEventListener("pointerup", () => guard.setPointerDown(false));
-  board?.addEventListener("pointermove", (ev) => {
-    pointer = { x: ev.clientX, y: ev.clientY };
-    guard.markPointerMove(Date.now());
+  if (board) {
+    wireCards(
+      board,
+      cardDeps(guard, (at) => {
+        pointer = at;
+      }),
+    );
+  }
+  // My Work: its list comes from the backend ("work"), its cards from the sessions.
+  await listen<WorkView>("work", (e) => {
+    work = e.payload;
+    paintMyWork();
   });
-  board?.addEventListener("pointerleave", () => {
-    pointer = null;
-    guard.markPointerLeave();
-  });
-  board?.addEventListener("click", (ev) => {
-    const target = ev.target as Element;
-    if (target.closest("[data-action=new-session]")) {
-      closeResume();
-      void openNewSession();
-      return;
-    }
-    if (target.closest("[data-action=resume-session]")) {
-      closeNewSession();
-      void openResume();
-      return;
-    }
-    // The board may have just repainted under the cursor; ignore the click
-    // rather than act on whichever card moved into place.
-    if (!guard.allowClick(Date.now())) return;
-    act(target);
-  });
-  board?.addEventListener("keydown", (ev) => {
-    // Only the card itself: buttons already turn Enter into a click.
-    const target = ev.target as Element;
-    if (ev.key === "Enter" && target.classList.contains("card")) act(target);
-  });
+  void invoke<WorkView>("work_state").then((w) => {
+    work = w;
+    paintMyWork();
+  }).catch((e) => showToast(String(e)));
 
   // A Native session started or resumed here opens its terminal at once, in place of any open dialog.
   setNativeOpener((term, dir) => {
@@ -465,6 +518,10 @@ async function start(): Promise<void> {
   await listen<{ term: number; dir: string; lines: string[] }>("native-ended", (e) => showToast(endedText(e.payload.dir, e.payload.lines), 10_000));
   // "Show me …" by voice for a session in a terminal Maya hosts.
   await listen<{ pid: number }>("open-session", (e) => void openNative(e.payload.pid));
+  // A click on a banner about a tab (My Work) opens that tab; a tab this page lacks is ignored.
+  await listen<string>("open-tab", (e) => {
+    if (document.querySelector(`[data-tab="${CSS.escape(e.payload)}"]`)) tabs?.show(e.payload as Tab);
+  });
   // A click on a session's banner opens that session, if it still runs.
   await listen<{ sessionId: string; machine: string | null }>("open-card", (e) => {
     const card = bannerCard(cards, e.payload.sessionId, e.payload.machine);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { makeClickGuard } from "./clickguard";
+import { makeClickGuard, targetKey } from "./clickguard";
 
 describe("makeClickGuard", () => {
   it("blocks clicks only in a very short window after a board repaint", () => {
@@ -42,5 +42,15 @@ describe("makeClickGuard", () => {
     g.markPointerMove(2000);
     g.markPointerLeave();
     expect(g.canPaint(2001)).toBe(true);
+  });
+});
+
+describe("targetKey", () => {
+  it("names the card or row and the control under the pointer", () => {
+    document.body.innerHTML = `<article class="card" data-session-id="s1"><span class="card__name">n</span><button data-action="terminal"><svg></svg></button></article><div class="todo__row" data-row="9"><button data-action="todo-approve"></button></div>`;
+    expect(targetKey(document.querySelector(".card__name"))).toBe("s1:");
+    expect(targetKey(document.querySelector("[data-action=terminal] svg"))).toBe("s1:terminal");
+    expect(targetKey(document.querySelector("[data-action=todo-approve]"))).toBe("9:todo-approve");
+    expect(targetKey(null)).toBe(":");
   });
 });

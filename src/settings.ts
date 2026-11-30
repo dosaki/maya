@@ -92,6 +92,24 @@ const DEFAULT_NETWORK_STATUS: NetworkStatus = { role: "off", code: null, assista
 
 type StatuslineStatus = { installed: boolean; blockedBy?: string | null };
 
+/** One agent's row under Maya tools (MCP): `snippet` is set for an agent the user pastes into. */
+export interface McpRow {
+  agent: string;
+  installed: boolean;
+  file: string;
+  error: string | null;
+  snippet: string | null;
+}
+
+const MCP_NAMES: Record<string, string> = {
+  "claude-code": "Claude Code",
+  codex: "Codex",
+  kiro: "Kiro",
+  opencode: "OpenCode",
+  grok: "Grok",
+  antigravity: "Antigravity",
+};
+
 export interface SettingsModel {
   /** The session viewer's look; chat when absent. */
   viewerTheme?: ViewerTheme;
@@ -106,6 +124,8 @@ export interface SettingsModel {
   newSessionTerminal?: NewSessionTerminal;
   hookInstalled: boolean | null;
   codexHookInstalled?: boolean | null;
+  /** Maya's MCP server in each agent's settings; null while loading. */
+  mcp?: McpRow[] | null;
   /** Whether Maya's usage status line wrapper is installed; null while loading. */
   statusline?: { installed: boolean; blockedBy?: string | null } | null;
   completedTimeoutMinutes: number;
@@ -260,6 +280,9 @@ export interface SettingsHandlers {
   onInstall(): void;
   onCodexInstall?(): void;
   onCodexRemove?(): void;
+  onMcpInstall?(agent: string): void;
+  onMcpRemove?(agent: string): void;
+  onMcpCopy?(agent: string, snippet: string): void;
   onStatuslineInstall?(): void;
   onStatuslineRemove?(): void;
   onRemove(): void;
@@ -1350,6 +1373,26 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
     },
   );
 
+  const mcpRows = (model.mcp ?? []).map((m) => {
+    const name = MCP_NAMES[m.agent] ?? m.agent;
+    if (m.snippet !== null) {
+      const snippet = m.snippet;
+      const b = settingsBtn("Copy", { action: `copy-mcp-${m.agent}`, kind: "plain", disabled: false }, () => h.onMcpCopy?.(m.agent, snippet));
+      b.setAttribute("aria-label", `Copy Maya tools snippet for ${name}`);
+      return row({ label: name, help: m.file, control: b, idScope: `mcp-${m.agent}` });
+    }
+    const b = settingsBtn(m.installed ? "Remove" : "Install", { action: `${m.installed ? "remove" : "install"}-mcp-${m.agent}`, kind: m.installed ? "quiet" : "plain", disabled: m.error !== null }, () =>
+      m.installed ? h.onMcpRemove?.(m.agent) : h.onMcpInstall?.(m.agent),
+    );
+    b.setAttribute("aria-label", `${m.installed ? "Remove" : "Install"} Maya tools for ${name}`);
+    return row({
+      label: name,
+      help: m.error ?? m.file,
+      control: m.error === null ? [state(m.installed ? "Installed" : "Not installed", m.installed ? "on" : "off"), b] : [b],
+      idScope: `mcp-${m.agent}`,
+    });
+  });
+
   const input = document.createElement("input");
   input.type = "number";
   input.name = "timeout";
@@ -1399,6 +1442,16 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       { title: "Session tracking", note: "Hooks let the agents tell Maya what they are doing, rather than her guessing from transcripts." },
       card(hookRowEl, lineRowEl, codexRowEl),
     ),
+    ...(model.mcp && model.mcp.length > 0
+      ? [group(
+          {
+            title: "Maya tools (MCP)",
+            note: "Lets your agents add things to My Work for you to do, and list, edit, tick off or delete them.",
+            foot: "Takes effect in sessions started after the change.",
+          },
+          card(...mcpRows),
+        )]
+      : []),
     group({ title: "Board" }, card(
       row({ label: "Completed decays to Idle after", control: [input, minutes] }),
       row({ label: "Session viewer", control: viewerSel }),
@@ -2414,6 +2467,10 @@ export async function initSettings(): Promise<void> {
     if (failed) throw failed;
   };
 
+  const loadMcp = async () => {
+    model.mcp = await invoke<McpRow[]>("mcp_status").catch((): McpRow[] => model.mcp ?? []);
+  };
+
   const loadGitStatus = async () => {
     try {
       const s = await invoke<Record<GitProvider, { hasToken: boolean }>>("get_git_status");
@@ -2625,6 +2682,14 @@ export async function initSettings(): Promise<void> {
     },
     onCodexInstall: () => void run(async () => { model.codexHookInstalled = await invoke<boolean>("install_codex_hook"); }),
     onCodexRemove: () => void run(async () => { model.codexHookInstalled = await invoke<boolean>("remove_codex_hook"); }),
+    onMcpInstall: (agent) => void run(async () => { await invoke("mcp_install", { agent }); await loadMcp(); }),
+    onMcpRemove: (agent) => void run(async () => { await invoke("mcp_remove", { agent }); await loadMcp(); }),
+    onMcpCopy: (agent, snippet) => {
+      // Copy first, in the click's own turn: WebKit refuses the clipboard once
+      // an await has passed. Then put maya-hook where the snippet points.
+      void navigator.clipboard?.writeText(snippet);
+      void run(() => invoke<void>("mcp_install", { agent }));
+    },
     onStatuslineInstall: () => void run(async () => { model.statusline = await invoke<StatuslineStatus>("install_statusline"); }),
     onStatuslineRemove: () => void run(async () => { model.statusline = await invoke<StatuslineStatus>("remove_statusline"); }),
     onInstall: () => void run(async () => { model.hookInstalled = await invoke<boolean>("install_hook"); }),
@@ -2909,6 +2974,7 @@ export async function initSettings(): Promise<void> {
     // from loading: the Codex hook then shows as not installed, and
     // installing it reports what is wrong with the file.
     const codexStatus = invoke<boolean>("codex_hook_status").catch(() => false);
+    const mcp = invoke<McpRow[]>("mcp_status").catch((): McpRow[] => []);
     const statusline = invoke<StatuslineStatus>("statusline_status").catch((): StatuslineStatus => ({ installed: false }));
     const focusVisible = invoke<boolean>("focus_visible").catch(() => true);
     // Purely informational, so a failure just leaves the line out.
@@ -2920,6 +2986,7 @@ export async function initSettings(): Promise<void> {
     model.updatesOn = updates.kind() !== "off";
     model.hookInstalled = installed;
     model.codexHookInstalled = codexInstalled;
+    model.mcp = await mcp;
     model.statusline = await statusline;
     applyConfig(config);
     await loadVoices();

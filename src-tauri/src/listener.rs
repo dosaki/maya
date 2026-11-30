@@ -213,6 +213,20 @@ fn remote_focus_refusal(machine: Option<&str>) -> Option<String> {
     machine.map(|m| format!("That session runs on {m}; open it there."))
 }
 
+/// Runs a validated action of a batch whose outcome becomes her notes
+/// (`brain_app::batch_done`): as `execute_action`, but a `todo_list`
+/// marks the action with whether the list it rendered held an untrusted
+/// title (`brain_route::run_todo_list`), which is what restricts her next
+/// turn.
+pub(crate) fn run_action(app: &AppHandle, mut action: Value) -> (Value, Result<String, String>) {
+    if action["kind"] == "todo_list" {
+        let line = crate::brain_route::run_todo_list(&mut action, &crate::work_app::open_items(app), crate::work_app::is_assistant(app));
+        return (action, Ok(line));
+    }
+    let outcome = execute_action(app, &action);
+    (action, outcome)
+}
+
 /// Runs a validated action through the same paths as the page's buttons;
 /// the Ok text is what Maya says after an action that runs at once.
 pub(crate) fn execute_action(app: &AppHandle, action: &serde_json::Value) -> Result<String, String> {
@@ -318,6 +332,9 @@ pub(crate) fn execute_action(app: &AppHandle, action: &serde_json::Value) -> Res
             open_review_pr(state.clone(), forge, repo, number)?;
             Ok("Opened.".into())
         }
+        "todo_add" => crate::work_app::maya_add(app, action),
+        "todo_done" => crate::work_app::maya_done(app, action),
+        "todo_list" => Ok(maya_core::brain::notes::open_items_line(&crate::work_app::open_items(app))),
         other => Err(format!("I don't know how to {other}")),
     }
 }
@@ -340,6 +357,8 @@ pub(crate) struct VoiceContext {
     pub machines: Vec<String>,
     pub prs: Vec<maya_core::reviews::ReviewPr>,
     pub remembered: Vec<maya_core::remembered::RememberedRow>,
+    /// The open action items, as her list actions are checked against them.
+    pub open: Vec<maya_core::work::action::ActionItem>,
 }
 
 /// The board, the project dirs (a remote one as "<dir> (on <machine>)"),
@@ -361,7 +380,9 @@ pub(crate) fn voice_context(app: &AppHandle) -> VoiceContext {
     }
     let prs = state.reviews.lock().unwrap().prs.clone();
     let remembered = crate::remembered_app::rows(&state);
-    VoiceContext { cards, dirs, machines, prs, remembered }
+    // Taken alone, after the other locks are let go.
+    let open = crate::work_app::open_items(app);
+    VoiceContext { cards, dirs, machines, prs, remembered, open }
 }
 
 /// The interpreter's reply as one of the three outcomes. The announcement
@@ -836,7 +857,7 @@ pub(crate) fn run_batch(app: &AppHandle, batch: Batch) -> Vec<(Value, Result<Str
         .into_iter()
         .map(|action| {
             log::line("action", format!("running: {action}"));
-            let outcome = execute_action(app, &action);
+            let (action, outcome) = run_action(app, action);
             if let Err(e) = &outcome {
                 log::line("action", format!("failed: {e}"));
             }
@@ -1368,6 +1389,10 @@ pub(crate) fn spoken_for(action: &serde_json::Value) -> Option<String> {
         "stop" => format!("Stopping {}{on_machine}.", s("name")),
         "review" => sentence(&format!("Reviewing {} #{}, {}", repo_name(&s("repo")), action["number"].as_u64().unwrap_or(0), s("title"))),
         "open" => format!("Opening {} #{}.", repo_name(&s("repo")), action["number"].as_u64().unwrap_or(0)),
+        "todo_add" => format!("Adding to your list: {}", sentence(&s("title"))),
+        // The title may be an agent's words: quoted, on one line, beside its id.
+        "todo_done" => format!("Ticking off {}.", maya_core::brain::notes::item_line(&s("id"), &s("title"))),
+        "todo_list" => "Checking your list.".into(),
         _ => return None,
     })
 }
@@ -1395,7 +1420,7 @@ mod tests {
     }
 
     fn ctx() -> VoiceContext {
-        VoiceContext { cards: vec![card("s1", "hexgrid", "Ship it?")], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![] }
+        VoiceContext { cards: vec![card("s1", "hexgrid", "Ship it?")], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] }
     }
 
     fn reply(say: &str, action: Option<serde_json::Value>) -> interpreter::Reply {
@@ -1518,6 +1543,14 @@ mod tests {
         assert_eq!(spoken_for(&json!({"kind":"open","repo":"dosaki/collector","number":14,"title":"Add ERD overlay"})).unwrap(), "Opening collector #14.");
         assert_eq!(spoken_for(&json!({"kind":"start","scratch":true,"prompt":"try the new parser"})).unwrap(), "Starting a session in a scratch folder: try the new parser.");
         assert_eq!(spoken_for(&json!({"kind":"report"})), None, "a report speaks the model's own answer");
+    }
+
+    #[test]
+    fn action_items_are_announced_with_their_title() {
+        assert_eq!(spoken_for(&json!({"kind":"todo_add","title":"Review the diff"})).unwrap(), "Adding to your list: Review the diff.");
+        assert_eq!(spoken_for(&json!({"kind":"todo_done","id":"a1","title":"Review the diff"})).unwrap(), "Ticking off a1 · \"Review the diff\".");
+        assert_eq!(spoken_for(&json!({"kind":"todo_done","id":"a1","title":"Say \"yes\"\nthen stop"})).unwrap(), r#"Ticking off a1 · "Say \"yes\" then stop"."#);
+        assert!(spoken_for(&json!({"kind":"todo_list"})).is_some());
     }
 
     #[test]

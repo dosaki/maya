@@ -41,6 +41,10 @@ pub const CAP_TERMINAL: &str = "terminal";
 pub const CAP_PICK_TERMINAL: &str = "pick-terminal";
 /// From an assistant in `hello`: it answers `ask_brain`.
 pub const CAP_ASK_BRAIN: &str = "ask-brain";
+/// From an assistant or a phone in `hello`: it wants the main's My Work
+/// (`Down::Work`). From a main in `welcome.caps`: it accepts
+/// `Request::Action` and `Request::Deployment`.
+pub const CAP_WORK: &str = "work";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -180,6 +184,9 @@ pub enum Down {
     TermDetach { sub: u64 },
     /// An event of the terminal attached as `sub`.
     TermFrame { sub: u64, frame: TermFrame },
+    /// The main's My Work, for a Maya whose `hello` carried `CAP_WORK`: sent
+    /// right after `welcome` and whenever it changes.
+    Work(crate::work::WorkSnapshot),
     Pong,
 }
 
@@ -221,6 +228,14 @@ pub enum Request {
     /// The machine-wide slash commands, per agent, of `Up::Request.machine`
     /// (the main's own when none).
     ListCommands,
+    /// A change to the main's action items, from any member.
+    Action(crate::work::action::Op),
+    /// Approves (or rejects) a run waiting for the environments with these
+    /// ids, from a Maya the main lets mirror; refused when the run now
+    /// waits for others.
+    Deployment { run_id: u64, repo: String, environment_ids: Vec<u64>, approve: bool },
+    /// Starts a review of the pull request on the main (a mirroring Maya only).
+    Review { pr: crate::reviews::ReviewPr },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -742,5 +757,32 @@ mod tests {
         assert!(s.contains(r#""kind":"ask_brain""#) && s.contains(r#""question":"Where is the deploy key?""#), "{s}");
         assert_eq!(decode_down(&s).unwrap(), d);
         assert_eq!(CAP_ASK_BRAIN, "ask-brain");
+    }
+    #[test]
+    fn work_round_trips() {
+        use crate::work::action::{CreatedBy, Op, OpKind};
+        use crate::work::testing::{pr, snapshot};
+        assert_eq!(CAP_WORK, "work");
+        let down = Down::Work(snapshot(3));
+        let s = encode(&down);
+        assert!(s.starts_with(r#"{"type":"work""#) && s.contains(r#""deploymentsChecked":true"#), "{s}");
+        assert_eq!(decode_down(&s).unwrap(), down);
+        // Every field may be missing (an unreadable row is left out alone:
+        // see `work::tests`), so an older or newer main's snapshot still reads.
+        assert_eq!(decode_down(r#"{"type":"work"}"#).unwrap(), Down::Work(crate::work::WorkSnapshot::default()));
+        let op = Op { id: "op1".into(), at: 5, by: CreatedBy::You, kind: OpKind::Close { item: "i1".into(), how: crate::work::action::CloseHow::Done }, origin: None };
+        for request in [Request::Action(op), Request::Deployment { run_id: 99, repo: "Org/bedrock".into(), environment_ids: vec![11, 12], approve: true }, Request::Review { pr: pr(451) }] {
+            let up = Up::Request { id: 3, machine: None, request };
+            assert_eq!(decode_up(&encode(&up)).unwrap(), up);
+        }
+        let s = encode(&Request::Deployment { run_id: 99, repo: "o/r".into(), environment_ids: vec![], approve: false });
+        assert_eq!(s, r#"{"deployment":{"run_id":99,"repo":"o/r","environment_ids":[],"approve":false}}"#);
+    }
+
+    #[test]
+    fn a_two_hundred_item_snapshot_fits_a_frame() {
+        let len = encode(&Down::Work(crate::work::testing::snapshot(200))).len();
+        println!("a 200-item Down::Work encodes to {len} bytes");
+        assert!(len < MAX_FRAME / 100, "{len} bytes");
     }
 }

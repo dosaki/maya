@@ -31,6 +31,12 @@ case "$target" in
     exit 0 ;;
   *) echo "unsupported target $target" >&2; exit 1 ;;
 esac
+# The hook binary the agents run as an MCP server (`maya-hook mcp`); the
+# macOS hook itself is still the jq script.
+cargo build --release --target "$target" -p maya-hook
+mkdir -p src-tauri/binaries
+cp "target/$target/release/maya-hook" "src-tauri/binaries/maya-hook-$target"
+echo "built src-tauri/binaries/maya-hook-$target"
 sh scripts/fetch-whisper.sh
 slice="$PWD/vendor/whisper.xcframework/macos-arm64_x86_64"
 mkdir -p src-tauri/binaries

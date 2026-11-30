@@ -1,3 +1,14 @@
+# 0.64.0
+
+## New
+
+- A new My Work tab puts what is waiting on you in one list: your to do items (action items), the pull requests that ask for your review, the pull requests you reviewed, and the deployments waiting for your approval. An item you finish stays in the list for a day. Beside it, on the same tab, are the Awaiting and Completed columns: the sessions waiting for you and the ones that finished, with the same cards as the Sessions tab.
+- Your action items are the same on all your Macs and on the phone. The Mac that is the main keeps the list; the others show it and change it from where you are. While the main is away, another Mac or the phone shows the last list it got and says so, and a change you make there is saved and shows when the main is back. An item an agent made shows which session it came from, with a button to open that session.
+- Your agents can add to your list. Settings → Sessions → Maya tools (MCP) installs Maya's tools for Claude Code and for Codex with one button each, and shows what to paste for the other agents. An agent can add, change, finish, reopen and delete items, and read the list. When an agent adds one, you get a banner, under the same switch as a session that needs you, and it stays quiet when you are in quiet mode or Focus, or have muted Maya. When agents add several at once, you get one banner for all of them.
+- Maya adds items and ticks them off when you ask, by voice or in Chat: "Maya, add review the release to my list", "Maya, I finished the release review".
+- My Work is on the phone too, in its own tab.
+- The phone can approve or reject a deployment once the main allows it: on the main, tick "Sees and controls all sessions" on the phone's row in the Devices list. On another Mac, answer a deployment on the main; the buttons there are off and say so.
+
 # 0.63.0
 
 ## New

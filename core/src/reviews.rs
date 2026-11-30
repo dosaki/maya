@@ -1,13 +1,13 @@
 use crate::launch::{shell_single_quote, LaunchOptions};
 use crate::model::Harness;
 use crate::config::GitProvider;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use crate::forge::{Forge, ForgeError, ForgeSite, Http};
 
 /// Why a PR is on the list.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Reason {
     Review,
@@ -15,7 +15,7 @@ pub enum Reason {
 }
 
 /// Where a review stands: a standing verdict, else a comment.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ReviewMark {
     Approved,
@@ -26,7 +26,7 @@ pub enum ReviewMark {
 /// Where one reviewer stands, for the row's reviewer list. Unlike
 /// `ReviewMark` this also covers a review that was asked for and has not
 /// come yet, which is most of what the list is for.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum ReviewerState {
     Approved,
@@ -49,7 +49,7 @@ impl ReviewerState {
 }
 
 /// One reviewer of a PR: a person, or a team the PR was sent to.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Reviewer {
     /// A GitHub handle, or the team's name when `team`.
@@ -61,7 +61,7 @@ pub struct Reviewer {
 }
 
 /// Copilot's review of a PR, when it is involved at all.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CopilotReview {
     /// Asked for a review it has not given yet.
@@ -76,7 +76,7 @@ pub struct CopilotReview {
 pub const COPILOT_LOGIN: &str = "copilot-pull-request-reviewer";
 
 /// A pull request waiting on the user.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewPr {
     pub number: u64,

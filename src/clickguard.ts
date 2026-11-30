@@ -37,3 +37,32 @@ export function makeClickGuard(opts: { clickWindowMs: number; settleMs: number }
     canPaint: (nowMs) => !pointerDown && nowMs - lastMove > opts.settleMs,
   };
 }
+
+/**
+ * What sits under the pointer, as a comparable key: the card (by session
+ * id) or the My Work row (by its key), and the control in it. Two rows with
+ * the same buttons give different keys, so one sliding into the other's
+ * place counts as a move.
+ */
+export function targetKey(el: Element | null): string {
+  const holder = el?.closest<HTMLElement>(".card, [data-row]");
+  const id = holder?.dataset.sessionId ?? holder?.dataset.row ?? "";
+  const action = el?.closest<HTMLElement>("[data-action]")?.dataset.action ?? "";
+  return `${id}:${action}`;
+}
+
+/**
+ * Repaints with `paint` and tells `guard` whether that put a different
+ * target under the pointer at `at` (null: the pointer is elsewhere).
+ */
+export function paintUnder(
+  guard: ClickGuard,
+  at: { x: number; y: number } | null,
+  paint: () => void,
+  find: (x: number, y: number) => Element | null = (x, y) => document.elementFromPoint(x, y),
+): void {
+  const key = () => (at ? targetKey(find(at.x, at.y)) : "");
+  const before = key();
+  paint();
+  guard.markPaint(Date.now(), { movedUnderPointer: key() !== before });
+}

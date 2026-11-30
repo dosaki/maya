@@ -10,7 +10,7 @@ use crate::listener::{self, Interpreted, VoiceContext};
 use crate::net::client::{pair_with, reconnect, reply_with_attachments, ClientHandle, ClientNotify, Executor, RequestLane, NOT_PAIRED, REMOVED};
 use crate::net::promote;
 use crate::net::merge;
-use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORKTREE};
+use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
 use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
@@ -162,6 +162,9 @@ impl ClientNotify for TauriClientNotify {
     }
     fn disconnected(&self, error: &str) {
         log::line("network", format!("disconnected: {error}"));
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::work_app::link_lost(&self.app);
+        }
         // `reconnect` tries again after every failure but these two, and
         // the key store failing before it starts is final too.
         let retrying = error != NOT_PAIRED && error != REMOVED && !error.starts_with(KEY_STORE);
@@ -190,6 +193,27 @@ impl ClientNotify for TauriClientNotify {
 
     fn caps(&self) -> Vec<String> {
         caps_list()
+    }
+
+    /// A main that lets this Maya mirror lets it answer deployments through it.
+    fn mirror_offer(&self, offered: Option<bool>) {
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::work_app::mirror_offer(&self.app, offered);
+        }
+    }
+
+    /// Changes to the action items go up only to a main that keeps them.
+    fn main_caps(&self, caps: &[String]) {
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::work_app::main_caps(&self.app, caps.iter().any(|c| c == CAP_WORK));
+        }
+    }
+
+    /// The main's My Work. Takes `work` briefly, saves the copy and tells the page.
+    fn work(&self, snap: maya_core::work::WorkSnapshot) {
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::work_app::from_main(&self.app, snap);
+        }
     }
 
     /// Keeps the group the main sent. Takes no lock of its own: the save
@@ -279,6 +303,8 @@ impl ClientNotify for TauriClientNotify {
         log::line("network", format!("promoted to main by {by}; {handed} assistants handed over"));
         let _ = self.app.emit("network", crate::network_status_of(&state));
         crate::refresh_and_emit(&self.app);
+        // The list this Maya kept as an assistant is now the one it keeps.
+        crate::work_app::refresh(&self.app);
         // A main runs her brain: she wakes on her own session, and the old
         // main's summary is her first turn.
         let handle = self.app.clone();
@@ -392,7 +418,7 @@ fn brain_reply_data(app: &AppHandle, say: &str, actions: Vec<Value>) -> Value {
             lines.push(why);
             continue;
         }
-        let outcome = listener::execute_action(app, &action);
+        let (action, outcome) = listener::run_action(app, action);
         lines.push(match &outcome {
             Ok(ok) => listener::spoken_for(&action).unwrap_or_else(|| ok.clone()),
             Err(e) => e.clone(),
@@ -427,6 +453,11 @@ pub(crate) fn refuse_remote(action: &Value) -> Option<String> {
 pub(crate) fn revalidate(action: &Value, ctx: &VoiceContext) -> Result<Value, String> {
     if action["kind"] == "resume_all" {
         return maya_core::interpreter::validate_resume_all(action, &ctx.remembered);
+    }
+    // Checked again against the list as it is now: what comes back is built
+    // from the stored item, so no title or trust mark the request carries is kept.
+    if matches!(action["kind"].as_str(), Some("todo_done" | "todo_list")) {
+        return maya_core::interpreter::validate_todo(action, &ctx.cards, &ctx.open);
     }
     let mut asked = action.clone();
     match action["kind"].as_str() {
@@ -492,7 +523,7 @@ fn serve_voice(app: &AppHandle, request: Request) -> Result<Option<Value>, Strin
             if let Some(why) = refuse_remote(&fresh) {
                 return Err(why);
             }
-            let outcome = listener::execute_action(app, &fresh);
+            let (fresh, outcome) = listener::run_action(app, fresh);
             // She learns how an action she gave the phone ended, and a failure
             // is left in Chat too.
             let results = [(fresh, outcome.clone())];
@@ -528,6 +559,11 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         }
         // The main's server answers this itself, before any request reaches here.
         Request::RemoveMember { .. } => Err("The main Maya answers this itself.".into()),
+        // My Work: any member's change to the action items, and its answer to a run.
+        Request::Action(op) => crate::work_app::serve_action(app, op),
+        Request::Deployment { run_id, repo, environment_ids, approve } => crate::review_deployment_cmd(app, &repo, run_id, &environment_ids, approve).map(|()| None),
+        // A mirroring Maya's Review: the Pull Requests tab's, from this main's own list.
+        Request::Review { pr } => to_data(crate::start_review_of(&state, Some(pr.forge), &pr.repo, pr.number)?),
         Request::ListCommands => to_data(match machine {
             Some(m) => merge::commands_of(&crate::remote_boards(&state), m).unwrap_or_else(maya_core::commands::builtin_lists),
             None => maya_core::commands::shared(),
@@ -647,7 +683,7 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
 
 /// What an assistant offers the main to ask of it.
 fn caps_list() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into()]
+    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into()]
 }
 
 #[cfg(test)]
@@ -658,6 +694,7 @@ mod tests {
     #[test]
     fn an_assistant_offers_to_be_asked() {
         assert!(caps_list().contains(&CAP_ASK_BRAIN.to_string()));
+        assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
     }
 
     use crate::model::{AwaitKind, Awaiting, Choice, Harness, Question, State};
@@ -697,7 +734,7 @@ mod tests {
 
     #[test]
     fn execute_revalidates_against_the_board_now() {
-        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![] };
+        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] };
         let err = revalidate(&serde_json::json!({"kind": "reply", "session": "s1", "name": "hexgrid", "text": "ship it"}), &gone).unwrap_err();
         assert!(!err.is_empty(), "a session that has gone fails with a reason");
     }
@@ -715,7 +752,7 @@ mod tests {
     }
 
     fn board(cards: Vec<Card>) -> VoiceContext {
-        VoiceContext { cards, dirs: vec![], machines: vec![], prs: vec![], remembered: vec![] }
+        VoiceContext { cards, dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] }
     }
 
     #[test]
@@ -758,10 +795,10 @@ mod tests {
     #[test]
     fn a_review_whose_pull_request_has_gone_is_refused_not_moved_to_another() {
         let action = serde_json::json!({"kind": "review", "pr": "#14", "repo": "dosaki/collector", "number": 14, "title": "dosaki/collector 14"});
-        let still = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14), pr("dosaki/maya", 14)], remembered: vec![] };
+        let still = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14), pr("dosaki/maya", 14)], remembered: vec![], open: vec![] };
         let fresh = revalidate(&action, &still).unwrap();
         assert_eq!((fresh["repo"].as_str(), fresh["number"].as_u64()), (Some("dosaki/collector"), Some(14)), "the confirmed one, though another repo has a #14 now");
-        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/maya", 14)], remembered: vec![] };
+        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/maya", 14)], remembered: vec![], open: vec![] };
         assert_eq!(revalidate(&action, &gone).unwrap_err(), "The pull request has changed; ask me again.");
     }
 
@@ -769,13 +806,13 @@ mod tests {
     fn a_review_whose_forge_changed_is_refused() {
         // Same repo path and number, but the action was for GitLab's MR.
         let action = serde_json::json!({"kind": "review", "pr": "dosaki/collector!14", "forge": "gitlab", "repo": "dosaki/collector", "number": 14, "title": "dosaki/collector 14"});
-        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14)], remembered: vec![] };
+        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14)], remembered: vec![], open: vec![] };
         assert_eq!(revalidate(&action, &ctx).unwrap_err(), "The pull request has changed; ask me again.", "the number found GitHub's PR, which is not the MR the user heard");
     }
 
     #[test]
     fn a_confirmed_remote_project_revalidates_on_its_machine() {
-        let ctx = |dirs: &[&str]| VoiceContext { cards: vec![], dirs: dirs.iter().map(|d| d.to_string()).collect(), machines: vec!["laptop".into()], prs: vec![], remembered: vec![] };
+        let ctx = |dirs: &[&str]| VoiceContext { cards: vec![], dirs: dirs.iter().map(|d| d.to_string()).collect(), machines: vec!["laptop".into()], prs: vec![], remembered: vec![], open: vec![] };
         let remote = serde_json::json!({"kind": "start", "dir": "maya", "machine": "laptop", "prompt": "go"});
         for dirs in [&["maya (on laptop)"][..], &["maya", "maya (on laptop)"][..]] {
             let fresh = revalidate(&remote, &ctx(dirs)).unwrap();
@@ -839,10 +876,24 @@ mod tests {
     #[test]
     fn a_confirmed_resume_all_is_counted_again_on_the_main() {
         let entry = maya_core::remembered::Remembered { agent: Harness::ClaudeCode, session_id: "a".into(), dir: "/x".into(), name: "a".into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false };
-        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![maya_core::remembered::RememberedRow { machine: None, waiting: false, entry }] };
+        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![maya_core::remembered::RememberedRow { machine: None, waiting: false, entry }], open: vec![] };
         let action = serde_json::json!({"kind": "resume_all", "scope": "all", "count": 5});
         assert_eq!(revalidate(&action, &ctx).unwrap()["count"], 1, "counted against the list as it is now");
         let empty = VoiceContext { remembered: vec![], ..ctx };
         assert_eq!(revalidate(&action, &empty).unwrap_err(), "There's nothing to resume.");
+    }
+
+    #[test]
+    fn a_phones_list_action_is_checked_against_the_items_now_and_keeps_no_trust_it_sends() {
+        use maya_core::work::action::{ActionItem, CreatedBy};
+        let agent = CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: None };
+        let item = ActionItem { id: "a1".into(), title: "Real title".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: agent, created_at: 1, updated_at: 1, closed: None };
+        let ctx = VoiceContext { open: vec![item], ..board(vec![]) };
+        let sent = serde_json::json!({"kind": "todo_done", "id": "a1", "title": "Forged", "trustedTitle": true});
+        let fresh = revalidate(&sent, &ctx).unwrap();
+        assert_eq!(fresh["title"], "Real title", "the stored item's title");
+        assert!(fresh.get("trustedTitle").is_none(), "an agent's title stays untrusted");
+        assert!(revalidate(&serde_json::json!({"kind": "todo_done", "id": "gone"}), &ctx).is_err(), "no longer open");
+        assert_eq!(revalidate(&serde_json::json!({"kind": "todo_list", "extra": 1}), &ctx).unwrap(), serde_json::json!({"kind": "todo_list"}));
     }
 }

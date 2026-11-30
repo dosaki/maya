@@ -40,6 +40,8 @@ export interface ResumeModel {
   terminals: TerminalChoices | null;
   /** The pick; null until the machine's default is known. */
   terminal: NewSessionTerminal | null;
+  /** The session the dialog was opened for (My Work's Open session): its row is marked. */
+  focus?: string;
 }
 
 export interface ResumeHandlers {
@@ -178,7 +180,8 @@ export function renderResume(m: ResumeModel, h: ResumeHandlers, nowMs: number = 
   none.value = "";
   none.textContent = "Choose a directory…";
   select.append(none);
-  for (const d of m.dirs) {
+  // A folder the dialog was opened at may lie outside the projects directory.
+  for (const d of m.dir && !m.dirs.includes(m.dir) ? [m.dir, ...m.dirs] : m.dirs) {
     const o = document.createElement("option");
     o.value = d;
     o.textContent = d;
@@ -200,7 +203,7 @@ export function renderResume(m: ResumeModel, h: ResumeHandlers, nowMs: number = 
   } else {
     const list = el("div", "resume__list");
     for (const s of m.sessions) {
-      const row = el("button", "resume__row");
+      const row = el("button", s.id === m.focus ? "resume__row resume__row--focus" : "resume__row");
       row.type = "button";
       row.dataset.action = "resume";
       row.dataset.id = s.id;
@@ -274,8 +277,8 @@ async function loadDirs(machine: string): Promise<void> {
   paint();
 }
 
-/** Lists the machine's agents and settles on Maya's, then refreshes the sessions if a folder is chosen. */
-async function loadAgents(machine: string): Promise<void> {
+/** Lists the machine's agents and settles on `prefer` if it has it, else Maya's, then refreshes the sessions if a folder is chosen. */
+async function loadAgents(machine: string, prefer?: Harness): Promise<void> {
   const me = current;
   if (!me) return;
   let agents: AgentInfo[];
@@ -291,7 +294,7 @@ async function loadAgents(machine: string): Promise<void> {
   const brain = await brainAgent();
   if (current !== me || me.model.machine !== machine) return;
   me.model.agents = agents;
-  me.model.agent = defaultAgent(agents, brain);
+  me.model.agent = prefer && agents.some((a) => a.harness === prefer) ? prefer : defaultAgent(agents, brain);
   me.model.agentReady = true;
   // A pick this machine has stays; one it lacks gives way to its default.
   const picked = me.model.terminal;
@@ -386,7 +389,8 @@ async function resume(dir: string, sessionId: string): Promise<void> {
   }
 }
 
-export async function openResume(): Promise<void> {
+/** A fresh dialog, on this Mac until told otherwise; returns the machine listing it asked for. */
+function begin(): Promise<MachineInfo[]> {
   closeResume();
   const keyHandler = (e: KeyboardEvent) => {
     if (e.key === "Escape") closeResume();
@@ -411,7 +415,11 @@ export async function openResume(): Promise<void> {
   };
   document.addEventListener("keydown", keyHandler);
   paint();
-  const listing = invoke<MachineInfo[]>("list_machines").catch(() => [] as MachineInfo[]);
+  return invoke<MachineInfo[]>("list_machines").catch(() => [] as MachineInfo[]);
+}
+
+export async function openResume(): Promise<void> {
+  const listing = begin();
   if (hasLocalMachine()) {
     void listing.then((machines) => {
       if (!current) return;
@@ -432,6 +440,41 @@ export async function openResume(): Promise<void> {
     return;
   }
   await chooseMachine(machines[0].value);
+}
+
+/**
+ * The dialog opened at one session: its machine (when connected; else this
+ * one), the project folder its `cwd` lies in and its agent, with its row
+ * marked, one click from resuming it. My Work's Open session for a session
+ * that has ended. A `cwd` outside every project folder opens the dialog
+ * with no folder chosen.
+ */
+export async function openResumeAt(at: { machine: string | null; cwd: string; agent: Harness; session: string }): Promise<void> {
+  const listing = begin();
+  const me = current;
+  if (!me) return;
+  me.model.focus = at.session;
+  const machines = machineChoices(await listing);
+  if (current !== me) return;
+  me.model.machines = machines;
+  const machine = at.machine && machines.some((m) => m.value === at.machine) ? at.machine : (machines[0]?.value ?? "");
+  me.model.machine = machine;
+  // The backend names folders by their name in the projects directory, never by a path.
+  const folder = await invoke<string | null>("project_folder_of", { cwd: at.cwd, machine }).catch(() => null);
+  if (current !== me) return;
+  me.model.dir = folder;
+  me.model.loading = folder !== null;
+  paint();
+  void invoke<string[]>("list_project_dirs", { machine }).then(
+    (dirs) => {
+      if (current !== me || me.model.machine !== machine) return;
+      me.model.dirs = dirs;
+      paint();
+    },
+    () => undefined,
+  );
+  // Its trailing load fetches the folder's sessions under the session's agent.
+  await loadAgents(machine, at.agent);
 }
 
 export function closeResume(): void {

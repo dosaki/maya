@@ -1,0 +1,584 @@
+// The My Work tab: one to-do list (action items, reviews, the user's PRs
+// with an answer, deployments waiting on them) beside the board's Awaiting
+// decision and Completed cards. The rows come from `mywork-model.ts`; this
+// file paints them and turns clicks into commands.
+//
+// Repaints patch the page in place (`morph`), so every listener is
+// delegated from the pane, and what the user is typing lives in the inputs
+// a repaint keeps. Agent-written text is only ever set as text.
+
+import { wireCards, type CardDeps } from "./board";
+import { renderCard } from "./card";
+import { formatAge } from "./format";
+import { iconButton, iconElement } from "./icons";
+import { morph } from "./morph";
+import { buildTodo, type OpenTarget, type TodoRow } from "./mywork-model";
+import type { ActionItem, Card, CardState, ReviewPr, WorkView } from "./types";
+
+export interface MyWorkDeps {
+  /** A Tauri command; every change to the list goes through one. */
+  invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
+  toast(text: string): void;
+  /** Review a PR as the Pull Requests tab's Review button does. */
+  review(pr: ReviewPr): void;
+  /**
+   * Whether this Maya can review `pr` itself: a desktop assistant reviews
+   * only a PR on its own list. Always, when not given.
+   */
+  canReview?(pr: ReviewPr): boolean;
+  /** Open a row's session: its card's window, or a closed session's way back. */
+  openSession(target: OpenTarget): void;
+  /** The folders the add row's More offers (the New session dialog's). */
+  listDirs(): Promise<string[]>;
+  /** The Awaiting decision and Completed cards behave as on the Sessions board. */
+  cards: CardDeps;
+  /** Which question of a card's ask to show, as the board does. */
+  nextFor?(card: Card): number;
+}
+
+/** One of the page's three columns. */
+export type MyWorkColumn = "todo" | "awaiting" | "completed";
+
+/**
+ * How the page is laid out: the desktop's three columns side by side, or
+ * the phone's one column at a time (chosen by its strip), with each row's
+ * buttons under its text and no folder in the add row's More.
+ */
+export interface MyWorkOptions {
+  layout?: "desktop" | "phone";
+  /** The phone's shown column; To do when not said. */
+  column?: MyWorkColumn;
+}
+
+export const TOO_OLD = "Your main Maya is too old for My Work.";
+export const ON_THE_MAIN = "Answer it on the main";
+/** What a change says when it waits on an assistant for its main. */
+export const QUEUED = "Saved; it shows when the main Maya is back.";
+
+/** Why Review is off on an assistant whose own forge list lacks the PR. */
+export function connectToReview(pr: ReviewPr): string {
+  return `Connect ${FORGE_LABEL[pr.forge]} on this Maya to review here`;
+}
+
+/** What the page remembers between repaints. */
+interface Ui {
+  /** The action item whose Edit form is open. */
+  editing: string | null;
+  /** The add row's More fields show. */
+  more: boolean;
+  /** The More folder list, once fetched. */
+  dirs: string[] | null;
+  /** Rows (or "add") with a command in flight: their buttons wait. */
+  busy: Set<string>;
+}
+
+interface Page {
+  view: WorkView | null;
+  board: Card[];
+  now: number;
+  deps: MyWorkDeps;
+  opts: MyWorkOptions;
+  rows: TodoRow[];
+  ui: Ui;
+}
+
+const pages = new WeakMap<HTMLElement, Page>();
+
+const TYPE_LABEL: Record<TodoRow["kind"], string> = { action: "Action item", review: "Review", myPr: "Your PR", deployment: "Deployment" };
+const FORGE_LABEL = { github: "GitHub", gitlab: "GitLab" } as const;
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
+  const n = document.createElement(tag);
+  n.className = className;
+  if (text !== undefined) n.textContent = text;
+  return n;
+}
+
+function action(b: HTMLElement, name: string): HTMLElement {
+  b.dataset.action = name;
+  return b;
+}
+
+function textButton(className: string, name: string, text: string): HTMLButtonElement {
+  const b = el("button", className, text);
+  b.type = "button";
+  b.dataset.action = name;
+  return b;
+}
+
+/** A blank field is no value. */
+function given(v: string | undefined): string | null {
+  return v && v.trim() ? v.trim() : null;
+}
+
+/**
+ * Paints the My Work page into `root` (its pane), patching what is already
+ * there. Call it again whenever the list, the cards or the clock move on.
+ */
+export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
+  let page = pages.get(root);
+  if (!page) {
+    page = { view, board, now, deps, opts, rows: [], ui: { editing: null, more: false, dirs: null, busy: new Set() } };
+    pages.set(root, page);
+    wire(root, page);
+  }
+  Object.assign(page, { view, board, now, deps, opts });
+  paint(root, page);
+}
+
+function phone(page: Page): boolean {
+  return page.opts.layout === "phone";
+}
+
+function paint(root: HTMLElement, page: Page): void {
+  page.rows = page.view && !page.view.mainTooOld ? buildTodo(page.view, page.board, page.now) : [];
+  const fresh = el("div", phone(page) ? "mywork mywork--phone" : "mywork");
+  const columns: Record<MyWorkColumn, () => HTMLElement> = {
+    todo: () => renderTodo(page),
+    awaiting: () => cardColumn(page, "awaiting", "Awaiting decision"),
+    completed: () => cardColumn(page, "completed", "Completed"),
+  };
+  const shown: MyWorkColumn[] = phone(page) ? [page.opts.column ?? "todo"] : ["todo", "awaiting", "completed"];
+  fresh.append(...shown.map((c) => columns[c]()));
+  const old = root.querySelector(":scope > .mywork");
+  if (old) morph(old, fresh);
+  else root.append(fresh);
+}
+
+function head(title: string, count: string): HTMLElement {
+  const h = el("header", "column__head");
+  h.append(el("h2", "column__title", title), el("span", "column__count", count));
+  return h;
+}
+
+/** The board's cards in one state, in the board's order, drawn as the board draws them. */
+function cardColumn(page: Page, state: CardState, title: string): HTMLElement {
+  const cards = page.board.filter((c) => c.state === state).sort((a, b) => b.stateSince - a.stateSince);
+  const col = el("section", `column column--${state}`);
+  col.dataset.state = state;
+  const list = el("div", "column__cards");
+  if (cards.length === 0) list.append(el("div", "column__empty", "Nothing here"));
+  for (const c of cards) list.append(renderCard(c, page.now, page.deps.nextFor?.(c) ?? 0));
+  col.append(head(title, String(cards.length)), list);
+  return col;
+}
+
+/** The Idle column's + and Resume, under the To do heading. */
+function sessionsRow(): HTMLElement {
+  const row = el("div", "todo__sessions");
+  const add = textButton("column__add", "new-session", "+");
+  add.title = "New session";
+  add.setAttribute("aria-label", "New session");
+  const resume = textButton("column__add", "resume-session", "");
+  resume.title = "Resume a past session";
+  resume.setAttribute("aria-label", "Resume a past session");
+  resume.append(iconElement("resume", 12));
+  row.append(el("span", "todo__label", "Sessions"), add, resume);
+  return row;
+}
+
+function renderTodo(page: Page): HTMLElement {
+  const { view, rows, ui } = page;
+  const col = el("section", "column column--todo");
+  const listed = view && !view.mainTooOld;
+  col.append(head("To do", listed ? String(rows.filter((r) => !r.done).length) : ""), sessionsRow());
+  const scroll = el("div", "todo__scroll");
+  col.append(scroll);
+  if (!view) {
+    scroll.append(el("div", "column__empty", "Loading…"));
+    return col;
+  }
+  if (view.mainTooOld) {
+    scroll.append(el("div", "column__empty todo__too-old", TOO_OLD));
+    return col;
+  }
+  if (view.notice) scroll.append(el("div", "todo__notice", view.notice));
+  for (const e of view.snapshot.errors) scroll.append(el("div", "reviews__error", e.message));
+  const list = el("div", "todo");
+  list.append(addRow(ui, phone(page)));
+  if (ui.more) list.append(moreFields(ui, phone(page)));
+  for (const r of rows) list.append(renderRow(r, page));
+  scroll.append(list);
+  return col;
+}
+
+function addRow(ui: Ui, onPhone: boolean): HTMLElement {
+  const row = el("div", "todo__add");
+  row.dataset.row = "add";
+  const plus = el("span", "todo__plus", "+");
+  plus.setAttribute("aria-hidden", "true");
+  const input = el("input", "todo__input");
+  input.type = "text";
+  input.name = "title";
+  input.placeholder = "Add an action item";
+  input.setAttribute("aria-label", "New action item");
+  input.disabled = ui.busy.has("add");
+  const more = action(iconButton("more", onPhone ? "More: detail, link" : "More: detail, link, folder", "todo__btn todo__btn--quiet"), "todo-more");
+  more.setAttribute("aria-expanded", String(ui.more));
+  row.append(plus, input, more);
+  return row;
+}
+
+/** The add row's More: a detail, a link, and (not on the phone, which has no folders to pick) the folder the item is about. */
+function moreFields(ui: Ui, onPhone: boolean): HTMLElement {
+  const box = el("div", "todo__more");
+  const detail = el("textarea", "todo__field");
+  detail.name = "detail";
+  detail.rows = 2;
+  detail.placeholder = "Detail";
+  detail.setAttribute("aria-label", "Detail");
+  const link = el("input", "todo__field");
+  link.type = "url";
+  link.name = "link";
+  link.placeholder = "Link (https://…)";
+  link.setAttribute("aria-label", "Link");
+  const bar = el("div", "todo__bar");
+  if (onPhone) bar.append(el("span", "todo__spacer"));
+  else bar.append(folderPicker(ui));
+  const add = textButton("card__btn card__btn--primary", "todo-add", "Add");
+  add.disabled = ui.busy.has("add");
+  bar.append(add);
+  box.append(detail, link, bar);
+  return box;
+}
+
+function folderPicker(ui: Ui): HTMLSelectElement {
+  const dir = el("select", "todo__field");
+  dir.name = "dir";
+  dir.setAttribute("aria-label", "Folder");
+  const none = el("option", "", ui.dirs === null ? "Loading folders…" : "No folder");
+  none.value = "";
+  dir.append(none);
+  for (const d of ui.dirs ?? []) {
+    const o = el("option", "", d);
+    o.value = d;
+    dir.append(o);
+  }
+  return dir;
+}
+
+function tick(r: TodoRow, now: number): HTMLElement {
+  if (r.done) {
+    const ago = `Done ${formatAge(r.done.at, now)} ago`;
+    if (r.tickable && r.actionId) {
+      const b = textButton("tick tick--done", "todo-reopen", "");
+      b.setAttribute("aria-pressed", "true");
+      b.setAttribute("aria-label", `Done: ${r.title}. Press to bring it back`);
+      b.title = `${ago} · click to bring it back`;
+      b.append(iconElement("tick", 12));
+      return b;
+    }
+    const s = el("span", "tick tick--done tick--auto");
+    s.setAttribute("role", "img");
+    s.setAttribute("aria-label", r.done.why ? `Done: ${r.done.why}` : "Done");
+    s.title = r.done.why ? `${ago}: ${r.done.why}` : ago;
+    s.append(iconElement("tick", 12));
+    return s;
+  }
+  if (r.tickable && r.actionId) {
+    const b = textButton("tick", "todo-done", "");
+    b.setAttribute("aria-label", `Done: ${r.title}`);
+    b.title = "Done";
+    b.append(iconElement("tick", 12));
+    return b;
+  }
+  const s = el("span", "tick tick--auto");
+  s.setAttribute("role", "img");
+  if (r.tickHint) {
+    s.title = r.tickHint;
+    s.setAttribute("aria-label", r.tickHint);
+  }
+  return s;
+}
+
+/** The coloured type, with a green or red dot on Your PR. */
+function typeLabel(r: TodoRow): HTMLElement {
+  const t = el("span", `todo__type todo__type--${r.kind}`);
+  if (r.kind === "myPr" && r.review) {
+    const pip = el("span", `todo__pip todo__pip--${r.review}`);
+    pip.setAttribute("aria-hidden", "true");
+    t.append(pip, `${TYPE_LABEL.myPr} · ${r.review === "approved" ? "approved" : "changes requested"}`);
+  } else {
+    t.textContent = TYPE_LABEL[r.kind];
+  }
+  return t;
+}
+
+function meta(r: TodoRow, now: number): HTMLElement {
+  const m = el("div", "todo__meta");
+  m.append(typeLabel(r));
+  r.line.forEach((part, i) => {
+    if (r.kind === "action" && i === 0) m.append(el("span", "todo__from", part));
+    else if (r.kind === "action" && i === 1 && r.link) {
+      // Not a real link: a click opens it in the browser, never in Maya's window.
+      const link = el("span", "todo__link", part);
+      link.dataset.action = "todo-link";
+      link.setAttribute("role", "link");
+      link.tabIndex = 0;
+      link.title = r.link;
+      m.append(link);
+    } else m.append(el("span", "", part));
+  });
+  if (r.done) {
+    if (r.done.why) m.append(el("span", "", r.done.why));
+    m.append(el("span", "todo__age", `done ${formatAge(r.done.at, now)} ago`));
+  } else {
+    m.append(el("span", "todo__age", formatAge(r.age, now)));
+  }
+  return m;
+}
+
+function buttons(r: TodoRow, page: Page): HTMLElement {
+  const acts = el("div", "todo__acts");
+  const busy = page.ui.busy.has(r.key);
+  const add = (b: HTMLButtonElement) => {
+    b.disabled ||= busy;
+    acts.append(b);
+  };
+  const open = () => add(action(iconButton("reply", "Open session", "todo__btn"), "todo-open") as HTMLButtonElement);
+  const forge = (pr: ReviewPr) => add(action(iconButton(pr.forge, `Open on ${FORGE_LABEL[pr.forge]}`, "todo__btn todo__btn--quiet"), "todo-forge") as HTMLButtonElement);
+  if (r.kind === "action") {
+    if (r.session) open();
+    add(action(iconButton("edit", "Edit", "todo__btn todo__btn--quiet"), "todo-edit") as HTMLButtonElement);
+  } else if (r.kind === "review" && r.pr) {
+    const review = action(iconButton("search", "Review", "todo__btn todo__btn--primary"), "todo-review") as HTMLButtonElement;
+    if (page.deps.canReview && !page.deps.canReview(r.pr)) {
+      review.disabled = true;
+      review.title = connectToReview(r.pr);
+    }
+    add(review);
+    forge(r.pr);
+  } else if (r.kind === "myPr" && r.pr) {
+    if (r.session) open();
+    forge(r.pr);
+  } else if (r.kind === "deployment" && r.run?.wait.kind === "approval") {
+    const can = page.view?.canAnswerDeployments ?? false;
+    for (const [icon, label, cls, name] of [["check-circle", "Approve", "todo__btn--primary", "todo-approve"], ["x-circle", "Reject", "todo__btn--no", "todo-reject"]] as const) {
+      const b = action(iconButton(icon, label, `todo__btn ${cls}`), name) as HTMLButtonElement;
+      if (!can) {
+        b.disabled = true;
+        b.title = ON_THE_MAIN;
+      }
+      add(b);
+    }
+  }
+  return acts;
+}
+
+/** Edit an action item in place: title, detail, link, and Delete. */
+function editForm(item: ActionItem, busy: boolean): HTMLElement {
+  const form = el("form", "todo__edit");
+  const title = el("input", "todo__field todo__field--title");
+  title.type = "text";
+  title.name = "title";
+  title.value = item.title;
+  title.setAttribute("aria-label", "Title");
+  const detail = el("textarea", "todo__field");
+  detail.name = "detail";
+  detail.rows = 3;
+  detail.value = item.detail ?? "";
+  detail.placeholder = "Detail";
+  detail.setAttribute("aria-label", "Detail");
+  const link = el("input", "todo__field");
+  link.type = "url";
+  link.name = "link";
+  link.value = item.link ?? "";
+  link.placeholder = "Link (https://…)";
+  link.setAttribute("aria-label", "Link");
+  const bar = el("div", "todo__bar");
+  const del = textButton("card__btn card__btn--quiet todo__delete", "todo-delete", "Delete");
+  const cancel = textButton("card__btn", "todo-cancel", "Cancel");
+  const save = textButton("card__btn card__btn--primary", "todo-save", "Save");
+  for (const b of [del, cancel, save]) b.disabled = busy;
+  bar.append(del, el("span", "todo__spacer"), cancel, save);
+  form.append(title, detail, link, bar);
+  return form;
+}
+
+function renderRow(r: TodoRow, page: Page): HTMLElement {
+  const row = el("div", `todo__row todo__row--${r.kind}${r.done ? " todo__row--done" : ""}`);
+  row.dataset.row = r.key;
+  const t = tick(r, page.now);
+  if (t instanceof HTMLButtonElement) t.disabled = page.ui.busy.has(r.key);
+  row.append(t);
+  const item = r.actionId && page.ui.editing === r.actionId && !r.done ? page.view?.snapshot.actions.find((a) => a.id === r.actionId) : undefined;
+  if (item) {
+    row.classList.add("todo__row--editing");
+    row.append(editForm(item, page.ui.busy.has(r.key)));
+    return row;
+  }
+  const body = el("div", "todo__body");
+  body.append(el("span", "todo__title", r.title), meta(r, page.now));
+  row.append(body);
+  if (!r.done) row.append(buttons(r, page));
+  return row;
+}
+
+/**
+ * Runs a command for `key`, holding its buttons until it answers; a
+ * refusal is shown, and so is a change a desktop assistant queued (it
+ * answers no item) until its main is back.
+ */
+async function run(root: HTMLElement, page: Page, key: string, cmd: string, args: Record<string, unknown>): Promise<boolean> {
+  if (page.ui.busy.has(key)) return false;
+  page.ui.busy.add(key);
+  paint(root, page);
+  try {
+    const item = await page.deps.invoke(cmd, args);
+    // The phone's commands answer nothing either way; the main shows its change.
+    if (item == null && cmd !== "work_deployment" && page.view?.role === "assistant" && !phone(page)) page.deps.toast(QUEUED);
+    return true;
+  } catch (e) {
+    page.deps.toast(String(e));
+    return false;
+  } finally {
+    page.ui.busy.delete(key);
+    paint(root, page);
+  }
+}
+
+function field(scope: Element | null, name: string): string | undefined {
+  return scope?.querySelector<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(`[name=${name}]`)?.value;
+}
+
+async function addItem(root: HTMLElement, page: Page): Promise<void> {
+  const input = root.querySelector<HTMLInputElement>(".todo__input");
+  const title = given(input?.value);
+  if (!input || !title) return;
+  const more = page.ui.more ? root.querySelector(".todo__more") : null;
+  const fields = { title, detail: given(field(more, "detail")), link: given(field(more, "link")) };
+  const args = phone(page) ? fields : { ...fields, dir: given(field(more, "dir")) };
+  if (!(await run(root, page, "add", "work_add", args))) return;
+  input.value = "";
+  for (const f of more?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea") ?? []) f.value = "";
+  page.ui.more = false;
+  paint(root, page);
+  root.querySelector<HTMLInputElement>(".todo__input")?.focus();
+}
+
+async function saveEdit(root: HTMLElement, page: Page, r: TodoRow, form: Element): Promise<void> {
+  const args = { id: r.actionId, title: field(form, "title")?.trim() ?? "", detail: given(field(form, "detail")), link: given(field(form, "link")) };
+  if (await run(root, page, r.key, "work_edit", args)) {
+    page.ui.editing = null;
+    paint(root, page);
+  }
+}
+
+function toggleMore(root: HTMLElement, page: Page): void {
+  page.ui.more = !page.ui.more;
+  paint(root, page);
+  if (!page.ui.more || page.ui.dirs !== null || phone(page)) return;
+  page.deps.listDirs().then(
+    (dirs) => {
+      page.ui.dirs = dirs;
+      paint(root, page);
+    },
+    () => {
+      page.ui.dirs = [];
+      paint(root, page);
+    },
+  );
+}
+
+/** One click on the To do list: the row it is in, and which of its controls. */
+function onClick(root: HTMLElement, page: Page, target: Element): void {
+  const control = target.closest<HTMLElement>("[data-action]");
+  const name = control?.dataset.action;
+  if (!control || !name?.startsWith("todo-") || (control as HTMLButtonElement).disabled) return;
+  if (name === "todo-more") return toggleMore(root, page);
+  if (name === "todo-add") return void addItem(root, page);
+  // As on the board: a click just after a repaint moved another row under
+  // the pointer is dropped, never sent to whichever row moved into place.
+  if (!page.deps.cards.guard.allowClick(Date.now())) return;
+  const key = control.closest<HTMLElement>(".todo__row")?.dataset.row;
+  const r = page.rows.find((x) => x.key === key);
+  if (!r) return;
+  const { deps } = page;
+  switch (name) {
+    case "todo-done":
+      if (r.actionId) void run(root, page, r.key, "work_close", { id: r.actionId, how: "done" });
+      return;
+    case "todo-reopen":
+      if (r.actionId) void run(root, page, r.key, "work_reopen", { id: r.actionId });
+      return;
+    case "todo-open":
+      if (r.session) deps.openSession(r.session);
+      return;
+    case "todo-link":
+      if (r.link) deps.invoke("open_url", { url: r.link }).catch((e) => deps.toast(String(e)));
+      return;
+    case "todo-review":
+      if (r.pr) deps.review(r.pr);
+      return;
+    case "todo-forge":
+      if (!r.pr) return;
+      // A desktop assistant's own list may lack the main's PR: the row's address (http(s) only) is opened.
+      if (page.view?.role === "assistant" && !phone(page)) deps.invoke("open_url", { url: r.pr.url }).catch((e) => deps.toast(String(e)));
+      else deps.invoke("open_review_pr", { forge: r.pr.forge, repo: r.pr.repo, number: r.pr.number }).catch((e) => deps.toast(String(e)));
+      return;
+    case "todo-approve":
+    case "todo-reject":
+      if (r.run?.wait.kind === "approval") {
+        const environmentIds = r.run.wait.environments.map((e) => e.id);
+        void run(root, page, r.key, "work_deployment", { repo: r.run.repo, runId: r.run.runId, environmentIds, approve: name === "todo-approve" });
+      }
+      return;
+    case "todo-edit":
+      page.ui.editing = r.actionId ?? null;
+      paint(root, page);
+      root.querySelector<HTMLInputElement>(`.todo__row[data-row="${CSS.escape(r.key)}"] .todo__edit [name=title]`)?.focus();
+      return;
+    case "todo-cancel":
+      page.ui.editing = null;
+      paint(root, page);
+      return;
+    case "todo-save":
+      return void saveEdit(root, page, r, control.closest(".todo__edit")!);
+    case "todo-delete":
+      if (r.actionId) {
+        const id = r.actionId;
+        void run(root, page, r.key, "work_close", { id, how: "deleted" }).then((ok) => {
+          if (ok && page.ui.editing === id) {
+            page.ui.editing = null;
+            paint(root, page);
+          }
+        });
+      }
+      return;
+  }
+}
+
+function onKey(root: HTMLElement, page: Page, ev: KeyboardEvent): void {
+  const target = ev.target as HTMLElement;
+  if (ev.key === "Enter" && target.matches(".todo__link")) {
+    ev.preventDefault();
+    onClick(root, page, target);
+  } else if (ev.key === "Enter" && target.matches(".todo__input, .todo__more input")) {
+    ev.preventDefault();
+    void addItem(root, page);
+  } else if (ev.key === "Escape" && target.matches(".todo__input, .todo__more *") && page.ui.more) {
+    page.ui.more = false;
+    paint(root, page);
+  } else if (target.closest(".todo__edit") && (ev.key === "Escape" || (ev.key === "Enter" && target.matches("input")))) {
+    ev.preventDefault();
+    const name = ev.key === "Escape" ? "todo-cancel" : "todo-save";
+    target.closest(".todo__edit")?.querySelector<HTMLElement>(`[data-action=${name}]`)?.click();
+  }
+}
+
+/** The pane's listeners, once: the To do list's and the cards' (as on the board). */
+function wire(root: HTMLElement, page: Page): void {
+  root.addEventListener("click", (ev) => onClick(root, page, ev.target as Element));
+  root.addEventListener("keydown", (ev) => onKey(root, page, ev));
+  root.addEventListener("submit", (ev) => ev.preventDefault());
+  // Through `page`, so a later render's deps are the ones used.
+  wireCards(root, {
+    get guard() {
+      return page.deps.cards.guard;
+    },
+    act: (t) => page.deps.cards.act(t),
+    newSession: () => page.deps.cards.newSession(),
+    resumeSession: () => page.deps.cards.resumeSession(),
+    pointer: (at) => page.deps.cards.pointer?.(at),
+  });
+}

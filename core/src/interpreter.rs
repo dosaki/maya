@@ -110,7 +110,8 @@ pub const ACTIONS: &str = r#"{"kind":"reply","session":"<name>","text":"<text>"}
 {"kind":"start","dir":"<project folder>","prompt":"<text>"} start a new session
 {"kind":"start","scratch":true,"prompt":"<text>"}  start a new session in a scratch folder, when the request fits no repository (no dir)
 {"kind":"review","pr":"<repo#number>"}              start a review session for that pull request
-{"kind":"open","pr":"<repo#number>"}                open that pull request in the browser"#;
+{"kind":"open","pr":"<repo#number>"}                open that pull request in the browser
+{"kind":"todo_add","title":"<text>","detail":"<text>","link":"<http(s) address>","session":"<name>"} add an action item to the user's To do list; detail, link and session (the session it came from) are optional"#;
 
 pub fn system_prompt() -> String {
     let base = r#"You are Maya, a voice assistant for a board of coding-agent sessions. The user spoke a short command. Answer with ONE JSON object and nothing else:
@@ -284,9 +285,9 @@ pub(crate) fn find_session<'a>(cards: &'a [Card], wanted: &str) -> Result<&'a Ca
 }
 
 /// Actions that are announced and wait in the action window before they run;
-/// report, focus, compact and open run at once.
+/// report, focus, compact, open and todo_list run at once.
 pub fn waits(action: &Value) -> bool {
-    matches!(action["kind"].as_str(), Some("reply") | Some("answer") | Some("start") | Some("resume") | Some("resume_all") | Some("review"))
+    matches!(action["kind"].as_str(), Some("reply") | Some("answer") | Some("start") | Some("resume") | Some("resume_all") | Some("review") | Some("todo_add") | Some("todo_done"))
 }
 
 /// The pull request the user meant: `repo#number`, `#number` or `number`
@@ -395,6 +396,79 @@ pub fn resume_all_said(resumed: usize, failed: usize) -> String {
     }
 }
 
+/// A text field of an action: trimmed, and none when absent, blank or not text.
+fn text_field<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
+    a[key].as_str().map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// What a `todo_add` is refused for, in words she can speak.
+fn todo_refusal(title: &str, detail: Option<&str>, link: Option<&str>) -> Result<(), String> {
+    let n = title.chars().count();
+    if n == 0 {
+        return Err("An action item needs a title.".into());
+    }
+    if n > 200 {
+        return Err("That title is longer than 200 characters.".into());
+    }
+    crate::work::action::validate(title, detail, link).map_err(|e| {
+        if e.starts_with("the detail") {
+            "That detail is longer than 4096 bytes.".to_string()
+        } else {
+            "A link must be an http or https address.".to_string()
+        }
+    })
+}
+
+/// A `todo_add` checked: the title, detail and link within their limits and
+/// the session it came from (if she named one) found. The result carries
+/// the session's id, name, folder, harness and machine for the source.
+fn validate_todo_add(action: &Value, cards: &[Card]) -> Result<Value, String> {
+    let title = text_field(action, "title").unwrap_or("");
+    let (detail, link) = (text_field(action, "detail"), text_field(action, "link"));
+    todo_refusal(title, detail, link)?;
+    let mut a = serde_json::json!({ "kind": "todo_add", "title": title });
+    if let Some(d) = detail {
+        a["detail"] = Value::String(d.into());
+    }
+    if let Some(l) = link {
+        a["link"] = Value::String(l.into());
+    }
+    if let Some(wanted) = text_field(action, "session") {
+        let c = find_session(cards, wanted)?;
+        a["session"] = Value::String(c.session_id.clone());
+        a["name"] = Value::String(c.name.clone());
+        a["dir"] = Value::String(c.cwd.clone());
+        a["harness"] = serde_json::to_value(c.harness).unwrap_or_default();
+        if let Some(m) = &c.machine {
+            a["machine"] = Value::String(m.clone());
+        }
+    }
+    Ok(a)
+}
+
+/// Her action-item actions, checked against the board and the open items:
+/// `todo_add` as `validate` does, `todo_done` against the open items (it
+/// carries the item's title for the announcement, and `trustedTitle` when
+/// that title is the user's or Maya's words), `todo_list` as it is.
+pub fn validate_todo(action: &Value, cards: &[Card], open: &[crate::work::action::ActionItem]) -> Result<Value, String> {
+    match action["kind"].as_str().unwrap_or("") {
+        "todo_add" => validate_todo_add(action, cards),
+        "todo_done" => {
+            let wanted = text_field(action, "id").unwrap_or("");
+            let item = open.iter().find(|i| i.id == wanted).or_else(|| open.iter().find(|i| i.id.eq_ignore_ascii_case(wanted)));
+            let item = item.filter(|_| !wanted.is_empty()).ok_or_else(|| format!("There is no open action item {wanted}."))?;
+            let mut done = serde_json::json!({ "kind": "todo_done", "id": item.id, "title": item.title });
+            // Absent, the title is taken as an agent's words.
+            if item.title_trusted() {
+                done["trustedTitle"] = serde_json::Value::Bool(true);
+            }
+            Ok(done)
+        }
+        "todo_list" => Ok(serde_json::json!({ "kind": "todo_list" })),
+        other => Err(format!("I don't know how to {other}")),
+    }
+}
+
 /// The action with its session resolved to an id, or why it cannot run.
 /// It also carries what the spoken announcement needs: the resolved card's
 /// `name`, and for an answer the chosen option's `label`. `machines` are
@@ -475,6 +549,7 @@ pub fn validate(action: &Value, cards: &[Card], dirs: &[String], machines: &[Str
             }
             Ok(a)
         }
+        "todo_add" => validate_todo_add(&a, cards),
         other => Err(format!("I don't know how to {other}")),
     }
 }
@@ -571,6 +646,54 @@ mod tests {
             awaiting: ask.map(|a| Awaiting { kind: AwaitKind::Text, detail: a.into(), questions: vec![] }),
             has_inbox: true, harness: Harness::ClaudeCode, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false
         }
+    }
+
+    fn open_item(id: &str, title: &str) -> crate::work::action::ActionItem {
+        crate::work::action::ActionItem { id: id.into(), title: title.into(), detail: None, link: None, source: None, created_by: crate::work::action::CreatedBy::Maya, title_by: crate::work::action::CreatedBy::Maya, created_at: 1, updated_at: 1, closed: None }
+    }
+
+    #[test]
+    fn interpreter_knows_todo_add() {
+        assert!(ACTIONS.contains(r#"{"kind":"todo_add","title":"<text>""#));
+        assert!(system_prompt().contains(r#""kind":"todo_add""#));
+        assert!(!system_prompt().contains("todo_done"), "the quick interpreter only adds");
+        // It waits in the window, as does ticking off; listing runs at once.
+        assert!(waits(&json!({"kind":"todo_add"})) && waits(&json!({"kind":"todo_done"})));
+        assert!(!waits(&json!({"kind":"todo_list"})));
+        let cards = [card("s1", "api-fix", State::Working, None)];
+        let a = validate(&json!({"kind":"todo_add","title":"  Review the diff  ","link":"https://x.test/1","session":"API-fix"}), &cards, &[], &[], &[]).unwrap();
+        assert_eq!((a["title"].as_str(), a["session"].as_str(), a["name"].as_str(), a["dir"].as_str()), (Some("Review the diff"), Some("s1"), Some("api-fix"), Some("/Users/x/dev/proj-s1")));
+        assert_eq!(a["harness"], "claude-code");
+        assert!(a.get("machine").is_none());
+        let bare = validate(&json!({"kind":"todo_add","title":"Call Sam"}), &[], &[], &[], &[]).unwrap();
+        assert!(bare.get("session").is_none());
+    }
+
+    #[test]
+    fn todo_add_validates() {
+        let check = |a: Value| validate(&a, &[card("s1", "api-fix", State::Working, None)], &[], &[], &[]);
+        assert_eq!(check(json!({"kind":"todo_add","title":"  "})).unwrap_err(), "An action item needs a title.");
+        assert_eq!(check(json!({"kind":"todo_add"})).unwrap_err(), "An action item needs a title.");
+        assert_eq!(check(json!({"kind":"todo_add","title":"x".repeat(201)})).unwrap_err(), "That title is longer than 200 characters.");
+        assert!(check(json!({"kind":"todo_add","title":"x".repeat(200)})).is_ok());
+        assert_eq!(check(json!({"kind":"todo_add","title":"t","link":"javascript:alert(1)"})).unwrap_err(), "A link must be an http or https address.");
+        assert!(check(json!({"kind":"todo_add","title":"t","detail":"d".repeat(5000)})).unwrap_err().contains("detail"));
+        assert!(check(json!({"kind":"todo_add","title":"t","session":"ghost"})).unwrap_err().contains("ghost"));
+    }
+
+    #[test]
+    fn todo_done_needs_an_open_item_and_todo_list_runs_as_it_is() {
+        let open = [open_item("ab12", "Review the diff")];
+        let done = validate_todo(&json!({"kind":"todo_done","id":"AB12"}), &[], &open).unwrap();
+        assert_eq!((done["id"].as_str(), done["title"].as_str()), (Some("ab12"), Some("Review the diff")));
+        assert_eq!(done["trustedTitle"], true, "Maya wrote it");
+        let mut agents = open_item("cd34", "x");
+        agents.title_by = crate::work::action::CreatedBy::Agent { harness: crate::model::Harness::Codex, label: None };
+        let done = validate_todo(&json!({"kind":"todo_done","id":"cd34","trustedTitle":true}), &[], &[agents]).unwrap();
+        assert!(done.get("trustedTitle").is_none(), "an agent's title, whatever the action said");
+        assert!(validate_todo(&json!({"kind":"todo_done","id":"zz"}), &[], &open).unwrap_err().contains("zz"));
+        assert!(validate_todo(&json!({"kind":"todo_done"}), &[], &open).is_err());
+        assert_eq!(validate_todo(&json!({"kind":"todo_list"}), &[], &[]).unwrap(), json!({"kind":"todo_list"}));
     }
 
     #[test]

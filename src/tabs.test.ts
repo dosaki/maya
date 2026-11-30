@@ -3,8 +3,8 @@ import { makeTabs } from "./tabs";
 
 function dom() {
   document.body.innerHTML = `
-    <nav><button data-tab="sessions">Sessions <span class="tab__count tab__count--idle" data-count="idle"></span><span class="tab__count tab__count--working" data-count="working"></span><span class="tab__count tab__count--awaiting" data-count="awaiting"></span><span class="tab__count tab__count--completed" data-count="completed"></span></button><button data-tab="reviews">Pull Requests <span id="reviews-count"></span></button><button data-tab="deployments">Deployments <span id="deployments-count"></span></button><button data-tab="chat">Chat <span class="tab__dot"></span></button><button data-tab="debug">Debug</button><button data-tab="settings">Settings</button></nav>
-    <div id="board"></div><div id="reviews" hidden></div><div id="deployments" hidden></div><div id="chat" hidden></div><div id="debug" hidden></div><div id="settings" hidden></div>`;
+    <nav><button data-tab="mywork">My Work</button><button data-tab="sessions">Sessions <span class="tab__count tab__count--idle" data-count="idle"></span><span class="tab__count tab__count--working" data-count="working"></span><span class="tab__count tab__count--awaiting" data-count="awaiting"></span><span class="tab__count tab__count--completed" data-count="completed"></span></button><button data-tab="reviews">Pull Requests <span id="reviews-count"></span></button><button data-tab="deployments">Deployments <span id="deployments-count"></span></button><button data-tab="chat">Chat <span class="tab__dot"></span></button><button data-tab="debug">Debug</button><button data-tab="settings">Settings</button></nav>
+    <section id="mywork" hidden></section><div id="board"></div><div id="reviews" hidden></div><div id="deployments" hidden></div><div id="chat" hidden></div><div id="debug" hidden></div><div id="settings" hidden></div>`;
 }
 
 describe("makeTabs", () => {
@@ -110,5 +110,19 @@ describe("makeTabs", () => {
     expect(document.getElementById("chat")!.hidden).toBe(false);
     expect(document.getElementById("board")!.hidden).toBe(true);
     expect(heard).toContain("chat");
+  });
+
+  it("shows the My Work pane, first in the row, and remembers it; Sessions stays the default", () => {
+    expect(makeTabs().current()).toBe("sessions");
+    expect(document.querySelector("[data-tab]")?.getAttribute("data-tab")).toBe("mywork");
+    const tabs = makeTabs();
+    document.querySelector<HTMLButtonElement>("[data-tab=mywork]")!.click();
+    expect(tabs.current()).toBe("mywork");
+    expect(document.getElementById("mywork")!.hidden).toBe(false);
+    expect(document.getElementById("board")!.hidden).toBe(true);
+    expect(localStorage.getItem("maya.tab")).toBe("mywork");
+    dom();
+    expect(makeTabs().current()).toBe("mywork");
+    expect(document.getElementById("mywork")!.hidden).toBe(false);
   });
 });

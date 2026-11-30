@@ -1,4 +1,4 @@
-pub use maya_core::{actions, answer, antigravity, attachments, codex, config, context, deployments, events, foreign, grok, hook_install, inbox, interpreter, kiro, launch, log, model, net, notify, opencode, pr, registry, resume, reviews, state, store, terminal, transcript, tty, wake, watcher};
+pub use maya_core::{actions, answer, antigravity, attachments, codex, config, context, deployments, events, foreign, grok, hook_install, inbox, interpreter, kiro, launch, log, mcp_install, model, net, notify, opencode, pr, registry, resume, reviews, state, store, terminal, transcript, tty, wake, watcher};
 
 pub mod badge;
 #[cfg(target_os = "macos")]
@@ -27,6 +27,7 @@ pub mod terminal_win;
 pub mod updater;
 mod whats_new_app;
 mod work_items_app;
+mod work_app;
 pub mod git;
 pub mod keystore;
 pub mod voice;
@@ -184,6 +185,10 @@ pub struct AppState {
     pub(crate) brain: Mutex<brain_app::BrainState>,
     /// Lock order: `network`, then the server's own mutex, then `store`.
     pub network: Mutex<net::NetworkState>,
+    /// My Work: the action items and the To do lists. Lock rule: never held
+    /// with another lock, nor across a network call, a banner or speech
+    /// (see `work_app`).
+    pub work: Mutex<work_app::WorkService>,
     /// This Maya's network key pair, read from the key store at first use.
     pub identity: Mutex<Option<std::sync::Arc<maya_core::net::identity::Keypair>>>,
     /// The assistant's requests to the main (Remove a device); the client
@@ -292,6 +297,8 @@ impl Notify for TauriNetNotify {
             caps.push(net::protocol::CAP_VOICE.to_string());
         }
         caps.push(net::protocol::CAP_PICK_TERMINAL.to_string());
+        // My Work: action items and deployment answers from any member.
+        caps.push(net::protocol::CAP_WORK.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -366,6 +373,7 @@ pub(crate) fn poll_reviews(app: &AppHandle) {
     // Announced with no lock held: the banner and the voice take a moment.
     announce_pr_reviews(app, &decided);
     let _ = app.emit("reviews", &snapshot);
+    work_app::refresh(app);
 }
 
 impl DeploymentState {
@@ -384,6 +392,7 @@ impl DeploymentState {
 fn publish_deployments(app: &AppHandle, next: DeploymentState) {
     *app.state::<AppState>().deployments.lock().unwrap() = next.clone();
     let _ = app.emit("deployments", &next);
+    work_app::refresh(app);
 }
 
 pub(crate) fn poll_deployments(app: &AppHandle) {
@@ -452,6 +461,7 @@ pub(crate) fn poll_deployments(app: &AppHandle) {
     *current = next.clone();
     drop(current);
     let _ = app.emit("deployments", &next);
+    work_app::refresh(app);
 }
 
 /// A click on one of Maya's banners: her window comes forward and, for a
@@ -464,8 +474,14 @@ fn banner_clicked(app: &AppHandle, click: &notify::BannerClick) {
             let _ = window.show();
             let _ = window.set_focus();
         }
-        if let notify::BannerClick::Session { session_id, machine } = click {
-            let _ = handle.emit("open-card", serde_json::json!({ "sessionId": session_id, "machine": machine }));
+        match click {
+            notify::BannerClick::Session { session_id, machine } => {
+                let _ = handle.emit("open-card", serde_json::json!({ "sessionId": session_id, "machine": machine }));
+            }
+            notify::BannerClick::MyWork => {
+                let _ = handle.emit("open-tab", "mywork");
+            }
+            notify::BannerClick::Maya => {}
         }
     });
 }
@@ -478,32 +494,59 @@ fn announce_pr_reviews(app: &AppHandle, decided: &[reviews::ReviewPr]) {
     if decided.is_empty() {
         return;
     }
+    let Some(a) = quiet_rules(app, |c| c.notify_on_pr_review, "pull request announcements") else { return };
+    for pr in decided {
+        let (title, subtitle, body) = reviews::pr_banner(pr);
+        log::line("app", format!("pull request {title}: {subtitle}"));
+        notify::banner(&title, &subtitle, &body, a.banner_sound, notify::BannerClick::Maya);
+        if a.speak {
+            if let Some(line) = reviews::pr_spoken_line(pr) {
+                a.say(line);
+            }
+        }
+    }
+}
+
+/// How an announcement is made now: whether it is spoken, with which
+/// voices and how loud, and whether its banner plays a sound.
+pub(crate) struct Announce {
+    pub speak: bool,
+    pub banner_sound: bool,
+    voices: Vec<notify::RemoteVoice>,
+    volume: u8,
+}
+
+impl Announce {
+    /// Says `line` with the voices found for this announcement.
+    pub(crate) fn say(&self, line: String) {
+        notify::speak(notify::Utterance { volume: self.volume, ..notify::Utterance::new(line, self.voices.clone()) });
+    }
+}
+
+/// The rules a session's ask is announced under, for any other banner:
+/// nothing when `wanted` says its switch is off or this Maya is an
+/// assistant (its main announces); under a Focus mode the banner is left
+/// to macOS and nothing is said; muted, it is silent. Takes the store lock
+/// briefly, and looks up the voices' keys after releasing it. `what` names
+/// the announcements in the log line a Focus mode writes.
+pub(crate) fn quiet_rules(app: &AppHandle, wanted: impl FnOnce(&Config) -> bool, what: &str) -> Option<Announce> {
     let (wanted, speak, muted, wanted_voices, assistant, volume) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let c = &store.config;
         let chain = if c.speak_notifications && !c.muted { voices_wanted(c, store.claude_dir()) } else { vec![] };
-        (c.notify_on_pr_review, c.speak_notifications, c.muted, chain, c.network.role == config::NetworkRole::Assistant, c.voice_loudness())
+        (wanted(c), c.speak_notifications, c.muted, chain, c.network.role == config::NetworkRole::Assistant, c.voice_loudness())
     };
     if !wanted || assistant {
-        return;
+        return None;
     }
     let focus = notify::focus_active();
     if focus {
-        log::line("app", "focus mode is on: pull request announcements stay silent");
+        log::line("app", format!("focus mode is on: {what} stay silent"));
     }
     let (speak, banner_sound) = announcement(speak, muted, focus);
     let voices = if speak { voice_chain(wanted_voices) } else { vec![] };
-    for pr in decided {
-        let (title, subtitle, body) = reviews::pr_banner(pr);
-        log::line("app", format!("pull request {title}: {subtitle}"));
-        notify::banner(&title, &subtitle, &body, banner_sound, notify::BannerClick::Maya);
-        if speak {
-            if let Some(line) = reviews::pr_spoken_line(pr) {
-                notify::speak(notify::Utterance { volume, ..notify::Utterance::new(line, voices.clone()) });
-            }
-        }
-    }
+    Some(Announce { speak, banner_sound, voices, volume })
 }
 
 /// The lines kept for the Debug tab, oldest first.
@@ -623,7 +666,7 @@ const DEPLOYMENT_CHANGED: &str = "That deployment changed; check it again.";
 /// Answers a waiting run, then looks at its repository again whatever GitHub
 /// said, so the list shows what is true now. No lock is held across a call.
 /// Only the environments the row showed are answered.
-fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64], approve: bool) -> Result<(), String> {
+pub(crate) fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64], approve: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     let ids = approval_environment_ids(&state.deployments.lock().unwrap().runs, repo, run_id).ok_or(DEPLOYMENT_GONE)?;
     if !deployments::same_environments(shown, &ids) {
@@ -633,6 +676,9 @@ fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64]
     let (mut forges, missing) = git::forges(&conns);
     let forge = forges.pop().ok_or_else(|| missing.first().map(|e| e.message.clone()).unwrap_or_else(|| "GitHub is switched off.".to_string()))?;
     let answered = maya_core::forge::github::review_deployment(git::http(), &forge, repo, run_id, &ids, approve);
+    if answered.is_ok() {
+        work_app::answered(app, run_id, approve);
+    }
     match deployments::check_repo(git::http(), &forge, repo) {
         Ok(fresh) => {
             let next = {
@@ -643,6 +689,7 @@ fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64]
                 d.clone()
             };
             let _ = app.emit("deployments", &next);
+            work_app::refresh(app);
         }
         Err(e) => log::line("app", format!("deployments: checking {repo} again failed: {e}")),
     }
@@ -684,6 +731,7 @@ fn dismiss_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, dismiss: boo
         d.clone()
     };
     let _ = app.emit("deployments", &next);
+    work_app::refresh(app);
     Ok(())
 }
 
@@ -704,7 +752,7 @@ fn open_deployment(state: TauriState<AppState>, repo: String, run_id: u64, block
     open_in_browser(&url)
 }
 
-fn review_pr_for(state: &TauriState<AppState>, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<reviews::ReviewPr, String> {
+fn review_pr_for(state: &AppState, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<reviews::ReviewPr, String> {
     let forge = forge.unwrap_or_default();
     state.reviews.lock().unwrap().prs.iter().find(|p| p.forge == forge && p.repo == repo && p.number == number).cloned().ok_or("That pull request is no longer on the list.".into())
 }
@@ -736,7 +784,7 @@ fn update_pr_branch(app: AppHandle, state: TauriState<AppState>, forge: Option<G
 /// when it runs in one, for the page to open at once.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Reviewing {
+pub(crate) struct Reviewing {
     dir: String,
     native_term: Option<u64>,
 }
@@ -746,8 +794,14 @@ struct Reviewing {
 /// under the clones dir.
 #[tauri::command(async)]
 fn review_pr(state: TauriState<AppState>, forge: Option<GitProvider>, repo: String, number: u64) -> Result<Reviewing, String> {
-    let pr = review_pr_for(&state, forge, &repo, number)?;
-    let (dir, native_term) = native::route::opening(|| actions::start_review(&local(&state), &pr));
+    start_review_of(&state, forge, &repo, number)
+}
+
+/// Starts the review of a listed PR: the Pull Requests tab's Review, and a
+/// mirroring Maya's `Request::Review`.
+pub(crate) fn start_review_of(state: &AppState, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<Reviewing, String> {
+    let pr = review_pr_for(state, forge, repo, number)?;
+    let (dir, native_term) = native::route::opening(|| actions::start_review(&local(state), &pr));
     Ok(Reviewing { dir: dir?, native_term })
 }
 
@@ -1210,6 +1264,8 @@ fn start_main(app: &AppHandle, show_code: bool) {
             if let Some(old) = displaced {
                 old.stop();
             }
+            // The new server sends the To do lists to each Maya that asks.
+            work_app::refresh(app);
             if show_code {
                 let server = app.state::<AppState>().network.lock().unwrap().server.clone();
                 if let Some(server) = server {
@@ -1243,6 +1299,8 @@ fn stop_main(app: &AppHandle) {
 
 /// Starts the assistant's client with the stored link, replacing any running one.
 fn start_assistant(app: &AppHandle) {
+    // Before the client starts: what an early `welcome` says must stay.
+    work_app::link_reset(app);
     let handle = net_app::start(app.clone());
     let displaced = {
         let state = app.state::<AppState>();
@@ -1632,6 +1690,17 @@ fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, sess
     resumed.map(|()| native_term)
 }
 
+/// The projects folder a session's `cwd` lies in, as the Resume dialog
+/// names it; None when it lies in none, or on another machine (only folder
+/// names come from there, not where they are).
+#[tauri::command(async)]
+fn project_folder_of(state: TauriState<AppState>, cwd: String, machine: Option<String>) -> Option<String> {
+    if !is_local(&machine) {
+        return None;
+    }
+    actions::project_folder(&state.store.lock().unwrap(), &cwd)
+}
+
 #[tauri::command(async)]
 fn list_project_dirs(state: TauriState<AppState>, machine: Option<String>) -> Result<Vec<String>, String> {
     if !is_local(&machine) {
@@ -1682,6 +1751,82 @@ fn start_session(app: AppHandle, state: TauriState<AppState>, dir: Option<String
         open_with_pick(pick, || actions::start_session(&local(&state), dir, prompt, options))
     });
     started.map(|result| Started { result, native_term })
+}
+
+/// One row of Settings → Sessions → Maya tools (MCP): an agent Maya edits
+/// (`snippet` is None) or one the user pastes a snippet into.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpRow {
+    agent: String,
+    installed: bool,
+    /// The agent's settings file, as the user would write the path.
+    file: String,
+    error: Option<String>,
+    snippet: Option<String>,
+}
+
+/// `maya-hook` as an agent runs it: the copy in the Claude folder.
+fn mcp_command(claude_dir: &std::path::Path) -> std::path::PathBuf {
+    claude_dir.join("maya").join(hook_install::HOOK_EXE)
+}
+
+#[tauri::command(async)]
+fn mcp_status(state: TauriState<AppState>) -> Result<Vec<McpRow>, String> {
+    let command = mcp_command(state.store.lock().unwrap().claude_dir());
+    let mut rows: Vec<McpRow> = [("claude-code", mcp_install::McpAgent::ClaudeCode), ("codex", mcp_install::McpAgent::Codex)]
+        .into_iter()
+        .map(|(name, agent)| {
+            let s = mcp_install::status(agent);
+            McpRow { agent: name.into(), installed: s.installed, file: s.file.display().to_string(), error: s.error, snippet: None }
+        })
+        .collect();
+    for agent in mcp_install::OtherAgent::ALL {
+        let (file, snippet) = mcp_install::snippet(agent, &command);
+        rows.push(McpRow { agent: agent.name().into(), installed: false, file, error: None, snippet: Some(snippet) });
+    }
+    Ok(rows)
+}
+
+/// Copies `maya-hook` into the Claude folder, where every agent's server
+/// entry points, and returns where it is.
+fn mcp_copy_binary(claude_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find Maya's own folder: {e}"))?;
+    let dir = exe.parent().ok_or("cannot find Maya's own folder")?;
+    let source = hook_install::hook_source_in(dir).ok_or("Maya's hook binary (maya-hook) is not next to the app")?;
+    hook_install::copy_hook_binary(claude_dir, &source)
+}
+
+/// Copies `maya-hook` again at start when Claude Code's or Codex's MCP
+/// entry points at it (the copy is skipped when it is already the same),
+/// so an update's fixes reach the server. A failure is logged; start goes on.
+fn refresh_mcp_hook(claude_dir: &std::path::Path) {
+    let installed = [mcp_install::McpAgent::ClaudeCode, mcp_install::McpAgent::Codex].into_iter().any(|a| mcp_install::status(a).installed);
+    if !installed {
+        return;
+    }
+    if let Err(e) = mcp_copy_binary(claude_dir) {
+        log::line("mcp", format!("could not refresh maya-hook for the MCP server: {e}"));
+    }
+}
+
+/// Installs the MCP server for Claude Code or Codex. For any other agent it
+/// only puts `maya-hook` where its snippet points, so the pasted entry works.
+#[tauri::command(async)]
+fn mcp_install(state: TauriState<AppState>, agent: String) -> Result<(), String> {
+    let claude_dir = state.store.lock().unwrap().claude_dir().to_path_buf();
+    let command = mcp_copy_binary(&claude_dir)?;
+    match mcp_install::McpAgent::from_name(&agent) {
+        Some(a) => mcp_install::install(a, &command),
+        None if mcp_install::OtherAgent::from_name(&agent).is_some() => Ok(()),
+        None => Err(format!("unknown agent {agent}")),
+    }
+}
+
+#[tauri::command(async)]
+fn mcp_remove(agent: String) -> Result<(), String> {
+    let a = mcp_install::McpAgent::from_name(&agent).ok_or_else(|| format!("unknown agent {agent}"))?;
+    mcp_install::remove(a)
 }
 
 #[tauri::command(async)]
@@ -1949,6 +2094,10 @@ fn apply_config_change(app: &AppHandle, before: &Config, config: &Config) {
         listener::ListenChange::Stop => listener::stop_listening(app),
         listener::ListenChange::None => {}
     }
+    // The page's role, and where its To do list comes from.
+    if before.network.role != config.network.role {
+        work_app::refresh(app);
+    }
     for change in net::network_change(before, config) {
         match change {
             NetChange::StartMain | NetChange::RestartMain => {
@@ -1983,10 +2132,11 @@ pub fn run() {
     store.compact_events();
     let chat = maya_core::brain::chat::ChatLog::load(store.claude_dir().join("maya").join("brain").join("chat.json"));
     let brain = brain_app::BrainState::new(store.claude_dir());
+    let work = work_app::WorkService::load(store.claude_dir(), now_ms());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
+        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
         .manage(updater::Pending::default())
         // Closing the window quits Maya, so it asks first too; "Quit
         // anyway" then exits the app.
@@ -2051,6 +2201,7 @@ pub fn run() {
             open_review_pr,
             review_pr,
             list_project_dirs,
+            project_folder_of,
             list_resumable_sessions,
             resume_session,
             remembered_app::remembered_sessions,
@@ -2062,6 +2213,9 @@ pub fn run() {
             session_commands,
             codex_hook_status,
             install_codex_hook,
+            mcp_status,
+            mcp_install,
+            mcp_remove,
             remove_codex_hook,
             hook_status,
             install_hook,
@@ -2111,7 +2265,13 @@ pub fn run() {
             updater::update_check,
             updater::update_install,
             quit_guard::native_working,
-            quit_guard::quit_confirmed
+            quit_guard::quit_confirmed,
+            work_app::work_state,
+            work_app::work_add,
+            work_app::work_edit,
+            work_app::work_close,
+            work_app::work_reopen,
+            work_app::work_deployment
         ])
         .setup(move |app| {
             let log_path = dir.join("maya").join("maya.log");
@@ -2188,6 +2348,12 @@ pub fn run() {
                 poll_deployments(&deployments_handle);
                 std::thread::sleep(Duration::from_secs(120));
             });
+            // The agents' action items, every second; old results hourly.
+            let work_handle = app.handle().clone();
+            std::thread::spawn(move || work_app::poll(&work_handle));
+            // An update's fixes to maya-hook reach the agents' MCP servers.
+            let mcp_claude_dir = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
+            std::thread::spawn(move || refresh_mcp_hook(&mcp_claude_dir));
             // Its own thread: a slow `gh` or Keychain prompt must not hold up the polls.
             let import_handle = app.handle().clone();
             std::thread::spawn(move || {

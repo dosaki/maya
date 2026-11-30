@@ -20,6 +20,7 @@ pub mod forge;
 pub mod grok;
 pub mod kiro;
 pub mod hook_install;
+pub mod mcp_install;
 pub mod inbox;
 pub mod interpreter;
 pub mod launch;
@@ -54,6 +55,7 @@ pub mod wake;
 pub mod watcher;
 pub mod whats_new;
 pub mod window;
+pub mod work;
 pub mod work_items;
 pub mod worktree;
 #[cfg(target_os = "macos")]

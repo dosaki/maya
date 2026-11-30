@@ -6,10 +6,12 @@ import { listen } from "@tauri-apps/api/event";
 import { cardActionFor } from "../actions";
 import { answerGuard, stopGuard } from "../answer";
 import { renderBoard, swapBoard } from "../board";
-import { makeClickGuard } from "../clickguard";
+import { makeClickGuard, paintUnder } from "../clickguard";
 import { initChat } from "../chat";
 import { initDebug } from "../debug";
 import { setLocalMachine } from "../machines";
+import { morph } from "../morph";
+import { renderMyWork, type MyWorkDeps } from "../mywork";
 import { closeModal, openModal, refreshModal, setComposerOptions, setOnDismiss, setPanelResizable, setProgress } from "../modal";
 import { closeNewSession, openNewSession } from "../newsession";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "../options";
@@ -18,18 +20,19 @@ import { initRemembered } from "../remembered";
 import { closeResume, openResume } from "../resume";
 import { makeTabs } from "../tabs";
 import { showToast } from "../toast";
-import type { Card, CardState, Pick } from "../types";
+import type { Card, CardState, Pick, WorkView } from "../types";
 import { updates } from "../update";
 import { makeCardHistory } from "./card-history";
 import { chatTabShown } from "./chat-tab";
 import { initVoice } from "./voice";
 import { keepFocusedAboveKeyboard } from "./keyboard";
-import { closeOverlaysOnTabTaps } from "./overlays";
+import { closeOverlays, closeOverlaysOnTabTaps } from "./overlays";
+import { MY_WORK_TAP, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
 import { initNetwork } from "./network";
 import { watchTaps } from "./notify-tap";
 import { initSetup } from "./setup";
 import { showWhatsNew } from "../whatsnew";
-import { activeColumn, columnWidth, columnsFor, openingColumn, renderStrip, scrollLeftFor, visibleColumns } from "./strip";
+import { activeColumn, columnWidth, columnsFor, openingColumn, renderStrip, renderWorkStrip, scrollLeftFor, visibleColumns, wireWorkStrip, type WorkColumn } from "./strip";
 
 setLocalMachine(false);
 setComposerOptions({ attachButton: true, keyboardHints: false, terminalKeys: true, builtinCommands: true });
@@ -52,6 +55,13 @@ let tabs: ReturnType<typeof makeTabs> | null = null;
 let stopped: HTMLElement | null = null;
 const cardHistory = makeCardHistory();
 setOnDismiss(() => cardHistory.dismissed());
+/** The main's My Work, once the hub has said it. */
+let work: WorkView | null = null;
+/** The My Work column its strip shows. */
+let workColumn: WorkColumn = "todo";
+const workGuard = makeClickGuard();
+let workPointer: { x: number; y: number } | null = null;
+let workRetry: ReturnType<typeof setTimeout> | undefined;
 
 function boardEl(): HTMLElement | null {
   return document.querySelector<HTMLElement>("#board .board");
@@ -168,7 +178,61 @@ async function answer(card: Card, questionIndex: number, pick: Pick, button: Ele
   }
 }
 
+const myWorkDeps: MyWorkDeps = {
+  invoke: (cmd, args) => invoke(cmd, args),
+  toast: (text) => showToast(text),
+  review: (pr) => {
+    invoke("work_review", { pr }).then(
+      () => showToast(`Started a review of ${pr.repo} #${pr.number}`),
+      (e) => showToast(String(e)),
+    );
+  },
+  openSession: (t) => openWorkTarget(t, cards, open, showToast),
+  // The phone's add has no folder, so its More never lists any.
+  listDirs: async () => [],
+  // The + and Resume do what the Sessions tab's do.
+  cards: {
+    guard: workGuard,
+    act,
+    newSession: () => {
+      closeResume();
+      void openNewSession();
+    },
+    resumeSession: () => {
+      closeNewSession();
+      void openResume();
+    },
+    pointer: (at) => {
+      workPointer = at;
+    },
+  },
+  nextFor: (c) => progress.next(c),
+};
+
+/** Paints the My Work strip and its shown column, patching both in place. */
+function paintMyWork(): void {
+  const host = document.getElementById("mywork");
+  const stripHost = document.getElementById("mywork-strip");
+  if (!host || !stripHost) return;
+  if (!workGuard.canPaint(Date.now())) {
+    if (!workRetry) workRetry = setTimeout(() => { workRetry = undefined; paintMyWork(); }, 200);
+    return;
+  }
+  const now = Date.now();
+  const strip = renderWorkStrip(workCounts(work, cards, now), workColumn);
+  const old = stripHost.firstElementChild;
+  if (old) morph(old, strip);
+  else stripHost.append(strip);
+  paintUnder(workGuard, workPointer, () => renderMyWork(host, work, cards, now, myWorkDeps, { layout: "phone", column: workColumn }));
+}
+
 function openFromTap(sessionId: string): void {
+  if (sessionId === MY_WORK_TAP) {
+    // An agent's new action item: its list, over whatever was open.
+    closeOverlays();
+    tabs?.show("mywork");
+    return;
+  }
   const card = cards.find((c) => c.sessionId === sessionId);
   if (card) {
     // The card first: it takes over an open Settings group's history entry,
@@ -202,6 +266,10 @@ async function start(): Promise<void> {
     const chat = document.querySelector<HTMLElement>("[data-tab=chat]");
     if (chat) chat.hidden = !chatTabShown(s);
     if (!chatTabShown(s) && tabs?.current() === "chat") tabs.show("sessions");
+    // My Work is the main's list: it hides while the phone is not joined to one.
+    const mywork = document.querySelector<HTMLElement>("[data-tab=mywork]");
+    if (mywork) mywork.hidden = !myWorkTabShown(s);
+    if (!myWorkTabShown(s) && tabs?.current() === "mywork") tabs.show("sessions");
     paint();
   });
   initSetup({
@@ -240,6 +308,7 @@ async function start(): Promise<void> {
     for (const id of known) if (!cards.some((c) => c.sessionId === id)) progress.reset(id);
     known = new Set(cards.map((c) => c.sessionId));
     paint();
+    paintMyWork();
     refreshModal(cards);
     if (pendingTap) {
       const id = pendingTap;
@@ -247,12 +316,30 @@ async function start(): Promise<void> {
       openFromTap(id);
     }
   });
+  const workStrip = document.getElementById("mywork-strip");
+  if (workStrip) {
+    wireWorkStrip(workStrip, (column) => {
+      workColumn = column;
+      paintMyWork();
+    });
+  }
+  await listen<WorkView>("work", (e) => {
+    work = e.payload;
+    paintMyWork();
+  });
   cards = (await invoke<Card[]>("list_sessions")).filter((c) => !c.brain);
   paint();
+  void invoke<WorkView>("work_state").then((w) => {
+    work = w;
+    paintMyWork();
+  }).catch((e) => showToast(String(e)));
   // After the first board: a page under the top bar, which Back closes.
   void showWhatsNew(invoke, document.getElementById("modal-host"), undefined, window.history);
   void watchTaps(openFromTap);
-  setInterval(paint, 10_000);
+  setInterval(() => {
+    paint();
+    paintMyWork();
+  }, 10_000);
 }
 
 void start();

@@ -60,6 +60,9 @@ const STEADY: Duration = Duration::from_secs(60);
 pub const NOT_CONNECTED: &str = "Not connected to the main Maya.";
 /// What a waiting request reads when its connection drops.
 pub const LOST: &str = "Lost the connection to the main Maya.";
+/// What a request reads when the main did not answer within its time: it
+/// may still have acted on it.
+pub const TIMED_OUT: &str = "The main Maya did not answer in time.";
 /// How long a request waits: the main itself waits up to 30 s on an assistant.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -187,6 +190,9 @@ pub trait ClientNotify: Send + Sync {
     /// A frame of the live terminal this Maya attached as `sub` through the
     /// main (`Up::TermAttach`). Runs on the client thread: do not wait here.
     fn term_frame(&self, _sub: u64, _frame: TermFrame) {}
+    /// The main's My Work (`Down::Work`), sent to a Maya whose `hello`
+    /// carried `CAP_WORK`. Runs on the client thread: do not wait here.
+    fn work(&self, _snap: crate::work::WorkSnapshot) {}
 }
 
 /// Requests to the main from this Maya's page, matched to their answers by
@@ -226,7 +232,7 @@ impl RequestLane {
             Ok(r) => r,
             Err(_) => {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&id);
-                Err("The main Maya did not answer in time.".into())
+                Err(TIMED_OUT.into())
             }
         }
     }
@@ -566,7 +572,7 @@ fn read_down(ch: &mut Chan, stop: &AtomicBool, deadline: Instant) -> Result<Down
         }
         // Checked on every frame, not only on a quiet read, so pings cannot hold it open.
         if Instant::now() > deadline {
-            return Err("The main Maya did not answer in time.".into());
+            return Err(TIMED_OUT.into());
         }
         match ch.read() {
             Ok(Got::Text(t)) => match decode_down(&t) {
@@ -856,6 +862,7 @@ fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, 
         }
         Down::Chat { turn } => notify.chat_turn(turn),
         Down::Brain { status } => notify.brain_status(status),
+        Down::Work(snap) => notify.work(snap),
     }
     Ok(())
 }
@@ -1182,6 +1189,40 @@ mod tests {
             handle(down, &exec, &notify, &None, &tx, &leaving, &NetworkConfig::default(), "me", "", &mut None, &mut Streams { terms: None, subs: HashMap::new() }).unwrap();
         }
         assert_eq!(*recorder.0.lock().unwrap(), [("chat", turn), ("brain", status)]);
+    }
+
+    #[test]
+    fn work_from_the_main_reaches_the_notify() {
+        #[derive(Default)]
+        struct Worker(Mutex<Vec<crate::work::WorkSnapshot>>);
+        impl ClientNotify for Worker {
+            fn paired(&self, _: &str) {}
+            fn connected(&self, _: &str) {}
+            fn disconnected(&self, _: &str) {}
+            fn removed(&self) {}
+            fn work(&self, snap: crate::work::WorkSnapshot) {
+                self.0.lock().unwrap().push(snap);
+            }
+        }
+        let worker = Arc::new(Worker::default());
+        let (exec, notify): (Arc<dyn Executor>, Arc<dyn ClientNotify>) = (Arc::new(Hosting(None)), worker.clone());
+        let (tx, _rx) = channel();
+        let snap = crate::work::testing::snapshot(2);
+        handle_for_test(Down::Work(snap.clone()), &exec, &notify, &tx, &NetworkConfig::default(), "me").unwrap();
+        assert_eq!(*worker.0.lock().unwrap(), [snap]);
+    }
+
+    #[test]
+    fn a_frame_of_an_unknown_type_is_ignored_and_the_link_stays() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut main, run) = serving(None, stop.clone());
+        main.send(r#"{"type":"a_frame_from_the_future","x":1}"#).unwrap();
+        // The link still answers: a terminal it cannot show gets its error frame.
+        send_down(&mut main, Down::TermAttach { sub: 5, session: "s1".into() });
+        assert_eq!(next_frame(&mut main).0, 5);
+        assert!(!run.is_finished(), "the link stays up");
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(run.join().unwrap(), Ok(()));
     }
 
     #[test]

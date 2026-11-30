@@ -8,7 +8,7 @@ use crate::android;
 use maya_core::actions::{Route, StartResult};
 use maya_core::answer::Pick;
 use maya_core::commands::{AgentCommands, CommandInfo};
-use maya_core::config::{Config, NewSessionTerminal};
+use maya_core::config::{Config, GitProvider, NewSessionTerminal};
 use maya_core::launch::LaunchOptions;
 use maya_core::model::{Card, Harness};
 use maya_core::net::live::TermFrame;
@@ -16,6 +16,8 @@ use maya_core::net::protocol::{CommandKind, Request};
 use maya_core::net::routing::{agents_reply, remote_attachments, AgentsReply, MachineInfo};
 use maya_core::net::NetworkStatus;
 use maya_core::resume::ResumableSession;
+use maya_core::reviews::ReviewPr;
+use maya_core::work::action::CloseHow;
 use maya_core::store::now_ms;
 use maya_core::transcript::Turn;
 use maya_core::{attachments, log};
@@ -227,6 +229,50 @@ pub fn start_session(hub: H, dir: Option<String>, prompt: String, options: Launc
     }
     options.validate_shape()?;
     data(hub.send_to(&machine, CommandKind::Start { dir, prompt, options })?)
+}
+
+/// My Work as the hub holds it: the main's last list.
+#[tauri::command]
+pub fn work_state(hub: H) -> crate::hub::WorkView {
+    hub.work_view()
+}
+
+/// The phone has no folder picker: an item added here names no folder.
+#[tauri::command(async)]
+pub fn work_add(hub: H, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
+    hub.work_add(title, detail, link)
+}
+
+#[tauri::command(async)]
+pub fn work_edit(hub: H, id: String, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
+    hub.work_edit(id, title, detail, link)
+}
+
+#[tauri::command(async)]
+pub fn work_close(hub: H, id: String, how: CloseHow) -> Result<(), String> {
+    hub.work_close(id, how)
+}
+
+#[tauri::command(async)]
+pub fn work_reopen(hub: H, id: String) -> Result<(), String> {
+    hub.work_reopen(id)
+}
+
+#[tauri::command(async)]
+pub fn work_deployment(hub: H, repo: String, run_id: u64, environment_ids: Vec<u64>, approve: bool) -> Result<(), String> {
+    hub.work_deployment(repo, run_id, environment_ids, approve)
+}
+
+/// Review on a To do row: the main starts the review, as its Pull Requests tab does.
+#[tauri::command(async)]
+pub fn work_review(hub: H, pr: ReviewPr) -> Result<(), String> {
+    hub.work_review(pr)
+}
+
+/// Opens a listed pull request on its forge, from the main's list.
+#[tauri::command(async)]
+pub fn open_review_pr(app: AppHandle, hub: H, forge: Option<GitProvider>, repo: String, number: u64) -> Result<(), String> {
+    open_web(&app, &hub.work_pr_url(forge, &repo, number)?)
 }
 
 /// The main's Chat as the hub holds it: fetched on connect, then live.

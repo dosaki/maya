@@ -1,7 +1,7 @@
 use crate::config::DismissedRun;
 use crate::forge::github::{active_repos, pending_deployments, repo_needs_approval, runs};
 use crate::forge::{is_rate_limit, is_refusal, Forge, Http};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ pub const REPO_PAGES: u32 = 5;
 const THREADS: usize = 8;
 
 /// A deployment environment a run waits to enter.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
     pub id: u64,
@@ -24,7 +24,7 @@ pub struct Environment {
 }
 
 /// The earlier run of the same workflow that a queued run waits behind.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Blocker {
     pub run_id: u64,
@@ -34,7 +34,7 @@ pub struct Blocker {
 }
 
 /// What a run waits for: the user's approval, or another run.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum RunWait {
     Approval { environments: Vec<Environment> },
@@ -42,7 +42,7 @@ pub enum RunWait {
 }
 
 /// A row on the Deployments tab.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DeploymentRun {
     /// `owner/name`.

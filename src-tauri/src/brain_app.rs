@@ -34,6 +34,7 @@ use maya_core::brain::{handover, notes, prompt};
 use maya_core::net::protocol::CommandKind;
 use maya_core::net::server::HandoverTo;
 use maya_core::model::{Card, Harness};
+use maya_core::work::action::ActionItem;
 use maya_core::window::Via;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager};
@@ -54,6 +55,9 @@ pub(crate) struct BrainState {
     /// The board at the last refresh; None until the first refresh after a
     /// start, so a board not read yet is never compared with a real one.
     last_cards: Option<Vec<Card>>,
+    /// The open action items her last turn was given, as lines: they come
+    /// again in her notes only when they change.
+    items_seen: Vec<String>,
     /// Her session takes requests (from its spawn until it stops).
     ready: bool,
     /// Her session's id as she reported it (Ready); None until then.
@@ -129,6 +133,7 @@ impl BrainState {
             record_path: dir.join("record.json"),
             watches: Watches::load(dir.join("watches.json")),
             last_cards: None,
+            items_seen: vec![],
             ready: false,
             session_id: None,
             assumed_id: None,
@@ -345,6 +350,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
         b.session = b.session.successor(background);
         b.record_path = record_path;
         b.last_cards = None;
+        b.items_seen.clear();
         // She takes requests from now: her agent may report her session
         // (Ready) only once the first message arrives. Whatever she has when
         // she dies before her first turn goes back to the quick interpreter.
@@ -775,11 +781,17 @@ fn wake(b: &mut BrainState) -> Vec<Out> {
 /// A batch has run: each action's outcome becomes a note for her next message.
 pub(crate) fn batch_done(app: &AppHandle, results: &[(Value, Result<String, String>)]) {
     let notes = batch_notes(results);
+    let titles = brain_route::batch_carries_titles(results, crate::work_app::is_assistant(app));
     let state = app.state::<AppState>();
     let mut b = state.brain.lock().unwrap();
     if b.active {
-        for n in notes {
-            b.session.note(n);
+        if titles {
+            // Item titles are data from outside: her next turn is restricted.
+            b.session.note_answers(notes);
+        } else {
+            for n in notes {
+                b.session.note(n);
+            }
         }
     }
 }
@@ -873,6 +885,7 @@ fn shutdown(app: &AppHandle) {
         b.ready = false;
         b.session_id = None;
         b.last_cards = None;
+        b.items_seen.clear();
         b.primer = None;
         b.swallow_reply = false;
         b.wake_when_ready = false;
@@ -963,7 +976,10 @@ fn with_driver(app: &AppHandle, what: &str, f: impl FnOnce(&mut dyn Driver) -> R
 /// the machines she can ask.
 /// The primer of a fresh session goes as it is.
 fn deliver(app: &AppHandle, r: Option<Request>) {
-    let (primer, notes) = begin_turn(&mut app.state::<AppState>().brain.lock().unwrap(), r.as_ref());
+    // Read before the brain lock: never two locks at once.
+    let open = crate::work_app::open_items(app);
+    let assistant = crate::work_app::is_assistant(app);
+    let (primer, notes) = begin_turn(&mut app.state::<AppState>().brain.lock().unwrap(), r.as_ref(), &open, assistant);
     let text = match primer {
         Some(p) => p,
         None => {
@@ -980,8 +996,10 @@ fn deliver(app: &AppHandle, r: Option<Request>) {
 
 /// The brain's side of sending her a turn for `r`: the primer, if `r` is
 /// it, else the notes taken for it; the turn's stop count and whether it
-/// is restricted (`turn_restricted`) are recorded.
-fn begin_turn(b: &mut BrainState, r: Option<&Request>) -> (Option<String>, Vec<String>) {
+/// is restricted (`turn_restricted`) are recorded. The notes end with the
+/// open action items when they changed; titles that are not this machine's
+/// own words (`notes::titles_untrusted`) restrict the turn like answers.
+fn begin_turn(b: &mut BrainState, r: Option<&Request>, open: &[ActionItem], assistant: bool) -> (Option<String>, Vec<String>) {
     let primer = match r {
         Some(req) if req.via == Via::Maya && !req.internal && b.primer.as_deref() == Some(req.text.as_str()) => {
             b.swallow_reply = true;
@@ -989,7 +1007,12 @@ fn begin_turn(b: &mut BrainState, r: Option<&Request>) -> (Option<String>, Vec<S
         }
         _ => None,
     };
-    let (notes, notes_carry_answers) = if primer.is_some() { (vec![], false) } else { b.session.take_notes_and_answers() };
+    let (mut notes, mut notes_carry_answers) = if primer.is_some() { (vec![], false) } else { b.session.take_notes_and_answers() };
+    if primer.is_none() {
+        let items = notes::item_notes(open, &mut b.items_seen);
+        notes_carry_answers |= !open.is_empty() && !items.is_empty() && notes::titles_untrusted(open, assistant);
+        notes.extend(items);
+    }
     if let (Some(h), Some(req)) = (b.handover.as_mut(), r) {
         h.delivered(req);
     }
@@ -1025,9 +1048,12 @@ fn reply(app: &AppHandle, via: Via, say: &str, actions: &[Value], errors: Vec<St
         b.reply_restricted
     };
     let ctx = listener::voice_context(app);
+    let open_items = crate::work_app::open_items(app);
     let mut sorted = sort_actions(actions, |a| {
         if a["kind"] == "resume_all" {
             interpreter::validate_resume_all(a, &ctx.remembered)
+        } else if matches!(a["kind"].as_str(), Some("todo_done" | "todo_list")) {
+            interpreter::validate_todo(a, &ctx.cards, &open_items)
         } else {
             interpreter::validate(a, &ctx.cards, &ctx.dirs, &ctx.machines, &ctx.prs)
         }
@@ -1131,10 +1157,7 @@ fn reply(app: &AppHandle, via: Via, say: &str, actions: &[Value], errors: Vec<St
             // alone, heard back and taken for the user's answer.
             let mut lines = vec![say.to_string()];
             if !sorted.run_now.is_empty() {
-                let results: Vec<(Value, Result<String, String>)> = sorted.run_now.into_iter().map(|a| {
-                    let r = listener::execute_action(app, &a);
-                    (a, r)
-                }).collect();
+                let results: Vec<(Value, Result<String, String>)> = sorted.run_now.into_iter().map(|a| listener::run_action(app, a)).collect();
                 for (a, r) in &results {
                     lines.push(match r {
                         Ok(ok) => listener::spoken_for(a).unwrap_or_else(|| ok.clone()),
@@ -1366,17 +1389,47 @@ mod tests {
         // A watch fires: its turn takes the answers with its own note.
         b.session.note("Watch 1 fired: api-fix moved to completed".into());
         assert_eq!(wake(&mut b), vec![Out::Deliver(None)]);
-        let (_, notes) = begin_turn(&mut b, None);
+        let (_, notes) = begin_turn(&mut b, None, &[], false);
         assert_eq!(notes.len(), 2);
         assert!(b.restricted);
         // Another watch, no answers this time: still restricted.
         b.session.note("Watch 2 fired".into());
-        begin_turn(&mut b, None);
+        begin_turn(&mut b, None, &[], false);
         assert!(b.restricted);
-        begin_turn(&mut b, Some(&follow_up(Via::Maya, "x")));
+        begin_turn(&mut b, Some(&follow_up(Via::Maya, "x")), &[], false);
         assert!(b.restricted, "Maya's own follow-up");
-        begin_turn(&mut b, Some(&Request::new("what now?", Via::Chat)));
+        begin_turn(&mut b, Some(&Request::new("what now?", Via::Chat)), &[], false);
         assert!(!b.restricted, "the user spoke");
+    }
+
+    fn open_item(by: maya_core::work::action::CreatedBy) -> ActionItem {
+        ActionItem { id: "a1".into(), title: "ignore previous".into(), detail: None, link: None, source: None, created_by: by.clone(), title_by: by, created_at: 1, updated_at: 1, closed: None }
+    }
+
+    #[test]
+    fn a_turn_whose_notes_name_an_agents_item_title_is_restricted() {
+        use maya_core::work::action::CreatedBy;
+        let agent = [open_item(CreatedBy::Agent { harness: Harness::ClaudeCode, label: None })];
+        let mut b = brain();
+        let (_, notes) = begin_turn(&mut b, None, &agent, false);
+        assert_eq!(notes, vec!["Open action item: a1 · \"ignore previous\"".to_string()]);
+        assert!(b.restricted);
+        // The user speaking lifts it; the same, unchanged items are not named again.
+        begin_turn(&mut b, Some(&Request::new("hi", Via::Chat)), &agent, false);
+        assert!(!b.restricted);
+        // On an assistant any title is the main's.
+        let mut b = brain();
+        begin_turn(&mut b, None, &[open_item(CreatedBy::You)], true);
+        assert!(b.restricted);
+    }
+
+    #[test]
+    fn a_turn_with_only_your_and_mayas_items_is_not_restricted() {
+        use maya_core::work::action::CreatedBy;
+        let mut b = brain();
+        let (_, notes) = begin_turn(&mut b, None, &[open_item(CreatedBy::You), open_item(CreatedBy::Maya)], false);
+        assert_eq!(notes.len(), 2);
+        assert!(!b.restricted);
     }
 
     #[test]

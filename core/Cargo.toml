@@ -23,7 +23,8 @@ spake2.workspace = true
 ureq.workspace = true
 if-addrs.workspace = true
 pulldown-cmark.workspace = true
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
+toml_edit = "0.25.21"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
@@ -36,8 +37,5 @@ objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 block2 = "0.6"
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [features]
-test-support = ["dep:tempfile"]
+test-support = []

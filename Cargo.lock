@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "maya"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "maya-cli"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "libc",
  "maya-core",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "maya-core"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -2686,6 +2686,7 @@ dependencies = [
  "spake2",
  "tauri-winrt-notification",
  "tempfile",
+ "toml_edit 0.25.21+spec-1.1.0",
  "tungstenite",
  "ureq",
  "windows",
@@ -2694,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "maya-ear"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "cpal",
  "serde_json",
@@ -2703,16 +2704,17 @@ dependencies = [
 
 [[package]]
 name = "maya-hook"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "dirs 6.0.0",
  "maya-core",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
 name = "maya-mobile"
-version = "0.63.0"
+version = "0.64.0"
 dependencies = [
  "maya-core",
  "serde",
@@ -3614,7 +3616,7 @@ version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
 dependencies = [
- "toml_edit 0.25.15+spec-1.1.0",
+ "toml_edit 0.25.21+spec-1.1.0",
 ]
 
 [[package]]
@@ -5165,7 +5167,7 @@ dependencies = [
  "indexmap 2.14.2",
  "serde_core",
  "serde_spanned 1.1.1",
- "toml_datetime 1.1.1+spec-1.1.0",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
  "toml_writer",
  "winnow 1.0.4",
@@ -5182,9 +5184,9 @@ dependencies = [
 
 [[package]]
 name = "toml_datetime"
-version = "1.1.1+spec-1.1.0"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3165f65f62e28e0115a00b2ebdd37eb6f3b641855f9d636d3cd4103767159ad7"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
 dependencies = [
  "serde_core",
 ]
@@ -5215,30 +5217,31 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.15+spec-1.1.0"
+version = "0.25.21+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1340ea94a5856333492c9064b02c778b191dd2c853778d9609debdcdfea3a614"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
 dependencies = [
  "indexmap 2.14.2",
- "toml_datetime 1.1.1+spec-1.1.0",
+ "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.4",
 ]
 
 [[package]]
 name = "toml_parser"
-version = "1.1.3+spec-1.1.0"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d38ac1cf9b95face32296c0a3ede1fdc270627c9d9c02a7274dd6d960dc4d56"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow 1.0.4",
 ]
 
 [[package]]
 name = "toml_writer"
-version = "1.1.2+spec-1.1.0"
+version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d56353a2a665ad0f41a421187180aab746c8c325620617ad883a99a1cbe66d2"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"

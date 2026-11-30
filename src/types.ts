@@ -509,3 +509,58 @@ export interface AgentCommands {
   harness: Harness;
   commands: CommandInfo[];
 }
+
+/** Who did something on the My Work list. */
+export type CreatedBy = { kind: "you" } | { kind: "maya" } | { kind: "agent"; harness: Harness; label?: string | null };
+
+/** The agent session an action item came from. */
+export interface ActionSource {
+  machine: string;
+  dir: string;
+  harness: Harness;
+  session?: string | null;
+  label?: string | null;
+}
+
+/** One thing to do; times are epoch milliseconds. */
+export interface ActionItem {
+  id: string;
+  title: string;
+  detail?: string | null;
+  link?: string | null;
+  source?: ActionSource | null;
+  createdBy: CreatedBy;
+  /** Who wrote the title as it stands; absent from an older Maya. */
+  titleBy?: CreatedBy;
+  createdAt: number;
+  updatedAt: number;
+  closed?: { how: "done" | "deleted"; by: CreatedBy; at: number } | null;
+}
+
+/** A row that finished by itself, kept for a day. */
+export interface RecentDone {
+  kind: "review" | "myPr" | "deployment";
+  key: string;
+  title: string;
+  line: string;
+  why: string;
+  at: number;
+}
+
+export interface WorkSnapshot {
+  actions: ActionItem[];
+  prs: ReviewPr[];
+  deployments: DeploymentRun[];
+  recent: RecentDone[];
+  errors: ForgeError[];
+  deploymentsChecked: boolean;
+}
+
+/** What the page gets over `"work"` and `work_state`. */
+export interface WorkView {
+  snapshot: WorkSnapshot;
+  mainTooOld: boolean;
+  role: "main" | "assistant" | "standalone";
+  canAnswerDeployments: boolean;
+  notice: string | null;
+}
