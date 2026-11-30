@@ -174,6 +174,19 @@ impl WorkService {
         Ok(item)
     }
 
+    /// The open items, oldest first: the main's list on an assistant, else
+    /// this Maya's own.
+    fn open_items(&self, role: NetworkRole) -> Vec<ActionItem> {
+        let items = match (role, &self.from_main) {
+            (NetworkRole::Assistant, Some(snap)) => snap.actions.clone(),
+            (NetworkRole::Assistant, None) => vec![],
+            _ => self.file.items.clone(),
+        };
+        let mut open: Vec<ActionItem> = items.into_iter().filter(|i| i.closed.is_none()).collect();
+        open.sort_by_key(|i| i.created_at);
+        open
+    }
+
     /// Forgets closed items after a week and recent rows after a day.
     fn purge(&mut self, now: u64) {
         if self.unreadable.is_some() {
@@ -544,6 +557,49 @@ fn announce(app: &AppHandle, fresh: &[ActionItem]) {
             a.say(format!("{who} added: {}", item.title));
         }
     }
+}
+
+/// The action items still open, for Maya's brain.
+pub fn open_items(app: &AppHandle) -> Vec<ActionItem> {
+    let state = app.state::<AppState>();
+    let role = role_of(&state);
+    let items = state.work.lock().unwrap().open_items(role);
+    items
+}
+
+/// The op for a validated `todo_add` of hers: the card she named (the
+/// action carries its folder, harness and id) becomes the source.
+fn maya_add_op(action: &Value, this: &str) -> Op {
+    let text = |k: &str| action[k].as_str().filter(|t| !t.is_empty()).map(str::to_string);
+    let source = text("session").map(|session| Source {
+        machine: text("machine").unwrap_or_else(|| this.to_string()),
+        dir: text("dir").unwrap_or_default(),
+        harness: serde_json::from_value(action["harness"].clone()).unwrap_or(Harness::Other),
+        session: Some(session),
+        label: text("name"),
+    });
+    Op { id: new_id(), at: now_ms(), by: CreatedBy::Maya, kind: OpKind::Add { title: text("title").unwrap_or_default(), detail: text("detail"), link: text("link"), source }, origin: None }
+}
+
+/// Runs her validated `todo_add`; what she says after.
+pub fn maya_add(app: &AppHandle, action: &Value) -> Result<String, String> {
+    let op = maya_add_op(action, &this_name(&app.state::<AppState>()));
+    let OpKind::Add { title, detail, link, .. } = &op.kind else { unreachable!("maya_add_op adds") };
+    action::validate(title, detail.as_deref(), link.as_deref())?;
+    Ok(match submit(app, op)? {
+        Some(_) => "Added to your list.".into(),
+        None => "Queued: it goes on your list when the main Maya is back.".into(),
+    })
+}
+
+/// Runs her validated `todo_done`.
+pub fn maya_done(app: &AppHandle, action: &Value) -> Result<String, String> {
+    let id = action["id"].as_str().unwrap_or("").to_string();
+    let op = Op { id: new_id(), at: now_ms(), by: CreatedBy::Maya, kind: OpKind::Close { item: id, how: CloseHow::Done }, origin: None };
+    Ok(match submit(app, op)? {
+        Some(_) => "Ticked off.".into(),
+        None => "Queued: it is ticked off when the main Maya is back.".into(),
+    })
 }
 
 /// Applies `op` to this Maya's own list (a main or a standalone one).
@@ -1109,5 +1165,34 @@ mod tests {
         std::fs::remove_file(dir.join("a.claimed")).unwrap();
         std::fs::write(dir.join("b.json"), "{}").unwrap();
         assert!(inbox_busy(&dir), "waiting");
+    }
+
+    #[test]
+    fn her_add_takes_the_named_card_as_its_source() {
+        let a = serde_json::json!({"kind":"todo_add","title":"Review the diff","link":"https://x.test/1","session":"s1","name":"api-fix","dir":"/w/api","harness":"claude-code"});
+        let op = maya_add_op(&a, "Desk");
+        assert_eq!(op.by, CreatedBy::Maya);
+        let OpKind::Add { title, detail, link, source } = op.kind else { panic!("an add") };
+        assert_eq!((title.as_str(), detail, link.as_deref()), ("Review the diff", None, Some("https://x.test/1")));
+        let s = source.expect("a source");
+        assert_eq!((s.machine.as_str(), s.dir.as_str(), s.harness, s.session.as_deref(), s.label.as_deref()), ("Desk", "/w/api", Harness::ClaudeCode, Some("s1"), Some("api-fix")));
+        let far = maya_add_op(&serde_json::json!({"kind":"todo_add","title":"t","session":"s2","machine":"Gnowee","dir":"/w","harness":"codex"}), "Desk");
+        let OpKind::Add { source, .. } = far.kind else { panic!() };
+        assert_eq!(source.unwrap().machine, "Gnowee");
+        let OpKind::Add { source, .. } = maya_add_op(&serde_json::json!({"kind":"todo_add","title":"t"}), "Desk").kind else { panic!() };
+        assert_eq!(source, None);
+    }
+
+    #[test]
+    fn open_items_are_the_mains_list_on_an_assistant_and_oldest_first() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        let mk = |id: &str, at: u64, closed: bool| ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::You, created_at: at, updated_at: at, closed: closed.then(|| maya_core::work::action::Closed { how: CloseHow::Done, by: CreatedBy::You, at: 9 }) };
+        w.file.items = vec![mk("late", 5, false), mk("early", 1, false), mk("gone", 2, true)];
+        let ids = |v: Vec<ActionItem>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(ids(w.open_items(NetworkRole::Main)), vec!["early", "late"]);
+        assert!(w.open_items(NetworkRole::Assistant).is_empty(), "no list from the main yet");
+        w.from_main = Some(WorkSnapshot { actions: vec![mk("theirs", 3, false)], ..Default::default() });
+        assert_eq!(ids(w.open_items(NetworkRole::Assistant)), vec!["theirs"]);
     }
 }

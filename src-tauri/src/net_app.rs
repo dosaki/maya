@@ -454,6 +454,10 @@ pub(crate) fn revalidate(action: &Value, ctx: &VoiceContext) -> Result<Value, St
     if action["kind"] == "resume_all" {
         return maya_core::interpreter::validate_resume_all(action, &ctx.remembered);
     }
+    // Her list actions were checked against the list when she wrote them; ticking off a gone item fails on its own.
+    if matches!(action["kind"].as_str(), Some("todo_done" | "todo_list")) {
+        return Ok(action.clone());
+    }
     let mut asked = action.clone();
     match action["kind"].as_str() {
         Some("review") => {

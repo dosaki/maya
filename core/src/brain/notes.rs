@@ -1,6 +1,10 @@
 //! Board changes since the brain's last turn, as short notes.
 
 use crate::model::{Card, State};
+use crate::work::action::ActionItem;
+
+/// The most open action items one line or one set of notes names.
+pub const MAX_ITEMS: usize = 20;
 
 pub(crate) fn state_word(s: State) -> String {
     serde_json::to_value(s).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default()
@@ -26,6 +30,43 @@ pub fn changes(before: &[Card], after: &[Card]) -> Vec<String> {
         }
     }
     notes
+}
+
+/// `id · title` for each of the first 20 open items, a title on one line.
+fn item_lines(open: &[ActionItem]) -> Vec<String> {
+    open.iter().take(MAX_ITEMS).map(|i| format!("{} · {}", i.id, i.title.split_whitespace().collect::<Vec<_>>().join(" "))).collect()
+}
+
+/// The answer to `todo_list`: the open items as `id · title`, at most 20,
+/// then "and N more".
+pub fn open_items_line(open: &[ActionItem]) -> String {
+    if open.is_empty() {
+        return "There are no open action items.".into();
+    }
+    let mut line = format!("Open action items: {}", item_lines(open).join("; "));
+    if open.len() > MAX_ITEMS {
+        line.push_str(&format!(" and {} more", open.len() - MAX_ITEMS));
+    }
+    line
+}
+
+/// The notes for the open action items when they changed since the last
+/// turn that was given them: a line per item (`id · title`, at most 20, then
+/// "and N more"), or that none are left. `seen` is what the last turn was
+/// given; nothing is returned while the items are as they were.
+pub fn item_notes(open: &[ActionItem], seen: &mut Vec<String>) -> Vec<String> {
+    let mut now = item_lines(open);
+    if open.len() > MAX_ITEMS {
+        now.push(format!("and {} more", open.len() - MAX_ITEMS));
+    }
+    if now == *seen {
+        return vec![];
+    }
+    *seen = now.clone();
+    if now.is_empty() {
+        return vec!["There are no open action items now.".into()];
+    }
+    now.into_iter().map(|l| format!("Open action item: {l}")).collect()
 }
 
 #[cfg(test)]
@@ -63,5 +104,36 @@ pub(crate) mod tests {
     fn an_unchanged_board_has_no_notes() {
         let b = [card("1", "api-fix", State::Working)];
         assert!(changes(&b, &b).is_empty());
+    }
+
+    fn item(id: &str, title: &str) -> ActionItem {
+        ActionItem { id: id.into(), title: title.into(), detail: None, link: None, source: None, created_by: crate::work::action::CreatedBy::You, created_at: 1, updated_at: 1, closed: None }
+    }
+
+    #[test]
+    fn notes_list_open_items_when_changed() {
+        let mut seen = vec![];
+        let two = [item("a1", "Review the diff"), item("b2", "Call\nSam")];
+        assert_eq!(item_notes(&two, &mut seen), vec!["Open action item: a1 · Review the diff".to_string(), "Open action item: b2 · Call Sam".to_string()]);
+        // Unchanged: no line.
+        assert!(item_notes(&two, &mut seen).is_empty());
+        // A change brings the whole list again; emptied says so, once.
+        assert_eq!(item_notes(&two[..1], &mut seen), vec!["Open action item: a1 · Review the diff".to_string()]);
+        assert_eq!(item_notes(&[], &mut seen), vec!["There are no open action items now.".to_string()]);
+        assert!(item_notes(&[], &mut seen).is_empty());
+        // Nothing open at the start is no change.
+        assert!(item_notes(&[], &mut vec![]).is_empty());
+    }
+
+    #[test]
+    fn notes_and_the_list_answer_cap_at_twenty() {
+        let many: Vec<ActionItem> = (0..23).map(|n| item(&format!("i{n}"), "t")).collect();
+        let notes = item_notes(&many, &mut vec![]);
+        assert_eq!(notes.len(), 21);
+        assert_eq!(notes[20], "Open action item: and 3 more");
+        let line = open_items_line(&many);
+        assert!(line.starts_with("Open action items: i0 · t; i1 · t") && line.ends_with("i19 · t and 3 more"), "{line}");
+        assert!(!line.contains("i20"));
+        assert_eq!(open_items_line(&[]), "There are no open action items.");
     }
 }

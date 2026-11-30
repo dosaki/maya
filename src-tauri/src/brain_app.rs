@@ -54,6 +54,9 @@ pub(crate) struct BrainState {
     /// The board at the last refresh; None until the first refresh after a
     /// start, so a board not read yet is never compared with a real one.
     last_cards: Option<Vec<Card>>,
+    /// The open action items her last turn was given, as lines: they come
+    /// again in her notes only when they change.
+    items_seen: Vec<String>,
     /// Her session takes requests (from its spawn until it stops).
     ready: bool,
     /// Her session's id as she reported it (Ready); None until then.
@@ -129,6 +132,7 @@ impl BrainState {
             record_path: dir.join("record.json"),
             watches: Watches::load(dir.join("watches.json")),
             last_cards: None,
+            items_seen: vec![],
             ready: false,
             session_id: None,
             assumed_id: None,
@@ -345,6 +349,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
         b.session = b.session.successor(background);
         b.record_path = record_path;
         b.last_cards = None;
+        b.items_seen.clear();
         // She takes requests from now: her agent may report her session
         // (Ready) only once the first message arrives. Whatever she has when
         // she dies before her first turn goes back to the quick interpreter.
@@ -873,6 +878,7 @@ fn shutdown(app: &AppHandle) {
         b.ready = false;
         b.session_id = None;
         b.last_cards = None;
+        b.items_seen.clear();
         b.primer = None;
         b.swallow_reply = false;
         b.wake_when_ready = false;
@@ -963,10 +969,13 @@ fn with_driver(app: &AppHandle, what: &str, f: impl FnOnce(&mut dyn Driver) -> R
 /// the machines she can ask.
 /// The primer of a fresh session goes as it is.
 fn deliver(app: &AppHandle, r: Option<Request>) {
-    let (primer, notes) = begin_turn(&mut app.state::<AppState>().brain.lock().unwrap(), r.as_ref());
+    // Read before the brain lock: never two locks at once.
+    let open = crate::work_app::open_items(app);
+    let (primer, mut notes) = begin_turn(&mut app.state::<AppState>().brain.lock().unwrap(), r.as_ref());
     let text = match primer {
         Some(p) => p,
         None => {
+            notes.extend(notes::item_notes(&open, &mut app.state::<AppState>().brain.lock().unwrap().items_seen));
             let state = app.state::<AppState>();
             let cards = crate::merged_cards(&state);
             let prs = state.reviews.lock().unwrap().prs.clone();
@@ -1025,9 +1034,12 @@ fn reply(app: &AppHandle, via: Via, say: &str, actions: &[Value], errors: Vec<St
         b.reply_restricted
     };
     let ctx = listener::voice_context(app);
+    let open_items = crate::work_app::open_items(app);
     let mut sorted = sort_actions(actions, |a| {
         if a["kind"] == "resume_all" {
             interpreter::validate_resume_all(a, &ctx.remembered)
+        } else if matches!(a["kind"].as_str(), Some("todo_done" | "todo_list")) {
+            interpreter::validate_todo(a, &ctx.cards, &open_items)
         } else {
             interpreter::validate(a, &ctx.cards, &ctx.dirs, &ctx.machines, &ctx.prs)
         }

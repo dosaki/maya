@@ -318,6 +318,9 @@ pub(crate) fn execute_action(app: &AppHandle, action: &serde_json::Value) -> Res
             open_review_pr(state.clone(), forge, repo, number)?;
             Ok("Opened.".into())
         }
+        "todo_add" => crate::work_app::maya_add(app, action),
+        "todo_done" => crate::work_app::maya_done(app, action),
+        "todo_list" => Ok(maya_core::brain::notes::open_items_line(&crate::work_app::open_items(app))),
         other => Err(format!("I don't know how to {other}")),
     }
 }
@@ -1368,6 +1371,9 @@ pub(crate) fn spoken_for(action: &serde_json::Value) -> Option<String> {
         "stop" => format!("Stopping {}{on_machine}.", s("name")),
         "review" => sentence(&format!("Reviewing {} #{}, {}", repo_name(&s("repo")), action["number"].as_u64().unwrap_or(0), s("title"))),
         "open" => format!("Opening {} #{}.", repo_name(&s("repo")), action["number"].as_u64().unwrap_or(0)),
+        "todo_add" => format!("Adding to your list: {}", sentence(&s("title"))),
+        "todo_done" => format!("Ticking off: {}", sentence(&s("title"))),
+        "todo_list" => "Checking your list.".into(),
         _ => return None,
     })
 }
@@ -1518,6 +1524,13 @@ mod tests {
         assert_eq!(spoken_for(&json!({"kind":"open","repo":"dosaki/collector","number":14,"title":"Add ERD overlay"})).unwrap(), "Opening collector #14.");
         assert_eq!(spoken_for(&json!({"kind":"start","scratch":true,"prompt":"try the new parser"})).unwrap(), "Starting a session in a scratch folder: try the new parser.");
         assert_eq!(spoken_for(&json!({"kind":"report"})), None, "a report speaks the model's own answer");
+    }
+
+    #[test]
+    fn action_items_are_announced_with_their_title() {
+        assert_eq!(spoken_for(&json!({"kind":"todo_add","title":"Review the diff"})).unwrap(), "Adding to your list: Review the diff.");
+        assert_eq!(spoken_for(&json!({"kind":"todo_done","id":"a1","title":"Review the diff"})).unwrap(), "Ticking off: Review the diff.");
+        assert!(spoken_for(&json!({"kind":"todo_list"})).is_some());
     }
 
     #[test]

@@ -527,6 +527,8 @@ pub(crate) fn batch_notes(results: &[(Value, Result<String, String>)]) -> Vec<St
         .map(|(a, r)| {
             let what = crate::listener::spoken_for(a).unwrap_or_else(|| a["kind"].as_str().unwrap_or("action").to_string());
             match r {
+                // The list itself is what she asked for.
+                Ok(list) if a["kind"] == "todo_list" => list.clone(),
                 Ok(_) => format!("Done: {what}"),
                 Err(e) => format!("Failed: {what} ({e})"),
             }
@@ -709,6 +711,24 @@ mod tests {
         assert_eq!(s.watch, vec![json!({"kind":"watch","session":"api-fix","note":"n"})]);
         assert_eq!(s.unwatch, vec![3]);
         assert_eq!(s.refused, vec!["unwatch needs the watch's number".to_string(), "I couldn't find a session called ghost".to_string()]);
+    }
+
+    #[test]
+    fn her_action_item_actions_wait_or_run_and_a_refusal_is_spoken() {
+        let actions = [json!({"kind":"todo_add","title":"Call Sam"}), json!({"kind":"todo_done","id":"a1"}), json!({"kind":"todo_list"}), json!({"kind":"todo_add","title":""})];
+        let s = sort_actions(&actions, |a| match (a["kind"].as_str(), a["title"].as_str()) {
+            (Some("todo_add"), Some("")) => Err("An action item needs a title.".into()),
+            _ => Ok(a.clone()),
+        });
+        assert_eq!(s.announce.len(), 2);
+        assert_eq!(s.run_now, vec![json!({"kind":"todo_list"})]);
+        assert_eq!(s.refused, vec!["An action item needs a title.".to_string()]);
+    }
+
+    #[test]
+    fn the_list_she_asked_for_is_her_note() {
+        let results = vec![(json!({"kind":"todo_list"}), Ok("Open action items: a1 · Call Sam".to_string())), (json!({"kind":"todo_done","id":"a1","title":"Call Sam"}), Err("no such action item".to_string()))];
+        assert_eq!(batch_notes(&results), vec!["Open action items: a1 · Call Sam".to_string(), "Failed: Ticking off: Call Sam. (no such action item)".to_string()]);
     }
 
     #[test]
