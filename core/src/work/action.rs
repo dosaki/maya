@@ -3,6 +3,7 @@
 
 use crate::model::Harness;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Closed items are forgotten this long after they closed.
 pub const ITEM_TTL_MS: u64 = 7 * 86_400_000;
@@ -290,11 +291,63 @@ pub fn open_and_recently_done(file: &WorkFile, now: u64) -> Vec<ActionItem> {
         .collect()
 }
 
+/// What an assistant's page and commands say when its main sent no `CAP_WORK`.
+pub const WORK_TOO_OLD: &str = "Your main Maya is too old for My Work.";
+/// What Approve or Reject says on an assistant its main does not let mirror.
+pub const ON_THE_MAIN: &str = "Answer it on the main.";
+
+/// How a notification names who added an item: the card's label, else the
+/// agent's name.
+pub fn agent_label(by: &CreatedBy) -> String {
+    match by {
+        CreatedBy::Agent { label: Some(l), .. } if !l.trim().is_empty() => l.trim().to_string(),
+        CreatedBy::Agent { harness: Harness::Other, .. } => "An agent".into(),
+        CreatedBy::Agent { harness, .. } => crate::launch::label(*harness).into(),
+        CreatedBy::You => "You".into(),
+        CreatedBy::Maya => "Maya".into(),
+    }
+}
+
+/// The agents' open items in `actions` not seen before, to announce; every
+/// item is seen after.
+pub fn unseen_agent_items(seen: &mut HashSet<String>, actions: &[ActionItem]) -> Vec<ActionItem> {
+    actions.iter().filter(|i| seen.insert(i.id.clone()) && matches!(i.created_by, CreatedBy::Agent { .. }) && i.closed.is_none()).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const DAY: u64 = 86_400_000;
+
+    fn by_agent(id: &str, harness: Harness, label: Option<&str>) -> ActionItem {
+        ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::Agent { harness, label: label.map(String::from) }, created_at: 1, updated_at: 1, closed: None }
+    }
+
+    #[test]
+    fn an_agent_is_named_by_its_label_else_its_kind() {
+        let label = |by: CreatedBy| agent_label(&by);
+        assert_eq!(label(CreatedBy::Agent { harness: Harness::Codex, label: Some(" Codex in hexgrid ".into()) }), "Codex in hexgrid");
+        assert_eq!(label(CreatedBy::Agent { harness: Harness::Codex, label: Some("  ".into()) }), "Codex");
+        assert_eq!(label(CreatedBy::Agent { harness: Harness::ClaudeCode, label: None }), "Claude Code");
+        assert_eq!(label(CreatedBy::Agent { harness: Harness::Other, label: None }), "An agent");
+        assert_eq!(label(CreatedBy::You), "You");
+        assert_eq!(label(CreatedBy::Maya), "Maya");
+    }
+
+    #[test]
+    fn only_an_agents_open_item_not_seen_before_is_news() {
+        let mut seen = HashSet::from(["old".to_string()]);
+        let mut closed = by_agent("closed", Harness::Codex, None);
+        closed.closed = Some(Closed { how: CloseHow::Done, by: CreatedBy::You, at: 2 });
+        let mut mine = by_agent("mine", Harness::Codex, None);
+        mine.created_by = CreatedBy::You;
+        let items = [by_agent("old", Harness::Codex, None), by_agent("new", Harness::Codex, None), closed, mine];
+        let fresh: Vec<String> = unseen_agent_items(&mut seen, &items).into_iter().map(|i| i.id).collect();
+        assert_eq!(fresh, ["new"]);
+        assert_eq!(seen.len(), 4, "every item is seen after");
+        assert!(unseen_agent_items(&mut seen, &items).is_empty(), "once");
+    }
 
     fn op(id: &str, at: u64, kind: OpKind) -> Op {
         Op { id: id.into(), at, by: CreatedBy::You, kind, origin: None }

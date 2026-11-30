@@ -21,7 +21,7 @@ use maya_core::net::routing::ROUTE_TIMEOUT;
 use maya_core::notify;
 use maya_core::reviews::{Reason, ReviewMark, ReviewPr};
 use maya_core::store::now_ms;
-use maya_core::work::action::{self, ActionItem, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS};
+use maya_core::work::action::{self, agent_label, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
 use maya_core::work::inbox::{self, Claimed};
 use maya_core::work::store::{self, Loaded};
 use maya_core::work::{origin, WorkSnapshot};
@@ -37,8 +37,6 @@ use tauri::{AppHandle, Emitter, Manager};
 const POLL: Duration = Duration::from_secs(5);
 /// How often old results are tidied and closed items forgotten.
 const TIDY_EVERY: Duration = Duration::from_secs(3600);
-const TOO_OLD: &str = "Your main Maya is too old for My Work.";
-const ON_THE_MAIN: &str = "Answer it on the main.";
 
 /// Which Maya the page is on: it decides where the To do list comes from.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,22 +420,6 @@ fn run_done(run: &DeploymentRun, why: &str, now: u64) -> RecentDone {
         _ => run.title.clone(),
     };
     RecentDone { kind: RecentKind::Deployment, key: run.run_id.to_string(), title, line: format!("{} · {}", run.repo, run.branch), why: why.into(), at: now }
-}
-
-/// The agents' open items in `actions` not seen before; every item is seen after.
-fn unseen_agent_items(seen: &mut HashSet<String>, actions: &[ActionItem]) -> Vec<ActionItem> {
-    actions.iter().filter(|i| seen.insert(i.id.clone()) && matches!(i.created_by, CreatedBy::Agent { .. }) && i.closed.is_none()).cloned().collect()
-}
-
-/// How a banner names the agent that added an item.
-fn agent_label(by: &CreatedBy) -> String {
-    match by {
-        CreatedBy::Agent { label: Some(l), .. } if !l.trim().is_empty() => l.trim().to_string(),
-        CreatedBy::Agent { harness: Harness::Other, .. } => "An agent".into(),
-        CreatedBy::Agent { harness, .. } => maya_core::launch::label(*harness).into(),
-        CreatedBy::You => "You".into(),
-        CreatedBy::Maya => "Maya".into(),
-    }
 }
 
 /// What became of an op sent to the main: its answer, or none yet (the

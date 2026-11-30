@@ -3,10 +3,10 @@
 //! the Android side is behind `Alerts`, so this is tested on the host.
 
 use maya_core::answer::Pick;
-use maya_core::model::{AwaitKind, Card, Harness, State};
+use maya_core::model::{AwaitKind, Card, State};
 use maya_core::net::protocol::CommandKind;
 use maya_core::notify::body_for;
-use maya_core::work::action::{ActionItem, CreatedBy};
+use maya_core::work::action::{agent_label, ActionItem};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -216,17 +216,6 @@ pub fn work_notification_id(item_id: &str) -> i32 {
 
 pub fn is_work_notification(id: i32) -> bool {
     id < 0
-}
-
-/// Who added an item, as its notification names them.
-pub fn agent_label(by: &CreatedBy) -> String {
-    match by {
-        CreatedBy::Agent { label: Some(l), .. } if !l.trim().is_empty() => l.trim().to_string(),
-        CreatedBy::Agent { harness: Harness::Other, .. } => "An agent".into(),
-        CreatedBy::Agent { harness, .. } => maya_core::launch::label(*harness).into(),
-        CreatedBy::You => "You".into(),
-        CreatedBy::Maya => "Maya".into(),
-    }
 }
 
 /// The notification for an item an agent added: who added it over its

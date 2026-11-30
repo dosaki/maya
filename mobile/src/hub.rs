@@ -19,7 +19,8 @@ use maya_core::notify::Notifier;
 use maya_core::reviews::ReviewPr;
 use maya_core::store::now_ms;
 use maya_core::transcript::{Turn, TurnKind};
-use maya_core::work::action::{self, ActionItem, CloseHow, CreatedBy, Op, OpKind};
+use maya_core::config::GitProvider;
+use maya_core::work::action::{self, agent_label, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, ON_THE_MAIN, WORK_TOO_OLD};
 use maya_core::work::WorkSnapshot;
 use serde::Serialize;
 use serde_json::Value;
@@ -143,8 +144,6 @@ struct WorkHeld {
     shown: Option<(bool, bool)>,
 }
 
-const WORK_TOO_OLD: &str = "Your main Maya is too old for My Work.";
-const ON_THE_MAIN: &str = "Answer it on the main.";
 
 /// A change the user made on the phone.
 fn by_you(kind: OpKind) -> Op {
@@ -572,7 +571,7 @@ impl Hub {
             let mut held = self.work.lock().unwrap();
             let w = &mut *held;
             let fresh = if let Some(seen) = w.seen.as_mut() {
-                snap.actions.iter().filter(|i| seen.insert(i.id.clone()) && matches!(i.created_by, CreatedBy::Agent { .. }) && i.closed.is_none()).cloned().collect()
+                unseen_agent_items(seen, &snap.actions)
             } else {
                 w.seen = Some(snap.actions.iter().map(|i| i.id.clone()).collect());
                 vec![]
@@ -595,7 +594,7 @@ impl Hub {
             (s.config.notify_on_awaiting, s.config.speak_notifications)
         };
         for item in fresh {
-            log::line("work", format!("{} added an action item", alerts::agent_label(&item.created_by)));
+            log::line("work", format!("{} added an action item", agent_label(&item.created_by)));
         }
         if !awaiting {
             return;
@@ -659,10 +658,12 @@ impl Hub {
         self.request(None, Request::Review { pr }).map(|_| ())
     }
 
-    /// A listed pull request's page, from the main's list, never from the page.
-    pub fn work_pr_url(&self, repo: &str, number: u64) -> Result<String, String> {
+    /// A listed pull request's page, from the main's list, never from the
+    /// page; no forge is GitHub, as on the desktop.
+    pub fn work_pr_url(&self, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<String, String> {
+        let forge = forge.unwrap_or_default();
         let w = self.work.lock().unwrap();
-        w.snapshot.prs.iter().find(|p| p.repo == repo && p.number == number).map(|p| p.url.clone()).ok_or_else(|| "That pull request is no longer listed.".into())
+        w.snapshot.prs.iter().find(|p| p.forge == forge && p.repo == repo && p.number == number).map(|p| p.url.clone()).ok_or_else(|| "That pull request is no longer listed.".into())
     }
 
     /// Opens the live terminal of the board's `session` to `sink`, through
@@ -1752,8 +1753,10 @@ mod tests {
         let (hub, _, _, notify) = work_hub(true);
         let pr: maya_core::reviews::ReviewPr = serde_json::from_value(serde_json::json!({"number": 4, "forge": "github", "repo": "o/r", "title": "t", "author": "a", "url": "https://github.com/o/r/pull/4", "isDraft": false, "updatedAt": "", "reasons": [], "myReview": null, "prReview": null, "prReviewers": []})).unwrap();
         notify.work(WorkSnapshot { prs: vec![pr], ..WorkSnapshot::default() });
-        assert_eq!(hub.work_pr_url("o/r", 4), Ok("https://github.com/o/r/pull/4".to_string()));
-        assert!(hub.work_pr_url("o/r", 5).is_err());
+        assert_eq!(hub.work_pr_url(Some(GitProvider::Github), "o/r", 4), Ok("https://github.com/o/r/pull/4".to_string()));
+        assert_eq!(hub.work_pr_url(None, "o/r", 4), Ok("https://github.com/o/r/pull/4".to_string()), "no forge is GitHub");
+        assert!(hub.work_pr_url(Some(GitProvider::Gitlab), "o/r", 4).is_err(), "another forge's PR of the same name");
+        assert!(hub.work_pr_url(Some(GitProvider::Github), "o/r", 5).is_err());
     }
 
     #[test]

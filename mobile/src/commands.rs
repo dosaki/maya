@@ -8,7 +8,7 @@ use crate::android;
 use maya_core::actions::{Route, StartResult};
 use maya_core::answer::Pick;
 use maya_core::commands::{AgentCommands, CommandInfo};
-use maya_core::config::{Config, NewSessionTerminal};
+use maya_core::config::{Config, GitProvider, NewSessionTerminal};
 use maya_core::launch::LaunchOptions;
 use maya_core::model::{Card, Harness};
 use maya_core::net::live::TermFrame;
@@ -271,8 +271,8 @@ pub fn work_review(hub: H, pr: ReviewPr) -> Result<(), String> {
 
 /// Opens a listed pull request on its forge, from the main's list.
 #[tauri::command(async)]
-pub fn open_review_pr(app: AppHandle, hub: H, repo: String, number: u64) -> Result<(), String> {
-    open_web(&app, &hub.work_pr_url(&repo, number)?)
+pub fn open_review_pr(app: AppHandle, hub: H, forge: Option<GitProvider>, repo: String, number: u64) -> Result<(), String> {
+    open_web(&app, &hub.work_pr_url(forge, &repo, number)?)
 }
 
 /// The main's Chat as the hub holds it: fetched on connect, then live.
