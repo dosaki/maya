@@ -781,7 +781,7 @@ fn wake(b: &mut BrainState) -> Vec<Out> {
 /// A batch has run: each action's outcome becomes a note for her next message.
 pub(crate) fn batch_done(app: &AppHandle, results: &[(Value, Result<String, String>)]) {
     let notes = batch_notes(results);
-    let titles = brain_route::batch_carries_titles(results, &crate::work_app::open_items(app), crate::work_app::is_assistant(app));
+    let titles = brain_route::batch_carries_titles(results, crate::work_app::is_assistant(app));
     let state = app.state::<AppState>();
     let mut b = state.brain.lock().unwrap();
     if b.active {
@@ -1157,10 +1157,7 @@ fn reply(app: &AppHandle, via: Via, say: &str, actions: &[Value], errors: Vec<St
             // alone, heard back and taken for the user's answer.
             let mut lines = vec![say.to_string()];
             if !sorted.run_now.is_empty() {
-                let results: Vec<(Value, Result<String, String>)> = sorted.run_now.into_iter().map(|a| {
-                    let r = listener::execute_action(app, &a);
-                    (a, r)
-                }).collect();
+                let results: Vec<(Value, Result<String, String>)> = sorted.run_now.into_iter().map(|a| listener::run_action(app, a)).collect();
                 for (a, r) in &results {
                     lines.push(match r {
                         Ok(ok) => listener::spoken_for(a).unwrap_or_else(|| ok.clone()),

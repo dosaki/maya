@@ -418,7 +418,7 @@ fn brain_reply_data(app: &AppHandle, say: &str, actions: Vec<Value>) -> Value {
             lines.push(why);
             continue;
         }
-        let outcome = listener::execute_action(app, &action);
+        let (action, outcome) = listener::run_action(app, action);
         lines.push(match &outcome {
             Ok(ok) => listener::spoken_for(&action).unwrap_or_else(|| ok.clone()),
             Err(e) => e.clone(),
@@ -523,7 +523,7 @@ fn serve_voice(app: &AppHandle, request: Request) -> Result<Option<Value>, Strin
             if let Some(why) = refuse_remote(&fresh) {
                 return Err(why);
             }
-            let outcome = listener::execute_action(app, &fresh);
+            let (fresh, outcome) = listener::run_action(app, fresh);
             // She learns how an action she gave the phone ended, and a failure
             // is left in Chat too.
             let results = [(fresh, outcome.clone())];

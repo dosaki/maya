@@ -213,6 +213,20 @@ fn remote_focus_refusal(machine: Option<&str>) -> Option<String> {
     machine.map(|m| format!("That session runs on {m}; open it there."))
 }
 
+/// Runs a validated action of a batch whose outcome becomes her notes
+/// (`brain_app::batch_done`): as `execute_action`, but a `todo_list`
+/// marks the action with whether the list it rendered held an untrusted
+/// title (`brain_route::run_todo_list`), which is what restricts her next
+/// turn.
+pub(crate) fn run_action(app: &AppHandle, mut action: Value) -> (Value, Result<String, String>) {
+    if action["kind"] == "todo_list" {
+        let line = crate::brain_route::run_todo_list(&mut action, &crate::work_app::open_items(app), crate::work_app::is_assistant(app));
+        return (action, Ok(line));
+    }
+    let outcome = execute_action(app, &action);
+    (action, outcome)
+}
+
 /// Runs a validated action through the same paths as the page's buttons;
 /// the Ok text is what Maya says after an action that runs at once.
 pub(crate) fn execute_action(app: &AppHandle, action: &serde_json::Value) -> Result<String, String> {
@@ -843,7 +857,7 @@ pub(crate) fn run_batch(app: &AppHandle, batch: Batch) -> Vec<(Value, Result<Str
         .into_iter()
         .map(|action| {
             log::line("action", format!("running: {action}"));
-            let outcome = execute_action(app, &action);
+            let (action, outcome) = run_action(app, action);
             if let Err(e) = &outcome {
                 log::line("action", format!("failed: {e}"));
             }
