@@ -2,13 +2,14 @@
 
 use crate::model::{Card, Harness};
 use crate::work::action::{CreatedBy, Origin, Source};
+use std::path::Path;
 
 /// Turns the process an MCP call came from into the session that added an
 /// item: the card whose agent pid is `origin.pid`; failing that, the only
 /// card in `origin.cwd`; failing that, just the folder.
 pub fn source_for(origin: &Origin, machine: &str, cards: &[Card]) -> (Source, CreatedBy) {
     let by_pid = i32::try_from(origin.pid).ok().and_then(|pid| cards.iter().find(|c| c.pid == pid));
-    let mut in_folder = cards.iter().filter(|c| c.cwd == origin.cwd);
+    let mut in_folder = cards.iter().filter(|c| Path::new(&c.cwd) == Path::new(&origin.cwd));
     let by_folder = match (in_folder.next(), in_folder.next()) {
         (Some(only), None) => Some(only),
         _ => None,
@@ -83,6 +84,21 @@ mod tests {
         assert_eq!(source.session.as_deref(), Some("s2"));
         assert_eq!(source.harness, Harness::Codex);
         assert_eq!(by, CreatedBy::Agent { harness: Harness::Codex, label: Some("b".into()) });
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_hide_the_folder() {
+        let cards = vec![card(1, "/work/maya", "m", "s1", Harness::Codex)];
+        let (source, _) = source_for(&origin(99, "/work/maya/"), "Mac", &cards);
+        assert_eq!(source.session.as_deref(), Some("s1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_separator_does_not_hide_the_folder() {
+        let cards = vec![card(1, "C:\\x", "m", "s1", Harness::Codex)];
+        let (source, _) = source_for(&origin(99, "C:/x"), "PC", &cards);
+        assert_eq!(source.session.as_deref(), Some("s1"));
     }
 
     #[test]
