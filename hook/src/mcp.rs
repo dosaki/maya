@@ -193,11 +193,8 @@ fn write(kind: OpKind, env: &McpEnv) -> Result<String, String> {
 }
 
 fn list(env: &McpEnv, include_closed: bool) -> Result<String, String> {
-    let file = match store::load(&store::path(&env.claude_dir)) {
-        store::Loaded::Fresh(f) | store::Loaded::Ok(f) => f,
-        store::Loaded::Bad { .. } => Default::default(),
-        store::Loaded::Unreadable(e) => return Err(e),
-    };
+    // Read only: setting a bad file aside is the app's to do, not a reader's.
+    let file = store::read_only(&store::path(&env.claude_dir))?;
     let now = maya_core::now_ms();
     let items: Vec<&ActionItem> = file
         .items
@@ -354,6 +351,19 @@ mod tests {
         let all: Vec<Value> = serde_json::from_str(&text(&r[1])).unwrap();
         let ids: Vec<&str> = all.iter().map(|v| v["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_corrupt_file_is_a_tool_error_and_left_as_it_is() {
+        let t = tempfile::tempdir().unwrap();
+        let p = store::path(t.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "not json {").unwrap();
+        let r = run(&env(t.path(), 10), &[call(1, "list_action_items", json!({}))]);
+        assert_eq!(r[0]["result"]["isError"], true);
+        assert!(text(&r[0]).contains("actions.json"), "{}", text(&r[0]));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "not json {", "untouched");
+        assert!(!p.with_file_name("actions.json.bad").exists());
     }
 
     #[test]

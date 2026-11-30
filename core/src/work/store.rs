@@ -35,6 +35,25 @@ pub fn load(path: &Path) -> Loaded {
     }
 }
 
+/// The newest file version this Maya can read.
+pub const VERSION: u32 = 1;
+
+/// Reads the file and changes nothing, for a reader beside the app
+/// (`maya-hook`): no file is an empty list; one that cannot be read, does
+/// not parse or is of a newer version is an error naming it.
+pub fn read_only(path: &Path) -> Result<WorkFile, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(WorkFile::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let file: WorkFile = serde_json::from_slice(&bytes).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if file.version > VERSION {
+        return Err(format!("{} is from a newer Maya (version {}); update Maya", path.display(), file.version));
+    }
+    Ok(file)
+}
+
 fn set_aside(path: &Path) -> Loaded {
     let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     let mut n = 0u32;
@@ -127,6 +146,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(one).unwrap(), "first {");
         assert_eq!(std::fs::read_to_string(two).unwrap(), "second {");
         assert_eq!(std::fs::read_to_string(three).unwrap(), "third {");
+    }
+
+    #[test]
+    fn read_only_changes_nothing() {
+        let t = tempfile::tempdir().unwrap();
+        let p = path(t.path());
+        assert_eq!(read_only(&p), Ok(WorkFile::default()), "no file is an empty list");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "not json {").unwrap();
+        assert!(read_only(&p).unwrap_err().contains("actions.json"));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "not json {", "left where it is");
+        assert!(!p.with_file_name("actions.json.bad").exists());
+        std::fs::write(&p, r#"{"version":2,"items":[]}"#).unwrap();
+        assert!(read_only(&p).unwrap_err().contains("newer"));
+        let f = WorkFile { recent: vec![], ..WorkFile::default() };
+        save(&p, &f).unwrap();
+        assert_eq!(read_only(&p), Ok(f));
     }
 
     #[cfg(unix)]
