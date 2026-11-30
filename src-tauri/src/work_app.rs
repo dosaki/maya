@@ -1174,7 +1174,7 @@ mod tests {
     fn open_items_are_the_mains_list_on_an_assistant_and_oldest_first() {
         let t = tempfile::tempdir().unwrap();
         let mut w = service(t.path());
-        let mk = |id: &str, at: u64, closed: bool| ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::You, created_at: at, updated_at: at, closed: closed.then(|| maya_core::work::action::Closed { how: CloseHow::Done, by: CreatedBy::You, at: 9 }) };
+        let mk = |id: &str, at: u64, closed: bool| ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::You, created_at: at, updated_at: at, closed: closed.then_some(maya_core::work::action::Closed { how: CloseHow::Done, by: CreatedBy::You, at: 9 }) };
         w.file.items = vec![mk("late", 5, false), mk("early", 1, false), mk("gone", 2, true)];
         let ids = |v: Vec<ActionItem>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
         assert_eq!(ids(w.open_items(NetworkRole::Main)), vec!["early", "late"]);
