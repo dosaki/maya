@@ -528,6 +528,8 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         }
         // The main's server answers this itself, before any request reaches here.
         Request::RemoveMember { .. } => Err("The main Maya answers this itself.".into()),
+        // My Work's requests: this Maya does not answer them yet.
+        Request::Action(_) | Request::Deployment { .. } | Request::Review { .. } => Err("not supported here".into()),
         Request::ListCommands => to_data(match machine {
             Some(m) => merge::commands_of(&crate::remote_boards(&state), m).unwrap_or_else(maya_core::commands::builtin_lists),
             None => maya_core::commands::shared(),

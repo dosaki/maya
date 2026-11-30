@@ -35,7 +35,7 @@ use super::group::{self, GroupCopy};
 use super::merge::{display_names, RemoteBoard};
 use super::identity::{encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
-use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
+use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
 use super::secure::{self, Channel, ChannelError, Fail, Got};
 use super::routing::MachineInfo;
 use super::{AssistantStatus, NetworkStatus, PairingCode};
@@ -44,6 +44,7 @@ use crate::log;
 use crate::model::Card;
 use crate::remembered::{Key, RememberedRow};
 use crate::store::now_ms;
+use crate::work::WorkSnapshot;
 use base64::Engine;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -119,6 +120,9 @@ pub trait Notify: Send + Sync {
 struct Conn {
     tx: Sender<Down>,
     serial: u64,
+    /// The encoded `Down::Work` last sent on this connection; None before
+    /// any, and always for a Maya without `CAP_WORK`.
+    work_sent: Option<Arc<str>>,
 }
 
 struct Pending {
@@ -212,6 +216,8 @@ pub struct Server {
     relays: HashMap<u64, Relay>,
     /// A redirect listener's new main: members that come back are sent there.
     redirect: Option<MoveTarget>,
+    /// The latest My Work and its encoding, for the Mayas with `CAP_WORK`.
+    work: Option<(WorkSnapshot, Arc<str>)>,
 }
 
 /// An assistant's live terminal the main relays to one viewer.
@@ -264,7 +270,7 @@ struct MirrorBoard {
 
 impl Server {
     fn new(group: GroupCopy, own: PairedAssistant, main_name: String) -> Server {
-        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None }
+        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None }
     }
 
     /// The group as it is saved: no entry for this main.
@@ -660,6 +666,22 @@ impl ServerHandle {
                 let _ = conn.tx.send(frame.clone());
             }
         }
+    }
+
+    /// The main's My Work for every connected Maya with `CAP_WORK`, mirroring
+    /// or not: each is sent it unless it holds this snapshot already. Kept,
+    /// so a Maya that connects later gets it right after `welcome`.
+    pub fn work(&self, snap: WorkSnapshot) {
+        let text: Arc<str> = encode(&snap).into();
+        let mut guard = lock(&self.shared);
+        let s = &mut *guard;
+        for (id, conn) in s.conns.iter_mut() {
+            let wants = s.peers.get(id).is_some_and(|p| p.caps.iter().any(|c| c == CAP_WORK));
+            if wants && conn.work_sent.as_deref() != Some(&*text) && conn.tx.send(Down::Work(snap.clone())).is_ok() {
+                conn.work_sent = Some(text.clone());
+            }
+        }
+        s.work = Some((snap, text));
     }
 
     /// The word this main listens for, which mirroring Mayas answer to as
@@ -1180,6 +1202,7 @@ fn admit(ctx: &Ctx, ch: &mut Chan, addr: SocketAddr, accepted: &secure::Accepted
     }
     let name = Some(clean(&name)).filter(|n| !n.is_empty()).or_else(|| Some(hostname.clone()).filter(|h| !h.is_empty())).unwrap_or_else(|| "assistant".into());
     let wants_mirror = caps.iter().any(|c| c == CAP_MIRROR);
+    let wants_work = caps.iter().any(|c| c == CAP_WORK);
     let streams = caps.iter().any(|c| c == CAP_TERMINAL);
     let key = encode_key(&accepted.key);
     let (id, pairing) = if accepted.paired {
@@ -1225,7 +1248,7 @@ fn admit(ctx: &Ctx, ch: &mut Chan, addr: SocketAddr, accepted: &secure::Accepted
     let (tx, rx) = channel();
     // `Err(None)`: no longer paired; `Err(Some(e))`: a fresh pairing that
     // could not be saved.
-    let registered: Result<(u64, String, Option<bool>, GroupCopy), Option<String>> = {
+    let registered: Result<Registered, Option<String>> = {
         let mut s = lock(&ctx.shared);
         // Registered or refused below: either way no longer in flight.
         s.pairings_in_flight.remove(&id);
@@ -1255,14 +1278,16 @@ fn admit(ctx: &Ctx, ch: &mut Chan, addr: SocketAddr, accepted: &secure::Accepted
                     }
                     let serial = s.next();
                     s.peers.insert(id.clone(), Peer { app, caps: caps.into_iter().map(|c| clean(&c)).collect(), last_seen: now, unreadable_board: false, brain_dormant_since, terminals, commands: None });
+                    // Sent after `welcome`; a change from now on is queued behind it.
+                    let work = s.work.clone().filter(|_| wants_work);
                     // A newer connection replaces an older one; dropping its sender ends it.
-                    s.conns.insert(id.clone(), Conn { tx, serial });
+                    s.conns.insert(id.clone(), Conn { tx, serial, work_sent: work.as_ref().map(|w| w.1.clone()) });
                     if let Some(b) = s.by_id.get_mut(&id) {
                         b.connected = true;
                     }
                     s.sync_boards();
                     let offer = wants_mirror.then(|| s.may_mirror(&id));
-                    Ok((serial, s.label(&id), offer, s.wire()))
+                    Ok(Registered { serial, label: s.label(&id), offer, wire: s.wire(), work: work.map(|w| w.0) })
                 }
                 Err(e) => Err(Some(e)),
             }
@@ -1270,7 +1295,7 @@ fn admit(ctx: &Ctx, ch: &mut Chan, addr: SocketAddr, accepted: &secure::Accepted
             Err(None)
         }
     };
-    let (serial, label, offer, wire) = match registered {
+    let Registered { serial, label, offer, wire, work } = match registered {
         Ok(r) => r,
         Err(None) => {
             bye(ch, "removed");
@@ -1292,7 +1317,9 @@ fn admit(ctx: &Ctx, ch: &mut Chan, addr: SocketAddr, accepted: &secure::Accepted
         c.max_frame_size = Some(MAX_FRAME + MAX_FRAME / 1024);
     });
     // A newer group queued meanwhile follows from the connection's queue.
-    let welcomed = send_down(ch, &Down::Welcome { name: ctx.main_name.clone(), mirror: offer, caps: ctx.notify.main_caps() }).and_then(|()| send_down(ch, &Down::Group(wire)));
+    let welcomed = send_down(ch, &Down::Welcome { name: ctx.main_name.clone(), mirror: offer, caps: ctx.notify.main_caps() })
+        .and_then(|()| send_down(ch, &Down::Group(wire)))
+        .and_then(|()| work.map_or(Ok(()), |w| send_down(ch, &Down::Work(w))));
     if let Err(e) = welcomed {
         // Undone first, so the list `leave` saves no longer holds the
         // pairing it takes back.
@@ -1306,6 +1333,17 @@ fn admit(ctx: &Ctx, ch: &mut Chan, addr: SocketAddr, accepted: &secure::Accepted
     ctx.announce();
     ctx.notify.board_changed();
     Some(link)
+}
+
+/// A connection `admit` registered: what it sends after `welcome` with.
+struct Registered {
+    serial: u64,
+    label: String,
+    /// The mirror offer, for a Maya that asked to mirror.
+    offer: Option<bool>,
+    wire: GroupCopy,
+    /// The latest My Work, for a Maya with `CAP_WORK`.
+    work: Option<WorkSnapshot>,
 }
 
 /// A redirect's answer to a returning member: `welcome`, the group (which
@@ -1606,6 +1644,18 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             };
             send_down(ch, &down)?;
         }
+        // Any member may change the action items or answer a deployment,
+        // mirroring or not: a desktop assistant does not mirror, and its
+        // agents' items must still reach the list. Also before the gate.
+        Up::Request { id, request: request @ (Request::Action(_) | Request::Deployment { .. }), .. } => {
+            let tx = {
+                let mut s = lock(&ctx.shared);
+                s.touch(&link.id);
+                s.conns.get(&link.id).filter(|c| c.serial == link.serial).map(|c| c.tx.clone())
+            };
+            let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
+            answer_off_thread(ctx, ch, link, tx, id, None, request)?;
+        }
         Up::Request { id, machine, request } => {
             let (allowed, tx) = {
                 let mut s = lock(&ctx.shared);
@@ -1627,20 +1677,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             }
             // The main's own name, like none, means the main.
             let machine = machine.map(|m| clean(&m)).filter(|m| !m.is_empty() && *m != ctx.main_name);
-            let (notify, label) = (ctx.notify.clone(), link.label.clone());
-            let spawned = std::thread::Builder::new().name("net-request".into()).spawn(move || {
-                let down = match notify.request(machine.as_deref(), request) {
-                    Ok(data) => Down::Response { id, ok: true, error: None, data },
-                    Err(e) => {
-                        log::line("network", format!("{label}: request {id} failed: {e}"));
-                        Down::Response { id, ok: false, error: Some(e), data: None }
-                    }
-                };
-                let _ = tx.send(down);
-            });
-            if let Err(e) = spawned {
-                send_down(ch, &Down::Response { id, ok: false, error: Some(format!("no thread for the request: {e}")), data: None })?;
-            }
+            answer_off_thread(ctx, ch, link, tx, id, machine, request)?;
         }
         Up::Hello { .. } => log::line("network", format!("{}: ignored a hello after welcome", link.label)),
         Up::Terminals { terminals } => {
@@ -1666,6 +1703,27 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Runs `request` through `Notify::request` on a thread of its own, so a
+/// slow one does not hold up the connection; the answer goes out through
+/// the connection's queue (`tx`).
+fn answer_off_thread(ctx: &Ctx, ch: &mut Chan, link: &Link, tx: Sender<Down>, id: u64, machine: Option<String>, request: Request) -> Result<(), String> {
+    let (notify, label) = (ctx.notify.clone(), link.label.clone());
+    let spawned = std::thread::Builder::new().name("net-request".into()).spawn(move || {
+        let down = match notify.request(machine.as_deref(), request) {
+            Ok(data) => Down::Response { id, ok: true, error: None, data },
+            Err(e) => {
+                log::line("network", format!("{label}: request {id} failed: {e}"));
+                Down::Response { id, ok: false, error: Some(e), data: None }
+            }
+        };
+        let _ = tx.send(down);
+    });
+    match spawned {
+        Ok(_) => Ok(()),
+        Err(e) => send_down(ch, &Down::Response { id, ok: false, error: Some(format!("no thread for the request: {e}")), data: None }),
+    }
 }
 
 /// What a Maya reads for a terminal when it may not mirror this main.
@@ -2163,7 +2221,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use crate::net::identity::Keypair;
     use crate::net::live::{EventSink, LiveTerms, TermEvent, TermFrame, TermOpened, TermView};
-    use crate::net::protocol::{decode_down, encode, CommandKind, Down, Request, Up, CAP_VOICE, PROTOCOL};
+    use crate::net::protocol::{decode_down, encode, CommandKind, Down, Request, Up, CAP_VOICE, CAP_WORK, PROTOCOL};
     use crate::net::secure::{self, Channel, Got};
     use std::net::TcpStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4707,7 +4765,7 @@ mod tests {
         let (tx, rx) = channel();
         let mut s = Server::new(GroupCopy::default(), group::me(&NetworkConfig::default(), "bWFpbg=="), "main".into());
         // The assistant's new connection is in; the old one, the relay's, has not left yet.
-        s.conns.insert("a".into(), Conn { tx, serial: 2 });
+        s.conns.insert("a".into(), Conn { tx, serial: 2, work_sent: None });
         s.relays.insert(7, Relay { assistant: "a".into(), assistant_serial: 1, to: RelayTo::Page(Arc::new(Mutex::new(page().0))) });
         let shared = Arc::new(Mutex::new(s));
         assert_eq!(term_input(&shared, 7, "aGk=".into()), Ok(()), "not an error: that would end the view");
@@ -5026,6 +5084,108 @@ mod tests {
         let out = client::run_once(&config, &x, Arc::new(NoSessions), Arc::new(FakeClientNotify::default()), &AtomicBool::new(false), Some("123456"));
         assert_eq!(out, Err(client::WRONG_CODE.into()));
         assert!(lock(&handle.shared).paired.iter().all(|p| p.key == t), "nobody was paired");
+        handle.stop();
+    }
+
+    fn close_op(id: &str) -> crate::work::action::Op {
+        use crate::work::action::{CloseHow, CreatedBy, Op, OpKind};
+        Op { id: id.into(), at: 5, by: CreatedBy::You, kind: OpKind::Close { item: "i1".into(), how: CloseHow::Done }, origin: None }
+    }
+
+    /// Every frame the main sent or queued for this Maya before the call.
+    /// A pong goes out at once, ahead of frames still queued; the queue is
+    /// emptied before the next read, so the second pong comes after them.
+    fn until_pong(ch: &mut Client) -> Vec<Down> {
+        let mut seen = vec![];
+        for _ in 0..2 {
+            send(ch, &Up::Ping);
+            loop {
+                match recv(ch) {
+                    Down::Pong => break,
+                    other => seen.push(other),
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn an_older_peer_ignores_work() {
+        // An older Maya does not know the type, so the frame fails to decode
+        // into the error path its client logs and ignores.
+        let s = encode(&Down::Work(crate::work::testing::snapshot(1)));
+        assert!(s.starts_with(r#"{"type":"work""#), "{s}");
+        assert!(decode_down(&s.replacen(r#""type":"work""#, r#""type":"work_v2""#, 1)).is_err(), "an unknown type does not decode");
+        // A peer without `CAP_WORK` is never sent one, mirroring or not.
+        let (handle, port) = test_server();
+        handle.work(crate::work::testing::snapshot(1));
+        let (mut old, _, _, _) = pair_client_caps(&handle, port, "old", &["mirror"]);
+        let (mut plain, _, _, _) = pair_client_caps(&handle, port, "plain", &[]);
+        handle.work(crate::work::testing::snapshot(2));
+        for ch in [&mut old, &mut plain] {
+            assert!(until_pong(ch).iter().all(|d| !matches!(d, Down::Work(_))), "no work for a peer without the cap");
+        }
+        handle.stop();
+    }
+
+    #[test]
+    fn a_work_peer_gets_it_on_connect_and_on_change_only() {
+        use crate::work::testing::snapshot;
+        let (handle, port) = test_server();
+        handle.work(snapshot(1));
+        let (mut ch, id, me, _) = pair_client_caps(&handle, port, "laptop", &[CAP_WORK]);
+        assert_eq!(recv(&mut ch), Down::Work(snapshot(1)), "the stored snapshot right after welcome");
+        handle.work(snapshot(1));
+        handle.work(snapshot(2));
+        handle.work(snapshot(2));
+        assert_eq!(until_pong(&mut ch), [Down::Work(snapshot(2))], "one frame per change, none for the same snapshot");
+        // A Maya that connects later gets the latest one, once.
+        drop(ch);
+        wait_until(|| !handle.status().assistants.iter().any(|a| a.id == id && a.connected));
+        let mut ch = connect_as(&handle, port, &me, "laptop", &[CAP_WORK]);
+        assert!(matches!(recv(&mut ch), Down::Welcome { .. }));
+        assert_eq!(recv(&mut ch), Down::Work(snapshot(2)));
+        handle.work(snapshot(2));
+        assert!(until_pong(&mut ch).is_empty(), "the snapshot it got on connect is not sent again");
+        handle.stop();
+    }
+
+    #[test]
+    fn an_assistant_without_mirror_may_send_actions_and_deployments() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut ch, _, _, offer) = pair_client_caps(&handle, port, "laptop", &[CAP_WORK]);
+        assert_eq!(offer, None, "it did not ask to mirror");
+        let deploy = Request::Deployment { run_id: 99, repo: "Org/bedrock".into(), environment_ids: vec![11], approve: true };
+        send(&mut ch, &Up::Request { id: 1, machine: None, request: Request::Action(close_op("op1")) });
+        assert!(matches!(recv(&mut ch), Down::Response { id: 1, ok: true, .. }));
+        send(&mut ch, &Up::Request { id: 2, machine: None, request: deploy.clone() });
+        assert!(matches!(recv(&mut ch), Down::Response { id: 2, ok: true, .. }));
+        let asked: Vec<Request> = counter.requests.lock().unwrap().iter().map(|(_, r)| r.clone()).collect();
+        assert_eq!(asked, [Request::Action(close_op("op1")), deploy]);
+        // A review starts a session on the main: that needs the mirror switch.
+        send(&mut ch, &Up::Request { id: 3, machine: None, request: Request::Review { pr: crate::work::testing::pr(451) } });
+        let Down::Response { id: 3, ok: false, error: Some(e), .. } = recv(&mut ch) else { panic!("expected a refusal") };
+        assert!(e.ends_with("has not allowed this Maya to control its sessions."), "{e}");
+        assert_eq!(counter.requests.lock().unwrap().len(), 2);
+        handle.stop();
+    }
+
+    #[test]
+    fn an_old_main_ignores_the_new_requests() {
+        // What a main without these kinds does with them: the request fails to
+        // decode, is logged and ignored, and the link stays up.
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut ch, id, _, _) = pair_client_caps(&handle, port, "laptop", &["mirror"]);
+        let unknown = r#"{"type":"request","id":1,"request":{"a_kind_from_the_future":{"x":1}}}"#;
+        assert!(crate::net::protocol::decode_up(unknown).is_err());
+        ch.send(unknown).unwrap();
+        assert!(until_pong(&mut ch).is_empty(), "no answer and no bye for it");
+        send(&mut ch, &Up::Request { id: 2, machine: None, request: Request::ListDirs });
+        assert!(matches!(recv(&mut ch), Down::Response { id: 2, ok: true, .. }), "a later request is answered");
+        assert!(handle.status().assistants.iter().any(|a| a.id == id && a.connected));
+        assert_eq!(counter.requests.lock().unwrap().len(), 1);
         handle.stop();
     }
 

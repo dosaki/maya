@@ -292,6 +292,8 @@ impl Notify for TauriNetNotify {
             caps.push(net::protocol::CAP_VOICE.to_string());
         }
         caps.push(net::protocol::CAP_PICK_TERMINAL.to_string());
+        // My Work: action items and deployment answers from any member.
+        caps.push(net::protocol::CAP_WORK.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {

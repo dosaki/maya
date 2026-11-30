@@ -11,7 +11,7 @@ use crate::config::{CloneProtocol, GitConnection, GitProvider, TokenSource};
 use crate::reviews::ReviewPr;
 pub use limits::Reply;
 use limits::{Etags, Pauses};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 /// A switched-on forge's address, without its token: enough to route a
@@ -104,7 +104,7 @@ impl AsRef<ForgeSite> for Forge {
 }
 
 /// One forge's failure, as the Pull requests tab shows it.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ForgeError {
     pub forge: GitProvider,
