@@ -27,6 +27,7 @@ pub mod terminal_win;
 pub mod updater;
 mod whats_new_app;
 mod work_items_app;
+mod work_app;
 pub mod git;
 pub mod keystore;
 pub mod voice;
@@ -184,6 +185,10 @@ pub struct AppState {
     pub(crate) brain: Mutex<brain_app::BrainState>,
     /// Lock order: `network`, then the server's own mutex, then `store`.
     pub network: Mutex<net::NetworkState>,
+    /// My Work: the action items and the To do lists. Lock rule: never held
+    /// with another lock, nor across a network call, a banner or speech
+    /// (see `work_app`).
+    pub work: Mutex<work_app::WorkService>,
     /// This Maya's network key pair, read from the key store at first use.
     pub identity: Mutex<Option<std::sync::Arc<maya_core::net::identity::Keypair>>>,
     /// The assistant's requests to the main (Remove a device); the client
@@ -368,6 +373,7 @@ pub(crate) fn poll_reviews(app: &AppHandle) {
     // Announced with no lock held: the banner and the voice take a moment.
     announce_pr_reviews(app, &decided);
     let _ = app.emit("reviews", &snapshot);
+    work_app::refresh(app);
 }
 
 impl DeploymentState {
@@ -386,6 +392,7 @@ impl DeploymentState {
 fn publish_deployments(app: &AppHandle, next: DeploymentState) {
     *app.state::<AppState>().deployments.lock().unwrap() = next.clone();
     let _ = app.emit("deployments", &next);
+    work_app::refresh(app);
 }
 
 pub(crate) fn poll_deployments(app: &AppHandle) {
@@ -454,6 +461,7 @@ pub(crate) fn poll_deployments(app: &AppHandle) {
     *current = next.clone();
     drop(current);
     let _ = app.emit("deployments", &next);
+    work_app::refresh(app);
 }
 
 /// A click on one of Maya's banners: her window comes forward and, for a
@@ -466,8 +474,14 @@ fn banner_clicked(app: &AppHandle, click: &notify::BannerClick) {
             let _ = window.show();
             let _ = window.set_focus();
         }
-        if let notify::BannerClick::Session { session_id, machine } = click {
-            let _ = handle.emit("open-card", serde_json::json!({ "sessionId": session_id, "machine": machine }));
+        match click {
+            notify::BannerClick::Session { session_id, machine } => {
+                let _ = handle.emit("open-card", serde_json::json!({ "sessionId": session_id, "machine": machine }));
+            }
+            notify::BannerClick::MyWork => {
+                let _ = handle.emit("open-tab", "mywork");
+            }
+            notify::BannerClick::Maya => {}
         }
     });
 }
@@ -480,32 +494,59 @@ fn announce_pr_reviews(app: &AppHandle, decided: &[reviews::ReviewPr]) {
     if decided.is_empty() {
         return;
     }
+    let Some(a) = quiet_rules(app, |c| c.notify_on_pr_review, "pull request announcements") else { return };
+    for pr in decided {
+        let (title, subtitle, body) = reviews::pr_banner(pr);
+        log::line("app", format!("pull request {title}: {subtitle}"));
+        notify::banner(&title, &subtitle, &body, a.banner_sound, notify::BannerClick::Maya);
+        if a.speak {
+            if let Some(line) = reviews::pr_spoken_line(pr) {
+                a.say(line);
+            }
+        }
+    }
+}
+
+/// How an announcement is made now: whether it is spoken, with which
+/// voices and how loud, and whether its banner plays a sound.
+pub(crate) struct Announce {
+    pub speak: bool,
+    pub banner_sound: bool,
+    voices: Vec<notify::RemoteVoice>,
+    volume: u8,
+}
+
+impl Announce {
+    /// Says `line` with the voices found for this announcement.
+    pub(crate) fn say(&self, line: String) {
+        notify::speak(notify::Utterance { volume: self.volume, ..notify::Utterance::new(line, self.voices.clone()) });
+    }
+}
+
+/// The rules a session's ask is announced under, for any other banner:
+/// nothing when `wanted` says its switch is off or this Maya is an
+/// assistant (its main announces); under a Focus mode the banner is left
+/// to macOS and nothing is said; muted, it is silent. Takes the store lock
+/// briefly, and looks up the voices' keys after releasing it. `what` names
+/// the announcements in the log line a Focus mode writes.
+pub(crate) fn quiet_rules(app: &AppHandle, wanted: impl FnOnce(&Config) -> bool, what: &str) -> Option<Announce> {
     let (wanted, speak, muted, wanted_voices, assistant, volume) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let c = &store.config;
         let chain = if c.speak_notifications && !c.muted { voices_wanted(c, store.claude_dir()) } else { vec![] };
-        (c.notify_on_pr_review, c.speak_notifications, c.muted, chain, c.network.role == config::NetworkRole::Assistant, c.voice_loudness())
+        (wanted(c), c.speak_notifications, c.muted, chain, c.network.role == config::NetworkRole::Assistant, c.voice_loudness())
     };
     if !wanted || assistant {
-        return;
+        return None;
     }
     let focus = notify::focus_active();
     if focus {
-        log::line("app", "focus mode is on: pull request announcements stay silent");
+        log::line("app", format!("focus mode is on: {what} stay silent"));
     }
     let (speak, banner_sound) = announcement(speak, muted, focus);
     let voices = if speak { voice_chain(wanted_voices) } else { vec![] };
-    for pr in decided {
-        let (title, subtitle, body) = reviews::pr_banner(pr);
-        log::line("app", format!("pull request {title}: {subtitle}"));
-        notify::banner(&title, &subtitle, &body, banner_sound, notify::BannerClick::Maya);
-        if speak {
-            if let Some(line) = reviews::pr_spoken_line(pr) {
-                notify::speak(notify::Utterance { volume, ..notify::Utterance::new(line, voices.clone()) });
-            }
-        }
-    }
+    Some(Announce { speak, banner_sound, voices, volume })
 }
 
 /// The lines kept for the Debug tab, oldest first.
@@ -625,7 +666,7 @@ const DEPLOYMENT_CHANGED: &str = "That deployment changed; check it again.";
 /// Answers a waiting run, then looks at its repository again whatever GitHub
 /// said, so the list shows what is true now. No lock is held across a call.
 /// Only the environments the row showed are answered.
-fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64], approve: bool) -> Result<(), String> {
+pub(crate) fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64], approve: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     let ids = approval_environment_ids(&state.deployments.lock().unwrap().runs, repo, run_id).ok_or(DEPLOYMENT_GONE)?;
     if !deployments::same_environments(shown, &ids) {
@@ -635,6 +676,9 @@ fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64]
     let (mut forges, missing) = git::forges(&conns);
     let forge = forges.pop().ok_or_else(|| missing.first().map(|e| e.message.clone()).unwrap_or_else(|| "GitHub is switched off.".to_string()))?;
     let answered = maya_core::forge::github::review_deployment(git::http(), &forge, repo, run_id, &ids, approve);
+    if answered.is_ok() {
+        work_app::answered(app, run_id, approve);
+    }
     match deployments::check_repo(git::http(), &forge, repo) {
         Ok(fresh) => {
             let next = {
@@ -645,6 +689,7 @@ fn review_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, shown: &[u64]
                 d.clone()
             };
             let _ = app.emit("deployments", &next);
+            work_app::refresh(app);
         }
         Err(e) => log::line("app", format!("deployments: checking {repo} again failed: {e}")),
     }
@@ -686,6 +731,7 @@ fn dismiss_deployment_cmd(app: &AppHandle, repo: &str, run_id: u64, dismiss: boo
         d.clone()
     };
     let _ = app.emit("deployments", &next);
+    work_app::refresh(app);
     Ok(())
 }
 
@@ -706,7 +752,7 @@ fn open_deployment(state: TauriState<AppState>, repo: String, run_id: u64, block
     open_in_browser(&url)
 }
 
-fn review_pr_for(state: &TauriState<AppState>, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<reviews::ReviewPr, String> {
+fn review_pr_for(state: &AppState, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<reviews::ReviewPr, String> {
     let forge = forge.unwrap_or_default();
     state.reviews.lock().unwrap().prs.iter().find(|p| p.forge == forge && p.repo == repo && p.number == number).cloned().ok_or("That pull request is no longer on the list.".into())
 }
@@ -738,7 +784,7 @@ fn update_pr_branch(app: AppHandle, state: TauriState<AppState>, forge: Option<G
 /// when it runs in one, for the page to open at once.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Reviewing {
+pub(crate) struct Reviewing {
     dir: String,
     native_term: Option<u64>,
 }
@@ -748,8 +794,14 @@ struct Reviewing {
 /// under the clones dir.
 #[tauri::command(async)]
 fn review_pr(state: TauriState<AppState>, forge: Option<GitProvider>, repo: String, number: u64) -> Result<Reviewing, String> {
-    let pr = review_pr_for(&state, forge, &repo, number)?;
-    let (dir, native_term) = native::route::opening(|| actions::start_review(&local(&state), &pr));
+    start_review_of(&state, forge, &repo, number)
+}
+
+/// Starts the review of a listed PR: the Pull Requests tab's Review, and a
+/// mirroring Maya's `Request::Review`.
+pub(crate) fn start_review_of(state: &AppState, forge: Option<GitProvider>, repo: &str, number: u64) -> Result<Reviewing, String> {
+    let pr = review_pr_for(state, forge, repo, number)?;
+    let (dir, native_term) = native::route::opening(|| actions::start_review(&local(state), &pr));
     Ok(Reviewing { dir: dir?, native_term })
 }
 
@@ -1212,6 +1264,8 @@ fn start_main(app: &AppHandle, show_code: bool) {
             if let Some(old) = displaced {
                 old.stop();
             }
+            // The new server sends the To do lists to each Maya that asks.
+            work_app::refresh(app);
             if show_code {
                 let server = app.state::<AppState>().network.lock().unwrap().server.clone();
                 if let Some(server) = server {
@@ -1255,6 +1309,7 @@ fn start_assistant(app: &AppHandle) {
     if let Some(old) = displaced {
         old.stop();
     }
+    work_app::link_reset(app);
     let _ = app.emit("network", network_status_of(&app.state::<AppState>()));
 }
 
@@ -2014,6 +2069,10 @@ fn apply_config_change(app: &AppHandle, before: &Config, config: &Config) {
         listener::ListenChange::Stop => listener::stop_listening(app),
         listener::ListenChange::None => {}
     }
+    // The page's role, and where its To do list comes from.
+    if before.network.role != config.network.role {
+        work_app::refresh(app);
+    }
     for change in net::network_change(before, config) {
         match change {
             NetChange::StartMain | NetChange::RestartMain => {
@@ -2048,10 +2107,11 @@ pub fn run() {
     store.compact_events();
     let chat = maya_core::brain::chat::ChatLog::load(store.claude_dir().join("maya").join("brain").join("chat.json"));
     let brain = brain_app::BrainState::new(store.claude_dir());
+    let work = work_app::WorkService::load(store.claude_dir(), now_ms());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
+        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
         .manage(updater::Pending::default())
         // Closing the window quits Maya, so it asks first too; "Quit
         // anyway" then exits the app.
@@ -2179,7 +2239,13 @@ pub fn run() {
             updater::update_check,
             updater::update_install,
             quit_guard::native_working,
-            quit_guard::quit_confirmed
+            quit_guard::quit_confirmed,
+            work_app::work_state,
+            work_app::work_add,
+            work_app::work_edit,
+            work_app::work_close,
+            work_app::work_reopen,
+            work_app::work_deployment
         ])
         .setup(move |app| {
             let log_path = dir.join("maya").join("maya.log");
@@ -2256,6 +2322,9 @@ pub fn run() {
                 poll_deployments(&deployments_handle);
                 std::thread::sleep(Duration::from_secs(120));
             });
+            // The agents' action items, every 5 s; old results hourly.
+            let work_handle = app.handle().clone();
+            std::thread::spawn(move || work_app::poll(&work_handle));
             // Its own thread: a slow `gh` or Keychain prompt must not hold up the polls.
             let import_handle = app.handle().clone();
             std::thread::spawn(move || {

@@ -583,6 +583,8 @@ pub fn applescript_notify(title: &str, subtitle: &str, body: &str, sound: bool) 
 pub enum BannerClick {
     Maya,
     Session { session_id: String, machine: Option<String> },
+    /// The My Work tab.
+    MyWork,
 }
 
 type ClickHook = Box<dyn Fn(&BannerClick) + Send + Sync>;

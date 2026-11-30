@@ -14,7 +14,7 @@ import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
 import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
-import { makeTabs } from "./tabs";
+import { makeTabs, type Tab } from "./tabs";
 import { initSettings } from "./settings";
 import { showToast } from "./toast";
 import { areas, guardStart, makeWorkItemsView, startWorkItem, workItemActionFor } from "./workitems";
@@ -465,6 +465,10 @@ async function start(): Promise<void> {
   await listen<{ term: number; dir: string; lines: string[] }>("native-ended", (e) => showToast(endedText(e.payload.dir, e.payload.lines), 10_000));
   // "Show me …" by voice for a session in a terminal Maya hosts.
   await listen<{ pid: number }>("open-session", (e) => void openNative(e.payload.pid));
+  // A click on a banner about a tab (My Work) opens that tab; a tab this page lacks is ignored.
+  await listen<string>("open-tab", (e) => {
+    if (document.querySelector(`[data-tab="${CSS.escape(e.payload)}"]`)) tabs?.show(e.payload as Tab);
+  });
   // A click on a session's banner opens that session, if it still runs.
   await listen<{ sessionId: string; machine: string | null }>("open-card", (e) => {
     const card = bannerCard(cards, e.payload.sessionId, e.payload.machine);

@@ -60,6 +60,9 @@ const STEADY: Duration = Duration::from_secs(60);
 pub const NOT_CONNECTED: &str = "Not connected to the main Maya.";
 /// What a waiting request reads when its connection drops.
 pub const LOST: &str = "Lost the connection to the main Maya.";
+/// What a request reads when the main did not answer within its time: it
+/// may still have acted on it.
+pub const TIMED_OUT: &str = "The main Maya did not answer in time.";
 /// How long a request waits: the main itself waits up to 30 s on an assistant.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 
@@ -229,7 +232,7 @@ impl RequestLane {
             Ok(r) => r,
             Err(_) => {
                 self.inner.lock().unwrap_or_else(|e| e.into_inner()).waiting.remove(&id);
-                Err("The main Maya did not answer in time.".into())
+                Err(TIMED_OUT.into())
             }
         }
     }
@@ -569,7 +572,7 @@ fn read_down(ch: &mut Chan, stop: &AtomicBool, deadline: Instant) -> Result<Down
         }
         // Checked on every frame, not only on a quiet read, so pings cannot hold it open.
         if Instant::now() > deadline {
-            return Err("The main Maya did not answer in time.".into());
+            return Err(TIMED_OUT.into());
         }
         match ch.read() {
             Ok(Got::Text(t)) => match decode_down(&t) {
