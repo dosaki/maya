@@ -1,0 +1,167 @@
+import { describe, expect, it } from "vitest";
+import { buildTodo, openSession, TICK_HINT } from "./mywork-model";
+import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
+
+const H = 3_600_000;
+const NOW = Date.parse("2026-11-30T12:00:00Z");
+
+const item = (id: string, over: Partial<ActionItem> = {}): ActionItem => ({
+  id,
+  title: `item ${id}`,
+  createdBy: { kind: "you" },
+  createdAt: NOW - H,
+  updatedAt: NOW - H,
+  ...over,
+});
+const pr = (n: number, over: Partial<ReviewPr> = {}): ReviewPr => ({
+  number: n,
+  forge: "github",
+  repo: "acme/web",
+  title: `pr ${n}`,
+  author: "omar",
+  url: `https://github.com/acme/web/pull/${n}`,
+  isDraft: false,
+  updatedAt: new Date(NOW - 2 * H).toISOString(),
+  reasons: ["review"],
+  myReview: null,
+  prReview: null,
+  prReviewers: [],
+  ...over,
+});
+const run = (id: number, since: string): DeploymentRun => ({
+  repo: "acme/billing-api",
+  runId: id,
+  runNumber: id,
+  workflow: "Deploy",
+  branch: "main",
+  sha: "abc",
+  title: "fix: rotate",
+  actor: "jane",
+  url: `https://github.com/acme/billing-api/actions/runs/${id}`,
+  since,
+  wait: { kind: "approval", environments: [{ id: 1, name: "production" }] },
+});
+const view = (snap: Partial<WorkView["snapshot"]>): WorkView => ({
+  snapshot: { actions: [], prs: [], deployments: [], recent: [], errors: [], deploymentsChecked: true, ...snap },
+  mainTooOld: false,
+  role: "main",
+  canAnswerDeployments: true,
+  notice: null,
+});
+const card = (sessionId: string, over: Partial<Card> = {}): Card =>
+  ({ sessionId, pid: 1, name: "c", cwd: "/w", state: "idle", stateSince: 0, snippet: "", awaiting: null, hasInbox: false, harness: "claude-code", pr: null, context: null, ...over }) as Card;
+
+describe("buildTodo", () => {
+  it("orders_open_newest_first_then_done", () => {
+    const rows = buildTodo(
+      view({
+        actions: [item("old", { createdAt: NOW - 5 * H }), item("new", { createdAt: NOW - 30 * 60_000 }), item("d1", { closed: { how: "done", by: { kind: "you" }, at: NOW - 3 * H } }), item("d2", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })],
+        prs: [pr(1)],
+        deployments: [run(9, new Date(NOW - 4 * H).toISOString())],
+      }),
+      [],
+      NOW,
+    );
+    expect(rows.map((r) => r.key)).toEqual(["action:new", "https://github.com/acme/web/pull/1", "9", "action:old", "action:d2", "action:d1"]);
+    expect(rows.map((r) => r.kind)).toEqual(["action", "review", "deployment", "action", "action", "action"]);
+    expect(rows.map((r) => !!r.done)).toEqual([false, false, false, false, true, true]);
+  });
+
+  it("done_action_items_leave_after_a_day", () => {
+    const rows = buildTodo(
+      view({
+        actions: [
+          item("in", { closed: { how: "done", by: { kind: "you" }, at: NOW - 23 * H } }),
+          item("out", { closed: { how: "done", by: { kind: "you" }, at: NOW - 25 * H } }),
+          item("del", { closed: { how: "deleted", by: { kind: "you" }, at: NOW - H } }),
+        ],
+      }),
+      [],
+      NOW,
+    );
+    expect(rows.map((r) => r.actionId)).toEqual(["in"]);
+    expect(rows[0].done).toEqual({ at: NOW - 23 * H, auto: false });
+  });
+
+  it("recent_rows_show_as_auto_done", () => {
+    const rows = buildTodo(view({ recent: [{ kind: "review", key: "k1", title: "Old PR", line: "acme/web #3 · omar", why: "you approved", at: NOW - H }] }), [], NOW);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ kind: "review", title: "Old PR", line: ["acme/web #3 · omar"], done: { at: NOW - H, why: "you approved", auto: true }, tickable: false });
+  });
+
+  it("only_action_items_are_tickable", () => {
+    const rows = buildTodo(view({ actions: [item("a")], prs: [pr(1), pr(2, { reasons: ["assigned"], prReview: "approved" })], deployments: [run(9, new Date(NOW).toISOString())] }), [], NOW);
+    const by = (k: string) => rows.find((r) => r.kind === k)!;
+    expect(by("action").tickable).toBe(true);
+    expect(by("action").tickHint).toBeUndefined();
+    for (const k of ["review", "myPr", "deployment"] as const) {
+      expect(by(k).tickable).toBe(false);
+      expect(by(k).tickHint).toBe(TICK_HINT[k]);
+    }
+    expect(TICK_HINT).toEqual({ review: "Ticks itself when you submit your review", myPr: "Ticks itself when the PR is merged or closed", deployment: "Ticks itself when the deployment is answered" });
+  });
+
+  it("one_row_per_pr_review_wins", () => {
+    const both = pr(5, { reasons: ["review", "assigned"], prReview: "approved" });
+    expect(buildTodo(view({ prs: [both] }), [], NOW).map((r) => r.kind)).toEqual(["review"]);
+    const reviewed = pr(5, { reasons: ["review", "assigned"], myReview: "commented", prReview: "changesRequested", prReviewers: ["zed"] });
+    const rows = buildTodo(view({ prs: [reviewed] }), [], NOW);
+    expect(rows.map((r) => r.kind)).toEqual(["myPr"]);
+    expect(rows[0].review).toBe("changesRequested");
+    expect(rows[0].line).toEqual(["acme/web #5 · zed"]);
+  });
+
+  it("line_parts", () => {
+    const rows = buildTodo(
+      view({
+        actions: [
+          item("a", { createdBy: { kind: "agent", harness: "claude-code", label: "coral-sync" }, link: "https://coral.example.com/x?y=1" }),
+          item("m", { createdBy: { kind: "maya" }, createdAt: NOW - 2 * H }),
+          item("u", { createdBy: { kind: "agent", harness: "codex" }, createdAt: NOW - 3 * H }),
+          item("y", { createdAt: NOW - 4 * H, link: "not a url" }),
+        ],
+        prs: [pr(88)],
+        deployments: [run(9, new Date(NOW - 5 * H).toISOString())],
+      }),
+      [],
+      NOW,
+    );
+    const line = (id: string) => rows.find((r) => r.actionId === id)!.line;
+    expect(line("a")).toEqual(["Claude Code in coral-sync", "coral.example.com"]);
+    expect(line("m")).toEqual(["Maya"]);
+    expect(line("u")).toEqual(["Codex"]);
+    expect(line("y")).toEqual(["You"]);
+    expect(rows.find((r) => r.kind === "review")!.line).toEqual(["acme/web #88 · omar"]);
+    expect(rows.find((r) => r.kind === "deployment")!.line).toEqual(["acme/billing-api · main"]);
+  });
+});
+
+describe("openSession", () => {
+  const src = { machine: "mac", dir: "/w/coral", harness: "claude-code" as const, session: "s1" };
+  const row = (a: Partial<ActionItem>) => buildTodo(view({ actions: [item("a", a)] }), [], NOW)[0];
+
+  it("open_session_cases", () => {
+    const c = card("s1");
+    const open = row({ source: src });
+    expect(openSession(open, [card("zz"), c])).toEqual({ kind: "card", card: c });
+    expect(openSession(open, [])).toEqual({ kind: "history", machine: "mac", dir: "/w/coral", harness: "claude-code", session: "s1" });
+    expect(openSession(row({}), [c])).toBeNull();
+    expect(openSession(row({ source: { ...src, session: null } }), [c])).toBeNull();
+  });
+
+  it("a_card_on_another_machine_does_not_match", () => {
+    const other = card("s1", { machine: "laptop" });
+    expect(openSession(row({ source: src }), [other])?.kind).toBe("history");
+    expect(openSession(row({ source: src }), [card("s1", { machine: "mac" })])?.kind).toBe("card");
+  });
+
+  it("your_pr_row_matches_a_card_by_its_pr", () => {
+    const mine = pr(7, { reasons: ["assigned"], prReview: "approved" });
+    const r = buildTodo(view({ prs: [mine] }), [], NOW)[0];
+    const c = card("s2", { pr: { number: 7, url: mine.url, state: "open" } });
+    expect(openSession(r, [card("s3"), c])).toEqual({ kind: "card", card: c });
+    expect(openSession(r, [card("s3")])).toBeNull();
+    const rev = buildTodo(view({ prs: [pr(8)] }), [], NOW)[0];
+    expect(openSession(rev, [card("s2", { pr: { number: 8, url: rev.link!, state: "open" } })])).toBeNull();
+  });
+});
