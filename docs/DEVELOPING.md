@@ -212,6 +212,67 @@ if a check changed them, the click is refused. The token needs `repo` (classic),
 fine-grained token, **Actions: read**, **Deployments: read and write** and
 **Metadata: read**.
 
+## My Work
+
+The My Work tab lists the user's action items (to do), the PRs that wait
+for their review, the PRs they reviewed, and the deployments that wait
+for them. The model, the operations and the file are in `core/src/work/`
+(`action.rs`, `store.rs`, `inbox.rs`, `origin.rs`); the app side is
+`src-tauri/src/work_app.rs`, the tab is `src/mywork.ts`, and the phone's
+copy is in `mobile/`.
+
+- **The file.** `<claude dir>/maya/actions.json` holds the items. On the
+  main, or a standalone Maya, it is the truth. On an assistant or the
+  phone it is a copy of the main's list (`mirrored`), replaced whenever
+  the main sends `Down::Work`. A closed item is forgotten after 7 days
+  (`ITEM_TTL_MS`). A done item still shows for 24 hours
+  (`DONE_SHOWN_MS`). `recent` keeps the marks of recently done PRs and
+  deployments for the same 24 hours, so a PR that was handled does not
+  come back as new. A file that does not parse is set aside as `.bad`
+  and never overwritten; a read error is an error, not corruption.
+- **The inbox.** An agent never writes `actions.json`. It writes one
+  operation per file into `<claude dir>/maya/actions/inbox/`: `<id>.json`.
+  Maya claims a file by renaming it to `<id>.claimed`, applies it and
+  writes `<id>.result` (what the agent reads back), then removes the
+  claim. A file that is not a good operation goes to `rejected/` with a
+  `.result` that says why. An operation is idempotent by its id: Add
+  uses the op id as the item id, so a re-delivery finds the same item. On
+  an assistant the operations stay in its inbox until the main lists
+  `CAP_WORK`; then they go up as `Request::Action`.
+- **`maya-hook mcp`.** An MCP server over stdio (`hook/src/mcp.rs`) with
+  six tools: `add_action_item`, `update_action_item`,
+  `complete_action_item`, `reopen_action_item`, `delete_action_item` and
+  `list_action_items`. Settings → Sessions → Maya tools (MCP) installs it
+  (`core/src/mcp_install.rs`): for Claude Code as `mcpServers.maya` in
+  `.claude.json` (in `$CLAUDE_CONFIG_DIR` when that is set, else the home
+  folder), for Codex as `[mcp_servers.maya]` in its `config.toml`. Other
+  agents get a snippet to paste. The command is the `maya-hook` copied
+  into `<claude dir>/maya/`; the macOS bundle now ships `maya-hook` too.
+  The item remembers its agent by the server's parent pid
+  (`origin::source_for`: the card with that pid, else the only card in
+  that folder, else the folder alone).
+- **On the wire.** `CAP_WORK` ("work"): an assistant or a phone sends it
+  in `hello` to get `Down::Work` (the main's snapshot); a main lists it
+  in `welcome.caps`, and that is how an assistant knows the main accepts
+  `Request::Action`. Rows decode leniently, so a newer main's unknown row
+  kind does not drop the whole list. Only `Request::Action` skips the
+  mirror gate: any member may change items, since a desktop assistant
+  does not mirror and its agents' items must still arrive.
+  `Request::Deployment` (approve or reject) and `Request::Review` need
+  mirror, like any other command: approving a deployment acts on GitHub
+  as the main's user. A desktop assistant shows the rows with the buttons
+  disabled and "Answer it on the main".
+- **The brain.** Maya adds and ticks off items by voice and in Chat with
+  the actions `todo_add`, `todo_done` and `todo_list` (`core/src/brain/`).
+  A title written by an agent is data from outside, like another
+  machine's answer: a turn whose notes or `todo_list` answer show such a
+  title (an item an agent made, or any item on an assistant, whose list is
+  the main's) is a restricted turn (`core/src/brain/notes.rs`), and titles
+  show quoted, on one line.
+- **The banner.** The main raises "an agent added an item" under the same
+  switches as the session banners (quiet, Focus, mute); an assistant
+  raises none, and the phone raises its own on `Down::Work`.
+
 ## Windows
 
 Requirements: Rust (rustup, the MSVC toolchain), the Visual Studio C++
