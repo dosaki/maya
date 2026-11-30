@@ -33,7 +33,8 @@
       "icons/icon.ico"
     ],
     "externalBin": [
-      "binaries/maya-ear"
+      "binaries/maya-ear",
+      "binaries/maya-hook"
     ],
     "macOS": {
       "frameworks": [
