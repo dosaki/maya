@@ -444,10 +444,12 @@ export async function openResume(): Promise<void> {
 
 /**
  * The dialog opened at one session: its machine (when connected; else this
- * one), its folder and its agent, with its row marked, one click from
- * resuming it. My Work's Open session for a session that has ended.
+ * one), the project folder its `cwd` lies in and its agent, with its row
+ * marked, one click from resuming it. My Work's Open session for a session
+ * that has ended. A `cwd` outside every project folder opens the dialog
+ * with no folder chosen.
  */
-export async function openResumeAt(at: { machine: string | null; dir: string; agent: Harness; session: string }): Promise<void> {
+export async function openResumeAt(at: { machine: string | null; cwd: string; agent: Harness; session: string }): Promise<void> {
   const listing = begin();
   const me = current;
   if (!me) return;
@@ -457,8 +459,11 @@ export async function openResumeAt(at: { machine: string | null; dir: string; ag
   me.model.machines = machines;
   const machine = at.machine && machines.some((m) => m.value === at.machine) ? at.machine : (machines[0]?.value ?? "");
   me.model.machine = machine;
-  me.model.dir = at.dir;
-  me.model.loading = true;
+  // The backend names folders by their name in the projects directory, never by a path.
+  const folder = await invoke<string | null>("project_folder_of", { cwd: at.cwd, machine }).catch(() => null);
+  if (current !== me) return;
+  me.model.dir = folder;
+  me.model.loading = folder !== null;
   paint();
   void invoke<string[]>("list_project_dirs", { machine }).then(
     (dirs) => {

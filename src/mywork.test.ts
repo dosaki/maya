@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
-import { makeClickGuard } from "./clickguard";
+import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
 import { TICK_HINT } from "./mywork-model";
 import { renderMyWork, type MyWorkDeps } from "./mywork";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
@@ -263,6 +263,34 @@ describe("renderMyWork", () => {
     renderMyWork(root, view({ deployments: [run(9)] }), [], NOW, d);
     d.cards.guard.markPaint(Date.now());
     row("9").querySelector<HTMLButtonElement>("[aria-label=Approve]")!.click();
+    expect(d.invoke).not.toHaveBeenCalled();
+  });
+
+  it("a repaint that slides another row's Approve under the pointer drops the click", async () => {
+    const d = deps();
+    const older = { ...run(9), since: new Date(NOW - 3 * H).toISOString() };
+    const newer = { ...run(10), since: new Date(NOW - H).toISOString() };
+    renderMyWork(root, view({ deployments: [older] }), [], NOW, d);
+    // The pointer rests on the first row's Approve, wherever that row is.
+    const under = () => root.querySelector(".todo__row--deployment [aria-label=Approve]");
+    const approve = (key: string) => row(key).querySelector("[aria-label=Approve]");
+    expect(targetKey(under())).toBe("9:todo-approve");
+    renderMyWork(root, view({ deployments: [older, newer] }), [], NOW, d);
+    expect(targetKey(approve("10"))).not.toBe(targetKey(approve("9")));
+
+    // A repaint that leaves the same row under the pointer: the click goes through.
+    expect(targetKey(under())).toBe("10:todo-approve");
+    paintUnder(d.cards.guard, { x: 1, y: 1 }, () => renderMyWork(root, view({ deployments: [older, newer] }), [], NOW, d), () => under());
+    (under() as HTMLButtonElement).click();
+    expect(d.invoke).toHaveBeenCalledWith("work_deployment", expect.objectContaining({ runId: 10 }));
+    d.invoke.mockClear();
+    await flush();
+
+    // A newer run arrives on top: run 11's Approve slides under the pointer, and the click is dropped.
+    const newest = { ...run(11), since: new Date(NOW - 60_000).toISOString() };
+    paintUnder(d.cards.guard, { x: 1, y: 1 }, () => renderMyWork(root, view({ deployments: [older, newer, newest] }), [], NOW, d), () => under());
+    expect(targetKey(under())).toBe("11:todo-approve");
+    (under() as HTMLButtonElement).click();
     expect(d.invoke).not.toHaveBeenCalled();
   });
 

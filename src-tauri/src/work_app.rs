@@ -723,12 +723,20 @@ pub(crate) fn work_state(app: AppHandle) -> WorkView {
     refresh(&app)
 }
 
-/// Adds an item the user typed; with `dir`, its folder on this machine.
+/// A folder picked in the add row (a name in the projects directory) as
+/// the absolute path an agent's item carries, so `Source.dir` is always one.
+fn add_dir(store: &maya_core::store::Store, dir: Option<String>) -> Result<Option<String>, String> {
+    given(dir).map(|d| maya_core::actions::project_path(store, &d).map(|p| p.to_string_lossy().into_owned())).transpose()
+}
+
+/// Adds an item the user typed; with `dir`, a folder of this machine's projects directory.
 #[tauri::command(async)]
 pub(crate) fn work_add(app: AppHandle, title: String, detail: Option<String>, link: Option<String>, dir: Option<String>) -> Result<Option<ActionItem>, String> {
     let (detail, link) = (given(detail), given(link));
     action::validate(&title, detail.as_deref(), link.as_deref())?;
-    let source = given(dir).map(|dir| Source { machine: this_name(&app.state::<AppState>()), dir, harness: Harness::Other, session: None, label: None });
+    let state = app.state::<AppState>();
+    let dir = add_dir(&state.store.lock().unwrap(), dir)?;
+    let source = dir.map(|dir| Source { machine: this_name(&state), dir, harness: Harness::Other, session: None, label: None });
     submit(&app, by_you(OpKind::Add { title, detail, link, source }))
 }
 
@@ -793,6 +801,20 @@ mod tests {
 
     fn numbers(prs: &[ReviewPr]) -> Vec<u64> {
         prs.iter().map(|p| p.number).collect()
+    }
+
+    #[test]
+    fn a_picked_folder_becomes_its_absolute_path() {
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join("projects");
+        std::fs::create_dir_all(projects.join("maya")).unwrap();
+        let mut store = maya_core::store::Store::new(t.path().join("claude"));
+        store.config.projects_dir = Some(projects.to_string_lossy().into_owned());
+        assert_eq!(add_dir(&store, Some("maya".into())).unwrap(), Some(projects.join("maya").to_string_lossy().into_owned()));
+        assert_eq!(add_dir(&store, None).unwrap(), None);
+        assert_eq!(add_dir(&store, Some("  ".into())).unwrap(), None);
+        assert!(add_dir(&store, Some("not-there".into())).is_err());
+        assert!(add_dir(&store, Some("../etc".into())).is_err());
     }
 
     #[test]

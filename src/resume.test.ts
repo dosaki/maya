@@ -396,29 +396,48 @@ describe("resume flow", () => {
     expect(sessionCalls[0][1]).toEqual({ dir: "maya", machine: "", agent: "codex" });
   });
 
-  it("opens at a given session: its machine, folder and agent, with its row marked", async () => {
+  it("opens at a given session: its machine, its project folder and agent, with its row marked", async () => {
     localStorage.setItem("maya.resume.dir", "eye");
-    invoke.mockImplementation((cmd: string) => {
+    invoke.mockImplementation((cmd: string, args: { dir?: string; cwd?: string; machine?: string }) => {
       if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "l", platform: "macos", connected: true }]);
       if (cmd === "get_config") return Promise.resolve({ agent: null });
       if (cmd === "list_agents") return Promise.resolve({ agents: [{ harness: "claude-code", models: [], efforts: [], modes: [] }, { harness: "codex", models: [], efforts: [], modes: [] }], names: true });
-      if (cmd === "list_project_dirs") return Promise.resolve(["eye"]);
-      if (cmd === "list_resumable_sessions") return Promise.resolve([{ id: "other", title: "O", lastActiveMs: 1, running: false }, { id: "s9", title: "T", lastActiveMs: 1, running: false }]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["eye", "maya"]);
+      // The backend takes a folder name only, as project_path does.
+      if (cmd === "project_folder_of") return Promise.resolve(args.cwd === "/w/maya/sub" ? "maya" : null);
+      if (cmd === "list_resumable_sessions") {
+        if (args.dir?.includes("/")) return Promise.reject("That folder is not in the projects directory.");
+        return Promise.resolve([{ id: "other", title: "O", lastActiveMs: 1, running: false }, { id: "s9", title: "T", lastActiveMs: 1, running: false }]);
+      }
       return Promise.reject(new Error("unexpected " + cmd));
     });
-    await openResumeAt({ machine: "laptop", dir: "/w/maya", agent: "codex", session: "s9" });
+    await openResumeAt({ machine: "laptop", cwd: "/w/maya/sub", agent: "codex", session: "s9" });
     await flush();
+    expect(invoke).toHaveBeenCalledWith("project_folder_of", { cwd: "/w/maya/sub", machine: "laptop" });
     const calls = invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions");
-    expect(calls.map((c) => c[1])).toEqual([{ dir: "/w/maya", machine: "laptop", agent: "codex" }]);
+    expect(calls.map((c) => c[1])).toEqual([{ dir: "maya", machine: "laptop", agent: "codex" }]);
+    expect(document.querySelector(".modal__status--error")).toBeNull();
     expect(document.querySelector<HTMLSelectElement>("select[name=machine]")!.value).toBe("laptop");
-    expect(document.querySelector<HTMLSelectElement>("select[name=dir]")!.value).toBe("/w/maya");
+    expect(document.querySelector<HTMLSelectElement>("select[name=dir]")!.value).toBe("maya");
     expect(document.querySelector<HTMLSelectElement>("select[name=agent]")!.value).toBe("codex");
     expect([...document.querySelectorAll<HTMLElement>(".resume__row--focus")].map((r) => r.dataset.id)).toEqual(["s9"]);
     closeResume();
-    // A machine that is not connected (or this one, by its name) is this Mac.
+
+    // A machine that is not connected (or this one, by its name) is this Mac; the remembered folder stays a folder name.
     invoke.mockClear();
-    await openResumeAt({ machine: "my-mac", dir: "/w/maya", agent: "claude-code", session: "s9" });
+    await openResumeAt({ machine: "my-mac", cwd: "/w/maya/sub", agent: "claude-code", session: "s9" });
     await flush();
-    expect(invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions").map((c) => c[1])).toEqual([{ dir: "/w/maya", machine: "", agent: "claude-code" }]);
+    expect(invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions").map((c) => c[1])).toEqual([{ dir: "maya", machine: "", agent: "claude-code" }]);
+    expect(localStorage.getItem("maya.resume.dir")).toBe("maya");
+    closeResume();
+
+    // A session outside every project folder: the dialog opens with no folder, and remembers none.
+    invoke.mockClear();
+    await openResumeAt({ machine: null, cwd: "/tmp/scratch", agent: "claude-code", session: "s9" });
+    await flush();
+    expect(invoke.mock.calls.filter((c) => c[0] === "list_resumable_sessions")).toEqual([]);
+    expect(document.querySelector<HTMLSelectElement>("select[name=dir]")!.value).toBe("");
+    expect(document.querySelector(".modal__status--error")).toBeNull();
+    expect(localStorage.getItem("maya.resume.dir")).toBe("maya");
   });
 });

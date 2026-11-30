@@ -1690,6 +1690,17 @@ fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, sess
     resumed.map(|()| native_term)
 }
 
+/// The projects folder a session's `cwd` lies in, as the Resume dialog
+/// names it; None when it lies in none, or on another machine (only folder
+/// names come from there, not where they are).
+#[tauri::command(async)]
+fn project_folder_of(state: TauriState<AppState>, cwd: String, machine: Option<String>) -> Option<String> {
+    if !is_local(&machine) {
+        return None;
+    }
+    actions::project_folder(&state.store.lock().unwrap(), &cwd)
+}
+
 #[tauri::command(async)]
 fn list_project_dirs(state: TauriState<AppState>, machine: Option<String>) -> Result<Vec<String>, String> {
     if !is_local(&machine) {
@@ -2177,6 +2188,7 @@ pub fn run() {
             open_review_pr,
             review_pr,
             list_project_dirs,
+            project_folder_of,
             list_resumable_sessions,
             resume_session,
             remembered_app::remembered_sessions,

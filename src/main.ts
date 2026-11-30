@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { cardActionFor } from "./actions";
 import { answerGuard, stopGuard } from "./answer";
 import { boardCards, countable, renderBoard, swapBoard, wireCards } from "./board";
-import { makeClickGuard } from "./clickguard";
+import { makeClickGuard, paintUnder } from "./clickguard";
 import { openModal, openTermViewer, refreshModal, setProgress } from "./modal";
 import { bannerCard, endedText, localNativeCard, openStarted, setNativeOpener } from "./nativeopen";
 import { closeNewSession, openNewSession } from "./newsession";
@@ -210,15 +210,6 @@ async function startReview(pr: { forge: GitProvider; repo: string; number: numbe
   openStarted(r.nativeTerm, r.dir);
 }
 
-/** Which card and button sit under the pointer, as a comparable key. */
-function targetUnderPointer(at: { x: number; y: number } | null = pointer): string {
-  if (!at) return "";
-  const el = document.elementFromPoint(at.x, at.y);
-  const card = el?.closest<HTMLElement>(".card");
-  const action = el?.closest<HTMLElement>("[data-action]");
-  return `${card?.dataset.sessionId ?? ""}:${action?.dataset.action ?? ""}`;
-}
-
 function paint(): void {
   paintMyWork();
   if (!guard.canPaint(Date.now())) {
@@ -229,13 +220,11 @@ function paint(): void {
   }
   const host = document.getElementById("board");
   if (!host) return;
-  const before = targetUnderPointer();
   const query = search?.query() ?? "";
   const shown = filterCards(boardCards(cards, debugMode), query);
-  swapBoard(host, renderBoard(shown, Date.now(), (c) => progress.next(c), query.trim() ? "No matches" : undefined));
+  paintUnder(guard, pointer, () => swapBoard(host, renderBoard(shown, Date.now(), (c) => progress.next(c), query.trim() ? "No matches" : undefined)));
   const counted = countable(cards);
   search?.setCount(countable(shown).length, counted.length);
-  guard.markPaint(Date.now(), { movedUnderPointer: targetUnderPointer() !== before });
   // Option buttons rendered inside the open delay: repaint once it has elapsed.
   const delay = nextEnableDelay(cards, Date.now());
   if (enableTimer) clearTimeout(enableTimer);
@@ -273,7 +262,7 @@ function openWorkSession(t: OpenTarget): void {
   }
   // A closed session has no window to show; Resume, opened at its folder, brings it back.
   closeNewSession();
-  void openResumeAt({ machine: t.machine, dir: t.dir, agent: t.harness, session: t.session });
+  void openResumeAt({ machine: t.machine, cwd: t.dir, agent: t.harness, session: t.session });
 }
 
 const myWorkDeps: MyWorkDeps = {
@@ -295,9 +284,7 @@ function paintMyWork(): void {
     if (!workRetry) workRetry = setTimeout(() => { workRetry = undefined; paintMyWork(); }, 200);
     return;
   }
-  const before = targetUnderPointer(workPointer);
-  renderMyWork(host, work, boardCards(cards, debugMode), Date.now(), myWorkDeps);
-  workGuard.markPaint(Date.now(), { movedUnderPointer: targetUnderPointer(workPointer) !== before });
+  paintUnder(workGuard, workPointer, () => renderMyWork(host, work, boardCards(cards, debugMode), Date.now(), myWorkDeps));
 }
 
 /**
