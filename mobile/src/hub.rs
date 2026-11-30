@@ -20,7 +20,7 @@ use maya_core::reviews::ReviewPr;
 use maya_core::store::now_ms;
 use maya_core::transcript::{Turn, TurnKind};
 use maya_core::config::GitProvider;
-use maya_core::work::action::{self, agent_label, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, ON_THE_MAIN, WORK_TOO_OLD};
+use maya_core::work::action::{self, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, ON_THE_MAIN, WORK_TOO_OLD};
 use maya_core::work::WorkSnapshot;
 use serde::Serialize;
 use serde_json::Value;
@@ -583,8 +583,9 @@ impl Hub {
         self.show_work();
     }
 
-    /// A notification for each item an agent added, behind the switch and
-    /// spoken as an ask's notification is. Takes `settings` alone.
+    /// A notification for the items agents added (one for several that
+    /// came at once), behind the switch and spoken as an ask's
+    /// notification is. Takes `settings` alone.
     fn announce_work(&self, fresh: &[ActionItem]) {
         if fresh.is_empty() {
             return;
@@ -593,20 +594,17 @@ impl Hub {
             let s = self.settings.lock().unwrap();
             (s.config.notify_on_awaiting, s.config.speak_notifications)
         };
-        for item in fresh {
-            log::line("work", format!("{} added an action item", agent_label(&item.created_by)));
-        }
+        let Some(added) = action::added(fresh) else { return };
+        log::line("work", added.headline());
         if !awaiting {
             return;
         }
         let may_speak = speaks_events(speak_on, || self.silenced.get().is_some_and(|f| f()));
-        for item in fresh {
-            let mut p = alerts::work_post(item);
-            if let (true, Some(v), Some(line)) = (may_speak, self.voice.get(), p.spoken.as_deref()) {
-                p.quiet = v.announce(line);
-            }
-            self.alerts.post(&p);
+        let mut p = alerts::work_post(&added, fresh);
+        if let (true, Some(v), Some(line)) = (may_speak, self.voice.get(), p.spoken.as_deref()) {
+            p.quiet = v.announce(line);
         }
+        self.alerts.post(&p);
     }
 
     /// Sends a change of the list to the main, as the user's.
@@ -1701,8 +1699,22 @@ mod tests {
     }
 
     #[test]
+    fn several_new_items_are_one_notification() {
+        // The hub is held: `notify` only has a weak link to it.
+        let (_hub, posts, _, notify) = work_hub(true);
+        notify.work(snapshot(vec![]));
+        notify.work(snapshot(vec![work_item("a", codex()), work_item("b", codex()), work_item("c", codex())]));
+        let posts = posts.0.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert_eq!(posts[0].title, "3 action items added by your agents");
+        assert_eq!(posts[0].long_body, "item a\nitem b\nitem c");
+        assert_eq!(posts[0].spoken.as_deref(), Some("3 action items added by your agents"));
+        assert!(alerts::is_work_notification(posts[0].id));
+    }
+
+    #[test]
     fn an_agents_item_is_not_announced_with_the_awaiting_switch_off() {
-        let (_, posts, _, notify) = work_hub(false);
+        let (_hub, posts, _, notify) = work_hub(false);
         notify.work(snapshot(vec![]));
         notify.work(snapshot(vec![work_item("new", codex())]));
         assert!(posts.0.lock().unwrap().is_empty());

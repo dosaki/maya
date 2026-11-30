@@ -13,8 +13,16 @@ pub struct Claimed {
     pub path: PathBuf,
 }
 
+/// Where agents' `maya-hook` writes its ops.
 pub fn dir(claude_dir: &Path) -> PathBuf {
     claude_dir.join("maya").join("actions").join("inbox")
+}
+
+/// Where the app queues its own ops (the page's, a hand-over) while the
+/// main is away: apart from the inbox, so what is claimed from there is
+/// always taken as an agent's.
+pub fn outbox_dir(claude_dir: &Path) -> PathBuf {
+    claude_dir.join("maya").join("actions").join("outbox")
 }
 /// A file bigger than this is not an operation.
 const OP_MAX_BYTES: u64 = 256 * 1024;
@@ -48,9 +56,15 @@ fn with_ext(path: &Path, ext: &str) -> PathBuf {
     path.with_extension(ext)
 }
 
-fn check(op: &Op) -> Result<(), String> {
+/// Whether `op` may be applied: an id that can be a file name, the limits
+/// on a title, a detail and a link, and no bigger than an inbox file may be.
+/// The main holds another Maya's ops to it too.
+pub fn check(op: &Op) -> Result<(), String> {
     if !safe_id(&op.id) {
         return Err("the operation id may only hold letters, digits, - and _".into());
+    }
+    if serde_json::to_vec(op).map_or(true, |b| b.len() as u64 > OP_MAX_BYTES) {
+        return Err("the operation is too large".into());
     }
     match &op.kind {
         OpKind::Add { title, detail, link, .. } => validate(title, detail.as_deref(), link.as_deref()),
@@ -277,6 +291,25 @@ mod tests {
         assert!(write_op(t.path(), &add("../x", "T")).is_err());
         assert!(read_result(t.path(), "../x").is_none());
         let _ = Harness::Other;
+    }
+
+    #[test]
+    fn the_outbox_is_beside_the_inbox() {
+        assert!(outbox_dir(Path::new("/c")).ends_with(Path::new("maya").join("actions").join("outbox")));
+        assert_ne!(outbox_dir(Path::new("/c")), dir(Path::new("/c")));
+    }
+
+    #[test]
+    fn an_op_from_another_maya_is_held_to_the_inbox_checks() {
+        assert!(check(&add("ok-1", "T")).is_ok());
+        assert!(check(&add("../x", "T")).unwrap_err().contains("id"));
+        assert!(check(&add("long", &"x".repeat(201))).unwrap_err().contains("title"));
+        let link = Op { kind: OpKind::Add { title: "T".into(), detail: None, link: Some("javascript:alert(1)".into()), source: None }, ..add("l", "T") };
+        assert!(check(&link).unwrap_err().contains("http"));
+        // A source has no limits of its own; the size cap holds it.
+        let source = Source { machine: "m".into(), dir: "d".repeat(300 * 1024), harness: Harness::Other, session: None, label: None };
+        let big = Op { kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: Some(source) }, ..add("big", "T") };
+        assert!(check(&big).unwrap_err().contains("too large"));
     }
 
     #[test]

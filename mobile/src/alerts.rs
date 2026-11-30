@@ -6,7 +6,7 @@ use maya_core::answer::Pick;
 use maya_core::model::{AwaitKind, Card, State};
 use maya_core::net::protocol::CommandKind;
 use maya_core::notify::body_for;
-use maya_core::work::action::{agent_label, ActionItem};
+use maya_core::work::action::{ActionItem, Added};
 use serde::Serialize;
 use std::collections::HashMap;
 
@@ -218,24 +218,34 @@ pub fn is_work_notification(id: i32) -> bool {
     id < 0
 }
 
-/// The notification for an item an agent added: who added it over its
-/// title, its detail pulled down. On the Decisions channel, behind the
-/// switch an ask's notification follows; no buttons.
-pub fn work_post(item: &ActionItem) -> Post {
-    let who = agent_label(&item.created_by);
-    let long_body = match item.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        Some(d) => format!("{}\n\n{d}", item.title),
-        None => item.title.clone(),
+/// The notification for what agents added at once. One item: who added
+/// it over its title, its detail pulled down. Several: how many, their
+/// titles pulled down, under one id so a burst is one notification. On the
+/// Decisions channel, behind the switch an ask's notification follows; no
+/// buttons.
+pub fn work_post(added: &Added, fresh: &[ActionItem]) -> Post {
+    let (id, body, long_body) = match added {
+        Added::One(item) => {
+            let long_body = match item.detail.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+                Some(d) => format!("{}\n\n{d}", item.title),
+                None => item.title.clone(),
+            };
+            (work_notification_id(&item.id), item.title.clone(), long_body)
+        }
+        Added::Several(_) => {
+            let titles: Vec<&str> = fresh.iter().map(|i| i.title.as_str()).collect();
+            (work_notification_id("several"), titles.join("; "), titles.join("\n"))
+        }
     };
     Post {
-        id: work_notification_id(&item.id),
+        id,
         kind: Kind::Decision,
-        title: format!("{who} added an action item"),
-        body: item.title.clone(),
+        title: added.headline(),
+        body,
         long_body: maya_core::state::truncate(&long_body, LONG_BODY_CHARS),
         buttons: vec![],
         session_id: MY_WORK_TAP.into(),
-        spoken: Some(format!("{who} added: {}", item.title)),
+        spoken: Some(added.spoken()),
         quiet: false,
         update: false,
     }

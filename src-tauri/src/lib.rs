@@ -1797,6 +1797,19 @@ fn mcp_copy_binary(claude_dir: &std::path::Path) -> Result<std::path::PathBuf, S
     hook_install::copy_hook_binary(claude_dir, &source)
 }
 
+/// Copies `maya-hook` again at start when Claude Code's or Codex's MCP
+/// entry points at it (the copy is skipped when it is already the same),
+/// so an update's fixes reach the server. A failure is logged; start goes on.
+fn refresh_mcp_hook(claude_dir: &std::path::Path) {
+    let installed = [mcp_install::McpAgent::ClaudeCode, mcp_install::McpAgent::Codex].into_iter().any(|a| mcp_install::status(a).installed);
+    if !installed {
+        return;
+    }
+    if let Err(e) = mcp_copy_binary(claude_dir) {
+        log::line("mcp", format!("could not refresh maya-hook for the MCP server: {e}"));
+    }
+}
+
 /// Installs the MCP server for Claude Code or Codex. For any other agent it
 /// only puts `maya-hook` where its snippet points, so the pasted entry works.
 #[tauri::command(async)]
@@ -2335,9 +2348,12 @@ pub fn run() {
                 poll_deployments(&deployments_handle);
                 std::thread::sleep(Duration::from_secs(120));
             });
-            // The agents' action items, every 5 s; old results hourly.
+            // The agents' action items, every second; old results hourly.
             let work_handle = app.handle().clone();
             std::thread::spawn(move || work_app::poll(&work_handle));
+            // An update's fixes to maya-hook reach the agents' MCP servers.
+            let mcp_claude_dir = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
+            std::thread::spawn(move || refresh_mcp_hook(&mcp_claude_dir));
             // Its own thread: a slow `gh` or Keychain prompt must not hold up the polls.
             let import_handle = app.handle().clone();
             std::thread::spawn(move || {

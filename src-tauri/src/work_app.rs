@@ -21,7 +21,7 @@ use maya_core::net::routing::ROUTE_TIMEOUT;
 use maya_core::notify;
 use maya_core::reviews::{Reason, ReviewMark, ReviewPr};
 use maya_core::store::now_ms;
-use maya_core::work::action::{self, agent_label, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
+use maya_core::work::action::{self, unseen_agent_items, ActionItem, Added, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
 use maya_core::work::inbox::{self, Claimed};
 use maya_core::work::store::{self, Loaded};
 use maya_core::work::{origin, WorkSnapshot};
@@ -33,8 +33,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
-/// How often the inbox is looked at.
-const POLL: Duration = Duration::from_secs(5);
+/// How often the inbox is looked at: well inside the 2 s an agent's
+/// `maya-hook` waits for its answer.
+const POLL: Duration = Duration::from_secs(1);
 /// How often old results are tidied and closed items forgotten.
 const TIDY_EVERY: Duration = Duration::from_secs(3600);
 
@@ -73,11 +74,18 @@ pub struct WorkView {
     pub notice: Option<String>,
 }
 
+/// What the main answers when it cannot read or save its list: the op is
+/// not applied, so it waits to be sent again.
+const CANNOT_READ: &str = "Maya cannot read her action items";
+const CANNOT_SAVE: &str = "Could not save the action items";
+/// What an assistant shows while it has only the list it saved.
+const LAST_LIST: &str = "Not connected to the main Maya; this is the last list it sent.";
+
 /// The main's action items, or an assistant's copy of its main's list.
 pub struct WorkService {
     path: PathBuf,
-    /// The inbox folder, where a joining Maya hands its own items over.
-    inbox: PathBuf,
+    /// The app's own queue, where a joining Maya hands its own items over.
+    outbox: PathBuf,
     file: WorkFile,
     /// Why `actions.json` cannot be read: while set nothing is changed or
     /// saved over it, and the inbox waits.
@@ -107,8 +115,8 @@ impl WorkService {
     pub fn load(claude_dir: &Path, now: u64) -> WorkService {
         let path = store::path(claude_dir);
         let loaded = store::load(&path);
-        let inbox = inbox::dir(claude_dir);
-        let mut w = WorkService { path, inbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new() };
+        let outbox = inbox::outbox_dir(claude_dir);
+        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new() };
         w.take(loaded, now);
         w
     }
@@ -132,7 +140,7 @@ impl WorkService {
                 if self.unreadable.as_deref() != Some(e.as_str()) {
                     log::line("work", format!("cannot read the action items: {e}"));
                 }
-                self.notice = Some(format!("Maya cannot read her action items: {e}"));
+                self.notice = Some(format!("{CANNOT_READ}: {e}"));
                 self.unreadable = Some(e);
             }
         }
@@ -160,23 +168,24 @@ impl WorkService {
     /// Applies `op` and saves the list; on an error nothing changes.
     fn apply(&mut self, op: &Op, now: u64) -> Result<ActionItem, String> {
         if let Some(e) = &self.unreadable {
-            return Err(format!("Maya cannot read her action items: {e}"));
+            return Err(format!("{CANNOT_READ}: {e}"));
         }
         let mut next = self.file.clone();
         let item = action::apply(&mut next, op, now)?;
         // Changed here, it is this Maya's own list.
         next.mirrored = false;
         action::purge(&mut next, now);
-        store::save(&self.path, &next).map_err(|e| format!("Could not save the action items: {e}"))?;
+        store::save(&self.path, &next).map_err(|e| format!("{CANNOT_SAVE}: {e}"))?;
         self.file = next;
         Ok(item)
     }
 
-    /// The open items, oldest first: the main's list on an assistant, else
-    /// this Maya's own.
+    /// The open items, oldest first: the main's list on an assistant (the
+    /// one it saved while the main has sent none), else this Maya's own.
     fn open_items(&self, role: NetworkRole) -> Vec<ActionItem> {
         let items = match (role, &self.from_main) {
             (NetworkRole::Assistant, Some(snap)) => snap.actions.clone(),
+            (NetworkRole::Assistant, None) if self.file.mirrored => self.file.items.clone(),
             (NetworkRole::Assistant, None) => vec![],
             _ => self.file.items.clone(),
         };
@@ -200,7 +209,7 @@ impl WorkService {
     /// Keeps the main's `Down::Work`, and writes its items here as well so
     /// `maya-hook mcp` can list them on this machine. A list of this
     /// Maya's own (it was a main or on its own) is handed over first: each
-    /// open item goes into the inbox as an `Add` with the item's id, for
+    /// open item goes into the outbox as an `Add` with the item's id, for
     /// the poll to send up in order; only then is the main's list taken.
     fn mirror(&mut self, snap: WorkSnapshot) {
         self.seen.extend(snap.actions.iter().map(|i| i.id.clone()));
@@ -210,7 +219,7 @@ impl WorkService {
         }
         let ops = handover_ops(&self.file);
         for op in &ops {
-            if let Err(e) = inbox::write_op(&self.inbox, op) {
+            if let Err(e) = inbox::write_op(&self.outbox, op) {
                 // Kept as its own list, and tried again with the next list.
                 log::line("work", format!("could not hand the action item {} to the main: {e}", op.id));
                 return;
@@ -234,8 +243,17 @@ impl WorkService {
     fn view(&mut self, role: NetworkRole, inputs: &Inputs, now: u64) -> (WorkView, Vec<ActionItem>) {
         let role = Role::from(role);
         if role == Role::Assistant {
-            let snapshot = self.from_main.clone().unwrap_or_default();
-            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice: self.notice.clone() }, vec![]);
+            let (snapshot, notice) = match &self.from_main {
+                Some(snap) => (snap.clone(), self.notice.clone()),
+                // Restarted while the main is away: the list it last sent, saved here.
+                None if self.file.mirrored => {
+                    let saved = WorkSnapshot { actions: action::open_and_recently_done(&self.file, now), recent: self.file.recent.clone(), ..Default::default() };
+                    let notice = if self.main_work { self.notice.clone() } else { self.notice.clone().or_else(|| Some(LAST_LIST.into())) };
+                    (saved, notice)
+                }
+                None => (WorkSnapshot::default(), self.notice.clone()),
+            };
+            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice }, vec![]);
         }
         // A list kept as an assistant is this Maya's own once it is the main.
         if self.file.mirrored && self.unreadable.is_none() {
@@ -303,8 +321,8 @@ fn handover_ops(file: &WorkFile) -> Vec<Op> {
         .collect()
 }
 
-/// Ops wait in the inbox, or are being sent from it: a new one goes behind them.
-fn inbox_busy(dir: &Path) -> bool {
+/// Ops wait in the outbox, or are being sent from it: a new one goes behind them.
+fn queue_busy(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else { return false };
     entries.flatten().any(|e| {
         let name = e.file_name();
@@ -351,7 +369,8 @@ fn build(file: &WorkFile, reviews: &ReviewState, deployments: &DeploymentState, 
     WorkSnapshot {
         actions: action::open_and_recently_done(file, now),
         prs: filter_prs(&reviews.prs),
-        deployments: deployments.runs.clone(),
+        // Only a run waiting for the user's approval is theirs to do.
+        deployments: deployments.runs.iter().filter(|r| matches!(r.wait, RunWait::Approval { .. })).cloned().collect(),
         recent: file.recent.clone(),
         errors: reviews.errors.clone(),
         deployments_checked: deployments_checked(deployments),
@@ -443,10 +462,11 @@ pub(crate) enum Delivery {
     Queued,
 }
 
-/// The errors after which the main may or may not have the op: it is sent
-/// again, and its id keeps the main from applying it twice.
+/// The errors after which the main may or may not have the op, or did not
+/// apply it because it could not read or save its list: it is sent again,
+/// and its id keeps the main from applying it twice.
 fn undelivered(e: &str) -> bool {
-    e == NOT_CONNECTED || e == LOST || e == TIMED_OUT
+    e == NOT_CONNECTED || e == LOST || e == TIMED_OUT || e.starts_with(CANNOT_READ) || e.starts_with(CANNOT_SAVE)
 }
 
 /// Sends `op` up through `ask` (the client's lane) and reads the answer.
@@ -459,16 +479,16 @@ pub(crate) fn deliver(op: &Op, ask: impl FnOnce(Request) -> Result<Option<Value>
     }
 }
 
-/// Runs the claimed ops oldest first: `resolve` fills in where each came
+/// Runs the claimed ops in order: `resolve` fills in where each came
 /// from, `handle` applies it or sends it up. An answered op gets its
-/// result file; one that has to wait goes back to the inbox, and every op
-/// after it with it, so they still go up in order.
-fn run_claimed(dir: &Path, claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut Op), mut handle: impl FnMut(&Op) -> Delivery) {
+/// result file beside it; one that has to wait goes back to its folder,
+/// and every op after it with it, so they still go up in order.
+fn run_claimed(claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut Op), mut handle: impl FnMut(&Op) -> Delivery) {
     let mut queue = claimed.into_iter();
     while let Some(mut c) = queue.next() {
         resolve(&mut c.op);
         match handle(&c.op) {
-            Delivery::Answered(result) => inbox::finish(dir, &c, &result),
+            Delivery::Answered(result) => inbox::finish(c.path.parent().unwrap_or(Path::new(".")), &c, &result),
             Delivery::Queued => {
                 inbox::put_back(&c);
                 for rest in queue.by_ref() {
@@ -477,6 +497,14 @@ fn run_claimed(dir: &Path, claimed: Vec<Claimed>, mut resolve: impl FnMut(&mut O
             }
         }
     }
+}
+
+/// An op from the agents' inbox: any process of the user's may write
+/// there, so what it says of its author is not taken; it is an agent's,
+/// named from its `origin` (`resolve`) when it has one.
+fn from_an_agent(mut c: Claimed) -> Claimed {
+    c.op.by = CreatedBy::Agent { harness: Harness::Other, label: None };
+    c
 }
 
 /// Turns an agent's `origin` into the item's source and its author, from
@@ -500,8 +528,10 @@ fn role_of(state: &AppState) -> NetworkRole {
     state.store.lock().unwrap().config.network.role
 }
 
-fn inbox_dir(state: &AppState) -> PathBuf {
-    inbox::dir(state.store.lock().unwrap().claude_dir())
+/// The agents' inbox and the app's own outbox.
+fn queue_dirs(state: &AppState) -> (PathBuf, PathBuf) {
+    let store = state.store.lock().unwrap();
+    (inbox::dir(store.claude_dir()), inbox::outbox_dir(store.claude_dir()))
 }
 
 static REFRESH: Mutex<()> = Mutex::new(());
@@ -535,21 +565,20 @@ pub fn refresh(app: &AppHandle) -> WorkView {
     view
 }
 
-/// A banner, and a spoken line when voice is on, for each item an agent
-/// added, under the rules a session's banner follows.
+/// A banner, and a spoken line when voice is on, for the items agents
+/// added (one for each, or one for several that came at once), under the
+/// rules a session's banner follows.
 fn announce(app: &AppHandle, fresh: &[ActionItem]) {
-    if fresh.is_empty() {
-        return;
-    }
+    let Some(added) = action::added(fresh) else { return };
     let Some(a) = crate::quiet_rules(app, |c| c.notify_on_awaiting, "action item announcements") else { return };
-    for item in fresh {
-        let who = agent_label(&item.created_by);
-        let project = item.source.as_ref().and_then(|s| Path::new(&s.dir).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        log::line("work", format!("{who} added an action item"));
-        notify::banner(&format!("{who} added an action item"), &project, &item.title, a.banner_sound, notify::BannerClick::MyWork);
-        if a.speak {
-            a.say(format!("{who} added: {}", item.title));
-        }
+    log::line("work", added.headline());
+    let (project, body) = match added {
+        Added::One(item) => (item.source.as_ref().and_then(|s| Path::new(&s.dir).file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), item.title.clone()),
+        Added::Several(_) => (String::new(), String::new()),
+    };
+    notify::banner(&added.headline(), &project, &body, a.banner_sound, notify::BannerClick::MyWork);
+    if a.speak {
+        a.say(added.spoken());
     }
 }
 
@@ -628,25 +657,26 @@ pub fn submit(app: &AppHandle, op: Op) -> Result<Option<ActionItem>, String> {
     if role_of(&state) != NetworkRole::Assistant {
         return apply_here(app, &op).map(Some);
     }
-    let dir = inbox_dir(&state);
+    let (_, outbox) = queue_dirs(&state);
     // Behind the ops already waiting, so it cannot overtake them.
-    let delivery = if inbox_busy(&dir) { Delivery::Queued } else { send_up(app, &op) };
+    let delivery = if queue_busy(&outbox) { Delivery::Queued } else { send_up(app, &op) };
     match delivery {
         Delivery::Answered(result) => result.map(Some),
         Delivery::Queued => {
-            inbox::write_op(&dir, &op)?;
-            log::line("work", "the main is away: the change waits in the inbox");
+            inbox::write_op(&outbox, &op)?;
+            log::line("work", "the main is away: the change waits in the outbox");
             Ok(None)
         }
     }
 }
 
-/// A request from another Maya: an assistant's change to the list. An
-/// assistant keeps no list of its own to change.
+/// A request from another Maya: an assistant's change to the list, held
+/// to the inbox's checks. An assistant keeps no list of its own to change.
 pub(crate) fn serve_action(app: &AppHandle, op: Op) -> Result<Option<Value>, String> {
     if role_of(&app.state::<AppState>()) == NetworkRole::Assistant {
         return Err("This Maya is not the main.".into());
     }
+    inbox::check(&op)?;
     let item = apply_here(app, &op)?;
     serde_json::to_value(item).map(Some).map_err(|e| e.to_string())
 }
@@ -716,9 +746,9 @@ pub(crate) fn from_main(app: &AppHandle, snap: WorkSnapshot) {
     refresh(app);
 }
 
-/// The inbox's thread: every 5 s the agents' ops are applied here or sent
-/// to the main; once an hour old results are tidied and closed items
-/// forgotten.
+/// The queues' thread: every second the app's own ops, then the agents',
+/// are applied here or sent to the main; once an hour old results are
+/// tidied and closed items forgotten.
 pub(crate) fn poll(app: &AppHandle) {
     let mut tidied: Option<Instant> = None;
     loop {
@@ -729,12 +759,13 @@ pub(crate) fn poll(app: &AppHandle) {
 
 fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
     let state = app.state::<AppState>();
-    let (dir, role) = (inbox_dir(&state), role_of(&state));
+    let ((dir, outbox), role) = (queue_dirs(&state), role_of(&state));
     let now = now_ms();
     state.work.lock().unwrap().retry_load(now);
     if tidied.is_none_or(|t| t.elapsed() >= TIDY_EVERY) {
         *tidied = Some(Instant::now());
         inbox::tidy(&dir, SystemTime::now());
+        inbox::tidy(&outbox, SystemTime::now());
         if role != NetworkRole::Assistant {
             state.work.lock().unwrap().purge(now);
         }
@@ -747,14 +778,13 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
     if !ready {
         return;
     }
-    let claimed = inbox::claim(&dir);
+    let claimed = claim_queues(&outbox, &dir);
     if claimed.is_empty() {
         return;
     }
     let machine = this_name(&state);
     let cards = if claimed.iter().any(|c| c.op.origin.is_some()) { crate::local_cards(&mut state.store.lock().unwrap()) } else { vec![] };
     run_claimed(
-        &dir,
         claimed,
         |op| resolve(op, &machine, &cards),
         |op| match role {
@@ -762,6 +792,14 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
             _ => Delivery::Answered(apply_here(app, op)),
         },
     );
+}
+
+/// The app's own ops (the page's while the main was away, a hand-over),
+/// then the agents', each queue oldest first.
+fn claim_queues(outbox: &Path, inbox_dir: &Path) -> Vec<Claimed> {
+    let mut claimed = inbox::claim(outbox);
+    claimed.extend(inbox::claim(inbox_dir).into_iter().map(from_an_agent));
+    claimed
 }
 
 fn by_you(kind: OpKind) -> Op {
@@ -975,7 +1013,7 @@ mod tests {
         let claimed = inbox::claim(dir);
         {
             let mut lane = Some(main_lane(&mut main, true));
-            run_claimed(dir, claimed, |_| {}, |op| deliver(op, lane.take().unwrap()));
+            run_claimed(claimed, |_| {}, |op| deliver(op, lane.take().unwrap()));
         }
         assert!(dir.join("op-1.json").exists(), "back in the queue");
         assert_eq!(inbox::read_result(dir, "op-1"), None);
@@ -985,7 +1023,7 @@ mod tests {
         assert_eq!(claimed[0].op.id, "op-1");
         {
             let mut lane = Some(main_lane(&mut main, false));
-            run_claimed(dir, claimed, |_| {}, |op| deliver(op, lane.take().unwrap()));
+            run_claimed(claimed, |_| {}, |op| deliver(op, lane.take().unwrap()));
         }
         assert_eq!(main.items.len(), 1);
         assert_eq!(main.applied, ["op-1"]);
@@ -1003,7 +1041,7 @@ mod tests {
         std::fs::OpenOptions::new().write(true).open(dir.join("a.json")).unwrap().set_modified(now - std::time::Duration::from_secs(5)).unwrap();
         inbox::write_op(dir, &add("b")).unwrap();
         let mut asked = vec![];
-        run_claimed(dir, inbox::claim(dir), |_| {}, |op| {
+        run_claimed(inbox::claim(dir), |_| {}, |op| {
             asked.push(op.id.clone());
             Delivery::Queued
         });
@@ -1012,10 +1050,10 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_from_the_main_is_final_and_a_lost_link_queues() {
+    fn an_answer_from_the_main_is_final_and_a_lost_link_or_its_unreadable_list_queues() {
         let op = Op { id: "x".into(), at: 1, by: CreatedBy::You, kind: OpKind::Reopen { item: "nope".into() }, origin: None };
         assert!(matches!(deliver(&op, |_| Err("no such action item".into())), Delivery::Answered(Err(e)) if e == "no such action item"));
-        for e in [maya_core::net::client::NOT_CONNECTED, LOST, maya_core::net::client::TIMED_OUT] {
+        for e in [maya_core::net::client::NOT_CONNECTED, LOST, maya_core::net::client::TIMED_OUT, "Maya cannot read her action items: denied", "Could not save the action items: disk full"] {
             assert!(matches!(deliver(&op, |_| Err(e.into())), Delivery::Queued), "{e}");
         }
     }
@@ -1122,15 +1160,17 @@ mod tests {
         assert!(!w.file.mirrored);
         let theirs = own("theirs", "From the main", 5, false);
         w.mirror(WorkSnapshot { actions: vec![theirs.clone()], ..Default::default() });
-        let queued = inbox::claim(&inbox::dir(t.path()));
+        assert!(inbox::claim(&inbox::dir(t.path())).is_empty(), "not in the agents' inbox");
+        let queued = inbox::claim(&inbox::outbox_dir(t.path()));
         assert_eq!(queued.iter().map(|c| c.op.id.as_str()).collect::<Vec<_>>(), ["mine"]);
+        assert_eq!(queued[0].op.by, CreatedBy::You, "the app's own op keeps its author");
         assert!(matches!(&queued[0].op.kind, OpKind::Add { title, .. } if title == "Mine"));
         let again = service(t.path());
         assert!(again.file.mirrored);
         assert_eq!(again.file.items, std::slice::from_ref(&theirs));
         // The next list hands nothing over again.
         w.mirror(WorkSnapshot { actions: vec![theirs], ..Default::default() });
-        assert!(inbox::claim(&inbox::dir(t.path())).is_empty());
+        assert!(inbox::claim(&inbox::outbox_dir(t.path())).is_empty());
         // Promoted to main, the copy is its own list again.
         let inputs = Inputs { reviews: Default::default(), deployments: Default::default(), forges: vec![] };
         let (view, _) = w.view(maya_core::config::NetworkRole::Main, &inputs, 2_000);
@@ -1152,19 +1192,19 @@ mod tests {
     #[test]
     fn a_waiting_or_claimed_op_keeps_a_new_one_behind_it() {
         let t = tempfile::tempdir().unwrap();
-        let dir = t.path().join("inbox");
-        assert!(!inbox_busy(&dir), "no inbox yet");
+        let dir = t.path().join("outbox");
+        assert!(!queue_busy(&dir), "no outbox yet");
         std::fs::create_dir_all(dir.join("rejected")).unwrap();
         for name in ["old.result", "half.json.tmp"] {
             std::fs::write(dir.join(name), "{}").unwrap();
         }
         std::fs::write(dir.join("rejected").join("bad.json"), "{}").unwrap();
-        assert!(!inbox_busy(&dir), "results, temp files and rejected ops do not wait");
+        assert!(!queue_busy(&dir), "results, temp files and rejected ops do not wait");
         std::fs::write(dir.join("a.claimed"), "{}").unwrap();
-        assert!(inbox_busy(&dir), "being sent");
+        assert!(queue_busy(&dir), "being sent");
         std::fs::remove_file(dir.join("a.claimed")).unwrap();
         std::fs::write(dir.join("b.json"), "{}").unwrap();
-        assert!(inbox_busy(&dir), "waiting");
+        assert!(queue_busy(&dir), "waiting");
     }
 
     #[test]
@@ -1197,6 +1237,25 @@ mod tests {
     }
 
     #[test]
+    fn an_inbox_op_is_an_agents_whatever_it_says_and_the_apps_own_go_first() {
+        let t = tempfile::tempdir().unwrap();
+        let (inbox_dir, outbox) = (inbox::dir(t.path()), inbox::outbox_dir(t.path()));
+        let add = |id: &str, by: CreatedBy| Op { id: id.into(), at: 1, by, kind: OpKind::Add { title: id.into(), detail: None, link: None, source: None }, origin: None };
+        // A process of the user's claims to be the user, with no origin.
+        inbox::write_op(&inbox_dir, &add("forged", CreatedBy::You)).unwrap();
+        inbox::write_op(&outbox, &add("page", CreatedBy::You)).unwrap();
+        let claimed = claim_queues(&outbox, &inbox_dir);
+        assert_eq!(claimed.iter().map(|c| c.op.id.as_str()).collect::<Vec<_>>(), ["page", "forged"]);
+        let mut main = WorkFile::default();
+        run_claimed(claimed, |op| resolve(op, "desk", &[]), |op| Delivery::Answered(maya_core::work::action::apply(&mut main, op, 5)));
+        assert_eq!(main.items[0].created_by, CreatedBy::You, "the page's own add");
+        assert_eq!(main.items[1].created_by, CreatedBy::Agent { harness: Harness::Other, label: None });
+        assert!(!main.items[1].title_trusted());
+        // Each answer is beside its op.
+        assert!(inbox::read_result(&outbox, "page").is_some() && inbox::read_result(&inbox_dir, "forged").is_some());
+    }
+
+    #[test]
     fn an_agent_written_title_is_handed_over_as_an_agents_edit() {
         let mut mine = own("m", "Call Sam", 10, false);
         mine.created_by = CreatedBy::You;
@@ -1204,9 +1263,42 @@ mod tests {
         assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["m", "m-title"]);
         let mut main = WorkFile::default();
         for op in &ops {
+            assert!(inbox::check(op).is_ok());
             maya_core::work::action::apply(&mut main, op, 99).unwrap();
         }
         assert_eq!((main.items[0].created_by.clone(), main.items[0].title_by.clone()), (CreatedBy::You, mine.title_by));
         assert!(!main.items[0].title_trusted());
+    }
+
+    #[test]
+    fn an_assistant_away_from_its_main_shows_the_last_list_it_saved() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        let theirs = own("theirs", "From the main", 5, false);
+        w.mirror(WorkSnapshot { actions: vec![theirs.clone()], ..Default::default() });
+        // Restarted while the main cannot be reached.
+        let mut w = service(t.path());
+        let inputs = Inputs { reviews: Default::default(), deployments: Default::default(), forges: vec![] };
+        let (view, _) = w.view(NetworkRole::Assistant, &inputs, 1_000);
+        assert_eq!(view.snapshot.actions, std::slice::from_ref(&theirs));
+        assert_eq!(view.notice.as_deref(), Some(LAST_LIST));
+        assert_eq!(w.open_items(NetworkRole::Assistant), std::slice::from_ref(&theirs));
+        // Back with the main, its list and no notice.
+        w.mirror(WorkSnapshot { actions: vec![], ..Default::default() });
+        let (view, _) = w.view(NetworkRole::Assistant, &inputs, 1_000);
+        assert!(view.snapshot.actions.is_empty() && view.notice.is_none());
+        // A Maya's own list is not the main's: nothing to show.
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        w.file.items = vec![theirs];
+        assert!(w.view(NetworkRole::Assistant, &inputs, 1_000).0.snapshot.actions.is_empty());
+    }
+
+    #[test]
+    fn only_runs_waiting_for_approval_are_to_do() {
+        let blocked = DeploymentRun { wait: RunWait::Blocked { by: None }, ..run(100) };
+        let deployments = crate::DeploymentState { runs: vec![run(99), blocked], fetched_at: Some(1), ..Default::default() };
+        let snap = build(&WorkFile::default(), &Default::default(), &deployments, 1);
+        assert_eq!(snap.deployments.iter().map(|r| r.run_id).collect::<Vec<_>>(), [99]);
     }
 }

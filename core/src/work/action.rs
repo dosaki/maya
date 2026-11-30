@@ -11,6 +11,7 @@ pub const ITEM_TTL_MS: u64 = 7 * 86_400_000;
 pub const DONE_SHOWN_MS: u64 = 86_400_000;
 const TITLE_MAX: usize = 200;
 const DETAIL_MAX: usize = 4096;
+const LINK_MAX: usize = 2048;
 const APPLIED_MAX: usize = 500;
 
 /// Where an item came from: the agent session that added it.
@@ -236,6 +237,9 @@ pub fn validate(title: &str, detail: Option<&str>, link: Option<&str>) -> Result
     if link.is_some_and(|l| !check_link(l)) {
         return Err("the link must be an http or https address".into());
     }
+    if link.is_some_and(|l| l.len() > LINK_MAX) {
+        return Err(format!("the link is over {LINK_MAX} bytes"));
+    }
     Ok(())
 }
 
@@ -353,6 +357,41 @@ pub fn agent_label(by: &CreatedBy) -> String {
     }
 }
 
+/// The agents' new items of one refresh, as one announcement: the item
+/// when one came, else how many, so a burst raises one banner.
+#[derive(Debug, PartialEq)]
+pub enum Added<'a> {
+    One(&'a ActionItem),
+    Several(usize),
+}
+
+impl Added<'_> {
+    /// The banner's title.
+    pub fn headline(&self) -> String {
+        match self {
+            Added::One(item) => format!("{} added an action item", agent_label(&item.created_by)),
+            Added::Several(n) => format!("{n} action items added by your agents"),
+        }
+    }
+
+    /// The spoken line.
+    pub fn spoken(&self) -> String {
+        match self {
+            Added::One(item) => format!("{} added: {}", agent_label(&item.created_by), item.title),
+            Added::Several(_) => self.headline(),
+        }
+    }
+}
+
+/// How to announce `fresh` (from `unseen_agent_items`); none when empty.
+pub fn added(fresh: &[ActionItem]) -> Option<Added<'_>> {
+    match fresh {
+        [] => None,
+        [one] => Some(Added::One(one)),
+        many => Some(Added::Several(many.len())),
+    }
+}
+
 /// The agents' open items in `actions` not seen before, to announce; every
 /// item is seen after.
 pub fn unseen_agent_items(seen: &mut HashSet<String>, actions: &[ActionItem]) -> Vec<ActionItem> {
@@ -392,6 +431,18 @@ mod tests {
         assert_eq!(fresh, ["new"]);
         assert_eq!(seen.len(), 4, "every item is seen after");
         assert!(unseen_agent_items(&mut seen, &items).is_empty(), "once");
+    }
+
+    #[test]
+    fn several_new_items_are_one_announcement() {
+        assert_eq!(added(&[]), None);
+        let one = [by_agent("a", Harness::Codex, Some("coral"))];
+        let a = added(&one).unwrap();
+        assert_eq!((a.headline(), a.spoken()), ("coral added an action item".to_string(), "coral added: a".to_string()));
+        let three = [by_agent("a", Harness::Codex, None), by_agent("b", Harness::Codex, None), by_agent("c", Harness::Other, None)];
+        let a = added(&three).unwrap();
+        assert_eq!(a, Added::Several(3));
+        assert_eq!((a.headline(), a.spoken()), ("3 action items added by your agents".to_string(), "3 action items added by your agents".to_string()));
     }
 
     fn op(id: &str, at: u64, kind: OpKind) -> Op {
@@ -460,6 +511,9 @@ mod tests {
         assert!(validate("t", None, Some("ftp://x")).is_err());
         assert!(validate("t", None, Some("https://coral.example.com")).is_ok());
         assert!(validate("t", None, Some("HTTP://coral.example.com")).is_ok());
+        let long = format!("https://x.io/{}", "a".repeat(2048));
+        assert!(validate("t", None, Some(&long[..2048])).is_ok());
+        assert!(validate("t", None, Some(&long[..2049])).unwrap_err().contains("2048"));
         let mut f = file();
         assert!(apply(&mut f, &add("op1", "  "), 1).is_err());
         assert!(f.items.is_empty() && f.applied.is_empty());
