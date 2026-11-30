@@ -296,13 +296,12 @@ pub fn install_to(claude_dir: &Path) -> Result<(), String> {
     install_with(claude_dir, &source)
 }
 
-/// `install_to` with the hook binary taken from `source`. The copy is
-/// skipped when the installed one is already identical, since Windows
-/// refuses to overwrite a binary a running hook holds open; on Linux the
-/// new one is renamed into place for the same reason and made executable.
-#[cfg(any(windows, target_os = "linux"))]
-pub fn install_with(claude_dir: &Path, source: &Path) -> Result<(), String> {
-    let settings = read_settings(claude_dir, "settings.json")?;
+/// Copies the `maya-hook` binary at `source` to `claude_dir/maya`, and
+/// returns where it now is. The copy is skipped when the installed one is
+/// already identical, since Windows refuses to overwrite a binary a running
+/// hook holds open; on unix the new one is renamed into place for the same
+/// reason and made executable.
+pub fn copy_hook_binary(claude_dir: &Path, source: &Path) -> Result<PathBuf, String> {
     let maya_dir = claude_dir.join("maya");
     std::fs::create_dir_all(&maya_dir).map_err(|e| format!("cannot create {}: {e}", maya_dir.display()))?;
     let bytes = std::fs::read(source).map_err(|e| format!("cannot read {}: {e}", source.display()))?;
@@ -327,6 +326,17 @@ pub fn install_with(claude_dir: &Path, source: &Path) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("cannot make {HOOK_EXE} executable: {e}"))?;
     }
+    Ok(target)
+}
+
+/// `install_to` with the hook binary taken from `source`. The copy is
+/// skipped when the installed one is already identical, since Windows
+/// refuses to overwrite a binary a running hook holds open; on Linux the
+/// new one is renamed into place for the same reason and made executable.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn install_with(claude_dir: &Path, source: &Path) -> Result<(), String> {
+    let settings = read_settings(claude_dir, "settings.json")?;
+    copy_hook_binary(claude_dir, source)?;
     let command = format!("\"$HOME/{HOOK_MARKER}\"");
     write_settings_with_backup(claude_dir, "settings.json", &install(settings, &command))
 }
@@ -343,6 +353,25 @@ pub fn status(claude_dir: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_hook_binary_puts_it_in_the_maya_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src-hook");
+        std::fs::write(&src, b"binary").unwrap();
+        let claude = d.path().join(".claude");
+        let at = copy_hook_binary(&claude, &src).unwrap();
+        assert_eq!(at, claude.join("maya").join(HOOK_EXE));
+        assert_eq!(std::fs::read(&at).unwrap(), b"binary");
+        std::fs::write(&src, b"newer").unwrap();
+        copy_hook_binary(&claude, &src).unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), b"newer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&at).unwrap().permissions().mode() & 0o111, 0o111);
+        }
+    }
     use serde_json::json;
 
     /// This platform's hook command, as `install_to` writes it.

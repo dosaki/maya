@@ -20,6 +20,7 @@ pub mod forge;
 pub mod grok;
 pub mod kiro;
 pub mod hook_install;
+pub mod mcp_install;
 pub mod inbox;
 pub mod interpreter;
 pub mod launch;

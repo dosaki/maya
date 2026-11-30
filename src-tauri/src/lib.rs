@@ -1,4 +1,4 @@
-pub use maya_core::{actions, answer, antigravity, attachments, codex, config, context, deployments, events, foreign, grok, hook_install, inbox, interpreter, kiro, launch, log, model, net, notify, opencode, pr, registry, resume, reviews, state, store, terminal, transcript, tty, wake, watcher};
+pub use maya_core::{actions, answer, antigravity, attachments, codex, config, context, deployments, events, foreign, grok, hook_install, inbox, interpreter, kiro, launch, log, mcp_install, model, net, notify, opencode, pr, registry, resume, reviews, state, store, terminal, transcript, tty, wake, watcher};
 
 pub mod badge;
 #[cfg(target_os = "macos")]
@@ -1684,6 +1684,74 @@ fn start_session(app: AppHandle, state: TauriState<AppState>, dir: Option<String
     started.map(|result| Started { result, native_term })
 }
 
+/// One row of Settings → Sessions → Maya tools (MCP): an agent Maya edits
+/// (`snippet` is None) or one the user pastes a snippet into.
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpRow {
+    agent: String,
+    installed: bool,
+    /// The agent's settings file, as the user would write the path.
+    file: String,
+    error: Option<String>,
+    snippet: Option<String>,
+}
+
+fn mcp_home() -> Result<std::path::PathBuf, String> {
+    dirs::home_dir().ok_or_else(|| "cannot find your home folder".to_string())
+}
+
+/// `maya-hook` as an agent runs it: the copy in the Claude folder.
+fn mcp_command(claude_dir: &std::path::Path) -> std::path::PathBuf {
+    claude_dir.join("maya").join(hook_install::HOOK_EXE)
+}
+
+#[tauri::command(async)]
+fn mcp_status(state: TauriState<AppState>) -> Result<Vec<McpRow>, String> {
+    let home = mcp_home()?;
+    let command = mcp_command(state.store.lock().unwrap().claude_dir());
+    let mut rows: Vec<McpRow> = [("claude-code", mcp_install::McpAgent::ClaudeCode), ("codex", mcp_install::McpAgent::Codex)]
+        .into_iter()
+        .map(|(name, agent)| {
+            let s = mcp_install::status(agent, &home);
+            McpRow { agent: name.into(), installed: s.installed, file: s.file.display().to_string(), error: s.error, snippet: None }
+        })
+        .collect();
+    for agent in mcp_install::OtherAgent::ALL {
+        let (file, snippet) = mcp_install::snippet(agent, &command);
+        rows.push(McpRow { agent: agent.name().into(), installed: false, file, error: None, snippet: Some(snippet) });
+    }
+    Ok(rows)
+}
+
+/// Copies `maya-hook` into the Claude folder, where every agent's server
+/// entry points, and returns where it is.
+fn mcp_copy_binary(claude_dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find Maya's own folder: {e}"))?;
+    let dir = exe.parent().ok_or("cannot find Maya's own folder")?;
+    let source = hook_install::hook_source_in(dir).ok_or("Maya's hook binary (maya-hook) is not next to the app")?;
+    hook_install::copy_hook_binary(claude_dir, &source)
+}
+
+/// Installs the MCP server for Claude Code or Codex. For any other agent it
+/// only puts `maya-hook` where its snippet points, so the pasted entry works.
+#[tauri::command(async)]
+fn mcp_install(state: TauriState<AppState>, agent: String) -> Result<(), String> {
+    let claude_dir = state.store.lock().unwrap().claude_dir().to_path_buf();
+    let command = mcp_copy_binary(&claude_dir)?;
+    match mcp_install::McpAgent::from_name(&agent) {
+        Some(a) => mcp_install::install(a, &mcp_home()?, &command),
+        None if mcp_install::OtherAgent::from_name(&agent).is_some() => Ok(()),
+        None => Err(format!("unknown agent {agent}")),
+    }
+}
+
+#[tauri::command(async)]
+fn mcp_remove(agent: String) -> Result<(), String> {
+    let a = mcp_install::McpAgent::from_name(&agent).ok_or_else(|| format!("unknown agent {agent}"))?;
+    mcp_install::remove(a, &mcp_home()?)
+}
+
 #[tauri::command(async)]
 fn codex_hook_status() -> Result<bool, String> {
     maya_core::codex_hooks::status(&maya_core::codex_hooks::dir())
@@ -2062,6 +2130,9 @@ pub fn run() {
             session_commands,
             codex_hook_status,
             install_codex_hook,
+            mcp_status,
+            mcp_install,
+            mcp_remove,
             remove_codex_hook,
             hook_status,
             install_hook,

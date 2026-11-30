@@ -183,6 +183,41 @@ describe("renderSettings", () => {
     expect(labels(true, true)).toEqual(["Remove Claude hook", "Remove Codex hook"]);
   });
 
+  it("lists Maya's MCP tools: Claude Code and Codex with install or remove, the others with Copy", () => {
+    const rows = [
+      { agent: "claude-code", installed: false, file: "/h/.claude.json", error: null, snippet: null },
+      { agent: "codex", installed: true, file: "/h/.codex/config.toml", error: null, snippet: null },
+      ...["kiro", "opencode", "grok", "antigravity"].map((agent) => ({ agent, installed: false, file: `~/.${agent}/mcp`, error: null, snippet: `snippet for ${agent}` })),
+    ];
+    const h = { ...handlers(), onMcpInstall: vi.fn(), onMcpRemove: vi.fn(), onMcpCopy: vi.fn() };
+    const el = renderSettings({ ...voiceBase, mcp: rows }, h);
+    const text = el.textContent ?? "";
+    expect(text).toContain("Maya tools (MCP)");
+    expect(text).toContain("Lets your agents add things to My Work for you to do, and list, edit, tick off or delete them.");
+    expect(text).toContain("Takes effect in sessions started after the change.");
+    const install = el.querySelector<HTMLButtonElement>("button[data-action=install-mcp-claude-code]")!;
+    expect(install.textContent).toBe("Install");
+    expect(install.getAttribute("aria-label")).toBe("Install Maya tools for Claude Code");
+    install.click();
+    expect(h.onMcpInstall).toHaveBeenCalledWith("claude-code");
+    expect(el.querySelector("button[data-action=install-mcp-codex]")).toBeNull();
+    el.querySelector<HTMLButtonElement>("button[data-action=remove-mcp-codex]")!.click();
+    expect(h.onMcpRemove).toHaveBeenCalledWith("codex");
+    for (const a of ["kiro", "opencode", "grok", "antigravity"]) {
+      const copy = el.querySelector<HTMLButtonElement>(`button[data-action=copy-mcp-${a}]`)!;
+      expect(copy.textContent).toBe("Copy");
+      copy.click();
+      expect(h.onMcpCopy).toHaveBeenLastCalledWith(a, `snippet for ${a}`);
+    }
+    expect(text).toContain("~/.kiro/mcp");
+  });
+
+  it("says what is wrong with an agent's MCP file instead of offering to change it", () => {
+    const rows = [{ agent: "codex", installed: false, file: "/h/.codex/config.toml", error: "config.toml is not valid TOML, refusing to modify it", snippet: null }];
+    const el = renderSettings({ ...voiceBase, mcp: rows }, { ...handlers() });
+    expect(el.textContent).toContain("is not valid TOML");
+  });
+
   it("the status line block offers install, remove or says what blocks it", () => {
     const h = { ...handlers(), onStatuslineInstall: vi.fn(), onStatuslineRemove: vi.fn() };
     const render = (statusline: SettingsModel["statusline"]) => renderSettings({ ...voiceBase, statusline }, h);

@@ -24,6 +24,7 @@ ureq.workspace = true
 if-addrs.workspace = true
 pulldown-cmark.workspace = true
 tempfile = { workspace = true, optional = true }
+toml_edit = "0.25.21"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
