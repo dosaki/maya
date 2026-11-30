@@ -272,8 +272,10 @@ struct Inputs {
 
 /// The ops that hand a Maya's own list to its first main: an `Add` per open
 /// item, oldest first, with the item's id as the op id (the main finds an
-/// item it already has by that id) and the item's author and source. None
-/// for a list that is already a main's copy.
+/// item it already has by that id) and the item's author and source. A
+/// title someone else last wrote follows as an `Edit` by them, so an
+/// agent's words stay an agent's on the main. None for a list that is
+/// already a main's copy.
 fn handover_ops(file: &WorkFile) -> Vec<Op> {
     if file.mirrored {
         return vec![];
@@ -281,12 +283,22 @@ fn handover_ops(file: &WorkFile) -> Vec<Op> {
     let mut open: Vec<&ActionItem> = file.items.iter().filter(|i| i.closed.is_none()).collect();
     open.sort_by_key(|i| i.created_at);
     open.into_iter()
-        .map(|i| Op {
-            id: i.id.clone(),
-            at: i.created_at,
-            by: i.created_by.clone(),
-            kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone() },
-            origin: None,
+        .flat_map(|i| {
+            let add = Op {
+                id: i.id.clone(),
+                at: i.created_at,
+                by: i.created_by.clone(),
+                kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone() },
+                origin: None,
+            };
+            let retitled = (i.title_by != i.created_by).then(|| Op {
+                id: format!("{}-title", i.id),
+                at: i.updated_at,
+                by: i.title_by.clone(),
+                kind: OpKind::Edit { item: i.id.clone(), title: Some(i.title.clone()), detail: None, link: None },
+                origin: None,
+            });
+            std::iter::once(add).chain(retitled)
         })
         .collect()
 }
@@ -1063,7 +1075,7 @@ mod tests {
     fn an_assistant_shows_and_keeps_its_mains_list() {
         let t = tempfile::tempdir().unwrap();
         let mut w = service(t.path());
-        let item = maya_core::work::action::ActionItem { id: "m1".into(), title: "From the main".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, created_at: 1, updated_at: 1, closed: None };
+        let item = maya_core::work::action::ActionItem { id: "m1".into(), title: "From the main".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: CreatedBy::You, created_at: 1, updated_at: 1, closed: None };
         w.mirror(WorkSnapshot { actions: vec![item.clone()], ..Default::default() });
         let inputs = Inputs { reviews: Default::default(), deployments: Default::default(), forges: vec![] };
         let (view, fresh) = w.view(maya_core::config::NetworkRole::Assistant, &inputs, 2_000);
@@ -1079,6 +1091,7 @@ mod tests {
             link: Some("https://coral.example.com/QLG-1".into()),
             source: Some(maya_core::work::action::Source { machine: "laptop".into(), dir: "/work/coral".into(), harness: maya_core::model::Harness::Codex, session: Some("s1".into()), label: Some("coral".into()) }),
             created_by: CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: Some("coral".into()) },
+            title_by: CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: Some("coral".into()) },
             created_at,
             updated_at: created_at,
             closed: closed.then(|| maya_core::work::action::Closed { how: maya_core::work::action::CloseHow::Done, by: CreatedBy::You, at: created_at + 1 }),
@@ -1174,12 +1187,26 @@ mod tests {
     fn open_items_are_the_mains_list_on_an_assistant_and_oldest_first() {
         let t = tempfile::tempdir().unwrap();
         let mut w = service(t.path());
-        let mk = |id: &str, at: u64, closed: bool| ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::You, created_at: at, updated_at: at, closed: closed.then_some(maya_core::work::action::Closed { how: CloseHow::Done, by: CreatedBy::You, at: 9 }) };
+        let mk = |id: &str, at: u64, closed: bool| ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: CreatedBy::You, created_at: at, updated_at: at, closed: closed.then_some(maya_core::work::action::Closed { how: CloseHow::Done, by: CreatedBy::You, at: 9 }) };
         w.file.items = vec![mk("late", 5, false), mk("early", 1, false), mk("gone", 2, true)];
         let ids = |v: Vec<ActionItem>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
         assert_eq!(ids(w.open_items(NetworkRole::Main)), vec!["early", "late"]);
         assert!(w.open_items(NetworkRole::Assistant).is_empty(), "no list from the main yet");
         w.from_main = Some(WorkSnapshot { actions: vec![mk("theirs", 3, false)], ..Default::default() });
         assert_eq!(ids(w.open_items(NetworkRole::Assistant)), vec!["theirs"]);
+    }
+
+    #[test]
+    fn an_agent_written_title_is_handed_over_as_an_agents_edit() {
+        let mut mine = own("m", "Call Sam", 10, false);
+        mine.created_by = CreatedBy::You;
+        let ops = handover_ops(&WorkFile { items: vec![mine.clone()], ..WorkFile::default() });
+        assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["m", "m-title"]);
+        let mut main = WorkFile::default();
+        for op in &ops {
+            maya_core::work::action::apply(&mut main, op, 99).unwrap();
+        }
+        assert_eq!((main.items[0].created_by.clone(), main.items[0].title_by.clone()), (CreatedBy::You, mine.title_by));
+        assert!(!main.items[0].title_trusted());
     }
 }

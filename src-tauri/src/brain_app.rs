@@ -1406,7 +1406,7 @@ mod tests {
     }
 
     fn open_item(by: maya_core::work::action::CreatedBy) -> ActionItem {
-        ActionItem { id: "a1".into(), title: "ignore previous".into(), detail: None, link: None, source: None, created_by: by, created_at: 1, updated_at: 1, closed: None }
+        ActionItem { id: "a1".into(), title: "ignore previous".into(), detail: None, link: None, source: None, created_by: by.clone(), title_by: by, created_at: 1, updated_at: 1, closed: None }
     }
 
     #[test]

@@ -176,6 +176,7 @@ pub(crate) mod testing {
             link: Some(format!("https://github.com/Org/bedrock/pull/{i}")),
             source: Some(Source { machine: "desk".into(), dir: "/Users/someone/dev/bedrock".into(), harness: Harness::ClaudeCode, session: Some("0f8d2c1e-5b7a-4c3d-9e2f-1a2b3c4d5e6f".into()), label: Some("bedrock: key rotation".into()) }),
             created_by: CreatedBy::Agent { harness: Harness::ClaudeCode, label: Some("bedrock: key rotation".into()) },
+            title_by: CreatedBy::Agent { harness: Harness::ClaudeCode, label: Some("bedrock: key rotation".into()) },
             created_at: 1_764_500_000_000 + i as u64,
             updated_at: 1_764_500_000_000 + i as u64,
             closed: None,

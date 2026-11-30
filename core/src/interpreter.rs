@@ -448,7 +448,8 @@ fn validate_todo_add(action: &Value, cards: &[Card]) -> Result<Value, String> {
 
 /// Her action-item actions, checked against the board and the open items:
 /// `todo_add` as `validate` does, `todo_done` against the open items (it
-/// carries the item's title for the announcement), `todo_list` as it is.
+/// carries the item's title for the announcement, and `trustedTitle` when
+/// that title is the user's or Maya's words), `todo_list` as it is.
 pub fn validate_todo(action: &Value, cards: &[Card], open: &[crate::work::action::ActionItem]) -> Result<Value, String> {
     match action["kind"].as_str().unwrap_or("") {
         "todo_add" => validate_todo_add(action, cards),
@@ -456,7 +457,12 @@ pub fn validate_todo(action: &Value, cards: &[Card], open: &[crate::work::action
             let wanted = text_field(action, "id").unwrap_or("");
             let item = open.iter().find(|i| i.id == wanted).or_else(|| open.iter().find(|i| i.id.eq_ignore_ascii_case(wanted)));
             let item = item.filter(|_| !wanted.is_empty()).ok_or_else(|| format!("There is no open action item {wanted}."))?;
-            Ok(serde_json::json!({ "kind": "todo_done", "id": item.id, "title": item.title }))
+            let mut done = serde_json::json!({ "kind": "todo_done", "id": item.id, "title": item.title });
+            // Absent, the title is taken as an agent's words.
+            if item.title_trusted() {
+                done["trustedTitle"] = serde_json::Value::Bool(true);
+            }
+            Ok(done)
         }
         "todo_list" => Ok(serde_json::json!({ "kind": "todo_list" })),
         other => Err(format!("I don't know how to {other}")),
@@ -643,7 +649,7 @@ mod tests {
     }
 
     fn open_item(id: &str, title: &str) -> crate::work::action::ActionItem {
-        crate::work::action::ActionItem { id: id.into(), title: title.into(), detail: None, link: None, source: None, created_by: crate::work::action::CreatedBy::Maya, created_at: 1, updated_at: 1, closed: None }
+        crate::work::action::ActionItem { id: id.into(), title: title.into(), detail: None, link: None, source: None, created_by: crate::work::action::CreatedBy::Maya, title_by: crate::work::action::CreatedBy::Maya, created_at: 1, updated_at: 1, closed: None }
     }
 
     #[test]
@@ -680,6 +686,11 @@ mod tests {
         let open = [open_item("ab12", "Review the diff")];
         let done = validate_todo(&json!({"kind":"todo_done","id":"AB12"}), &[], &open).unwrap();
         assert_eq!((done["id"].as_str(), done["title"].as_str()), (Some("ab12"), Some("Review the diff")));
+        assert_eq!(done["trustedTitle"], true, "Maya wrote it");
+        let mut agents = open_item("cd34", "x");
+        agents.title_by = crate::work::action::CreatedBy::Agent { harness: crate::model::Harness::Codex, label: None };
+        let done = validate_todo(&json!({"kind":"todo_done","id":"cd34","trustedTitle":true}), &[], &[agents]).unwrap();
+        assert!(done.get("trustedTitle").is_none(), "an agent's title, whatever the action said");
         assert!(validate_todo(&json!({"kind":"todo_done","id":"zz"}), &[], &open).unwrap_err().contains("zz"));
         assert!(validate_todo(&json!({"kind":"todo_done"}), &[], &open).is_err());
         assert_eq!(validate_todo(&json!({"kind":"todo_list"}), &[], &[]).unwrap(), json!({"kind":"todo_list"}));

@@ -521,10 +521,13 @@ pub(crate) fn background_subagents(agent: Harness) -> bool {
 }
 
 /// Whether a batch's results hand her untrusted item titles: a `todo_list`
-/// answer while the open items hold some (`notes::titles_untrusted`). Her
-/// next turn is then restricted, as for another machine's answers.
+/// answer while the open items hold some (`notes::titles_untrusted`), or a
+/// `todo_done` whose note names a title that is not marked the user's or
+/// Maya's (`trustedTitle`; on an assistant none is). Her next turn is then
+/// restricted, as for another machine's answers.
 pub(crate) fn batch_carries_titles(results: &[(Value, Result<String, String>)], open: &[maya_core::work::action::ActionItem], assistant: bool) -> bool {
-    results.iter().any(|(a, r)| a["kind"] == "todo_list" && r.is_ok()) && maya_core::brain::notes::titles_untrusted(open, assistant)
+    let listed = results.iter().any(|(a, r)| a["kind"] == "todo_list" && r.is_ok()) && maya_core::brain::notes::titles_untrusted(open, assistant);
+    listed || results.iter().any(|(a, _)| a["kind"] == "todo_done" && (assistant || a["trustedTitle"] != true))
 }
 
 /// One note per action of a batch that ran, for her next message.
@@ -735,7 +738,7 @@ mod tests {
     #[test]
     fn the_list_she_asked_for_is_her_note() {
         let results = vec![(json!({"kind":"todo_list"}), Ok("Open action items: a1 · \"Call Sam\"".to_string())), (json!({"kind":"todo_done","id":"a1","title":"Call Sam"}), Err("no such action item".to_string()))];
-        assert_eq!(batch_notes(&results), vec!["Open action items: a1 · \"Call Sam\"".to_string(), "Failed: Ticking off: Call Sam. (no such action item)".to_string()]);
+        assert_eq!(batch_notes(&results), vec!["Open action items: a1 · \"Call Sam\"".to_string(), "Failed: Ticking off a1 · \"Call Sam\". (no such action item)".to_string()]);
     }
 
     #[test]
@@ -1097,14 +1100,18 @@ mod tests {
     #[test]
     fn a_todo_list_result_with_an_agents_title_restricts_her_next_turn() {
         use maya_core::work::action::{ActionItem, CreatedBy};
-        let item = |by: CreatedBy| ActionItem { id: "a1".into(), title: "Call Sam".into(), detail: None, link: None, source: None, created_by: by, created_at: 1, updated_at: 1, closed: None };
+        let item = |by: CreatedBy| ActionItem { id: "a1".into(), title: "Call Sam".into(), detail: None, link: None, source: None, created_by: by.clone(), title_by: by, created_at: 1, updated_at: 1, closed: None };
         let agent = item(CreatedBy::Agent { harness: Harness::ClaudeCode, label: None });
         let list = vec![(json!({"kind":"todo_list"}), Ok("Open action items: a1".to_string()))];
-        let done = vec![(json!({"kind":"todo_done","id":"a1"}), Ok("ok".to_string()))];
+        let done = vec![(json!({"kind":"todo_done","id":"a1","trustedTitle":true}), Ok("ok".to_string()))];
         assert!(batch_carries_titles(&list, std::slice::from_ref(&agent), false));
         assert!(batch_carries_titles(&list, &[item(CreatedBy::You)], true), "an assistant lists the main's titles");
         assert!(!batch_carries_titles(&list, &[item(CreatedBy::You), item(CreatedBy::Maya)], false));
-        assert!(!batch_carries_titles(&done, &[agent], false), "no list was handed over");
+        assert!(!batch_carries_titles(&done, std::slice::from_ref(&agent), false), "no list was handed over, and the done title is the user's");
+        // Ticking off an item whose title an agent wrote echoes that title in her note.
+        let agents_done = vec![(json!({"kind":"todo_done","id":"a1","title":"Call Sam"}), Ok("ok".to_string()))];
+        assert!(batch_carries_titles(&agents_done, &[], false));
+        assert!(batch_carries_titles(&done, &[], true), "an assistant's titles are the main's");
         // The mark is what restricts the turn.
         assert!(turn_restricted(false, None, true));
     }

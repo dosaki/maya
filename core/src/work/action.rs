@@ -62,7 +62,7 @@ pub struct Closed {
 
 /// One thing to do.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "StoredItem")]
 pub struct ActionItem {
     pub id: String,
     pub title: String,
@@ -73,10 +73,49 @@ pub struct ActionItem {
     #[serde(default)]
     pub source: Option<Source>,
     pub created_by: CreatedBy,
+    /// Who wrote the title as it stands: its author, or whoever last
+    /// changed it. Only a title of the user's or Maya's is her own words.
+    pub title_by: CreatedBy,
     pub created_at: u64,
     pub updated_at: u64,
     #[serde(default)]
     pub closed: Option<Closed>,
+}
+
+impl ActionItem {
+    /// The title is the user's or Maya's words, not an agent's.
+    pub fn title_trusted(&self) -> bool {
+        matches!(self.title_by, CreatedBy::You | CreatedBy::Maya)
+    }
+}
+
+/// An item as written: a file or a main from before `titleBy` reads with
+/// the title its author's.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredItem {
+    id: String,
+    title: String,
+    #[serde(default)]
+    detail: Option<String>,
+    #[serde(default)]
+    link: Option<String>,
+    #[serde(default)]
+    source: Option<Source>,
+    created_by: CreatedBy,
+    #[serde(default)]
+    title_by: Option<CreatedBy>,
+    created_at: u64,
+    updated_at: u64,
+    #[serde(default)]
+    closed: Option<Closed>,
+}
+
+impl From<StoredItem> for ActionItem {
+    fn from(s: StoredItem) -> Self {
+        let title_by = s.title_by.unwrap_or_else(|| s.created_by.clone());
+        ActionItem { id: s.id, title: s.title, detail: s.detail, link: s.link, source: s.source, created_by: s.created_by, title_by, created_at: s.created_at, updated_at: s.updated_at, closed: s.closed }
+    }
 }
 
 /// Where an MCP call came from, for the local Maya to turn into a Source.
@@ -231,6 +270,7 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
                 link: link.clone(),
                 source: source.clone(),
                 created_by: op.by.clone(),
+                title_by: op.by.clone(),
                 created_at: now,
                 updated_at: now,
                 closed: None,
@@ -245,6 +285,11 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
             let new_link = link.as_ref().map_or(current.link.as_deref(), |l| l.as_deref());
             validate(new_title, new_detail, new_link)?;
             let (new_title, new_detail, new_link) = (new_title.trim().to_string(), new_detail.map(String::from), new_link.map(String::from));
+            // A changed title is its editor's words; an agent that only
+            // touches the title, even unchanged, makes it an agent's too.
+            if new_title != current.title || (title.is_some() && matches!(op.by, CreatedBy::Agent { .. })) {
+                current.title_by = op.by.clone();
+            }
             current.title = new_title;
             current.detail = new_detail;
             current.link = new_link;
@@ -321,7 +366,7 @@ mod tests {
     const DAY: u64 = 86_400_000;
 
     fn by_agent(id: &str, harness: Harness, label: Option<&str>) -> ActionItem {
-        ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::Agent { harness, label: label.map(String::from) }, created_at: 1, updated_at: 1, closed: None }
+        ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::Agent { harness, label: label.map(String::from) }, title_by: CreatedBy::Agent { harness, label: label.map(String::from) }, created_at: 1, updated_at: 1, closed: None }
     }
 
     #[test]
@@ -453,6 +498,38 @@ mod tests {
     }
 
     #[test]
+    fn whoever_changes_the_title_is_its_author() {
+        let mut f = file();
+        let id = apply(&mut f, &add("a", "Call Sam"), 1_000).unwrap().id;
+        assert!(f.items[0].title_trusted());
+        let agent = CreatedBy::Agent { harness: Harness::Codex, label: None };
+        // An agent's edit of the detail leaves the title the user's.
+        apply(&mut f, &Op { by: agent.clone(), ..edit("e1", &id, None, Some(Some("why")), None) }, 2_000).unwrap();
+        assert!(f.items[0].title_trusted());
+        // Its edit of the title makes it an agent's, even unchanged.
+        apply(&mut f, &Op { by: agent.clone(), ..edit("e2", &id, Some("Call Sam"), None, None) }, 3_000).unwrap();
+        assert_eq!(f.items[0].title_by, agent);
+        assert!(!f.items[0].title_trusted());
+        // The user's form sends the title as it stands: still the agent's.
+        apply(&mut f, &edit("e3", &id, Some("Call Sam"), None, None), 4_000).unwrap();
+        assert!(!f.items[0].title_trusted());
+        // The user rewriting it makes it theirs again.
+        apply(&mut f, &edit("e4", &id, Some("Call Sam today"), None, None), 5_000).unwrap();
+        assert!(f.items[0].title_trusted());
+    }
+
+    #[test]
+    fn an_item_saved_before_title_by_reads_with_its_authors_title() {
+        let old = r#"{"id":"a","title":"T","createdBy":{"kind":"agent","harness":"codex"},"createdAt":1,"updatedAt":1}"#;
+        let item: ActionItem = serde_json::from_str(old).unwrap();
+        assert_eq!(item.title_by, item.created_by);
+        assert!(!item.title_trusted());
+        let text = serde_json::to_string(&item).unwrap();
+        assert!(text.contains(r#""titleBy":{"kind":"agent""#), "{text}");
+        assert_eq!(serde_json::from_str::<ActionItem>(&text).unwrap(), item);
+    }
+
+    #[test]
     fn last_edit_wins() {
         let mut f = file();
         let id = apply(&mut f, &add("a", "T"), 1_000).unwrap().id;
@@ -469,6 +546,7 @@ mod tests {
             link: None,
             source: None,
             created_by: CreatedBy::You,
+            title_by: CreatedBy::You,
             created_at: 0,
             updated_at: 0,
             closed: Some(Closed { how, by: CreatedBy::You, at }),

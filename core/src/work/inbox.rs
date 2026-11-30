@@ -203,7 +203,7 @@ mod tests {
         v
     }
     fn item(id: &str) -> ActionItem {
-        ActionItem { id: id.into(), title: "T".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, created_at: 1, updated_at: 1, closed: None }
+        ActionItem { id: id.into(), title: "T".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: CreatedBy::You, created_at: 1, updated_at: 1, closed: None }
     }
 
     #[test]

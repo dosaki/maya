@@ -244,6 +244,7 @@ mod tests {
             link: None,
             source: None,
             created_by: CreatedBy::You,
+            title_by: CreatedBy::You,
             created_at: 1,
             updated_at: 1,
             closed,
