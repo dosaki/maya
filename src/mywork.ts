@@ -69,6 +69,9 @@ export interface MyWorkOptions {
   column?: MyWorkColumn;
 }
 
+/** How long the To do list stays held after the pointer leaves it. */
+export const HOLD_MS = 1000;
+
 export const TOO_OLD = "Your main Maya is too old for My Work.";
 export const ON_THE_MAIN = "Answer it on the main";
 /** What a change says when it waits on an assistant for its main. */
@@ -99,13 +102,35 @@ const PAIRS: Record<Pair, { name: string; columns: [CardState, string][] }> = {
   rest: { name: "Idle · Completed", columns: [["idle", "Idle"], ["completed", "Completed"]] },
 };
 
+/**
+ * The To do list held still while the pointer is over it: the rows keep
+ * `order`, and a row that went away is drawn from `last`, greyed.
+ */
+interface Hold {
+  order: string[];
+  /** Each held row as last drawn. */
+  last: Map<string, TodoRow>;
+  /** Ends the hold, once the pointer has left. */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** A row as the list draws it: `gone` when it went away while the list was held. */
+interface Shown {
+  row: TodoRow;
+  gone: boolean;
+}
+
 interface Page {
   view: WorkView | null;
   board: Card[];
   now: number;
   deps: MyWorkDeps;
   opts: MyWorkOptions;
+  /** The live rows, in the list's own order; what a click acts on. */
   rows: TodoRow[];
+  /** The rows as drawn: `rows`, or in the held order while held. */
+  shown: Shown[];
+  hold: Hold | null;
   ui: Ui;
 }
 
@@ -145,7 +170,7 @@ function given(v: string | undefined): string | null {
 export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
   let page = pages.get(root);
   if (!page) {
-    page = { view, board, now, deps, opts, rows: [], ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active" } };
+    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active" } };
     pages.set(root, page);
     wire(root, page);
   }
@@ -159,6 +184,9 @@ function phone(page: Page): boolean {
 
 function paint(root: HTMLElement, page: Page): void {
   page.rows = page.view && !page.view.mainTooOld ? buildTodo(page.view, page.board, page.now) : [];
+  // The phone's other columns take the To do list off screen: nothing to hold.
+  if (phone(page) && (page.opts.column ?? "todo") !== "todo") endHold(page);
+  page.shown = held(page);
   const fresh = el("div", phone(page) ? "mywork mywork--phone" : "mywork");
   const columns: Record<MyWorkColumn, () => HTMLElement> = {
     todo: () => renderTodo(page),
@@ -172,6 +200,50 @@ function paint(root: HTMLElement, page: Page): void {
   const old = root.querySelector(":scope > .mywork");
   if (old) morph(old, fresh);
   else root.append(fresh);
+}
+
+/** The rows in the held order: kept rows first (a vanished one greyed), then new ones. */
+function held(page: Page): Shown[] {
+  const { hold, rows } = page;
+  if (!hold) return rows.map((row) => ({ row, gone: false }));
+  const live = new Map(rows.map((r) => [r.key, r]));
+  for (const r of rows) if (!hold.last.has(r.key)) hold.order.push(r.key);
+  const shown: Shown[] = [];
+  for (const key of hold.order) {
+    const r = live.get(key);
+    if (r) hold.last.set(key, r);
+    const row = r ?? hold.last.get(key);
+    if (row) shown.push({ row, gone: !r });
+  }
+  return shown;
+}
+
+/** The pointer is over the To do list (or a finger on it): hold it, or keep holding it. */
+function startHold(page: Page): void {
+  if (page.hold) {
+    if (page.hold.timer !== null) clearTimeout(page.hold.timer);
+    page.hold.timer = null;
+    return;
+  }
+  page.hold = { order: page.shown.map((s) => s.row.key), last: new Map(page.shown.map((s) => [s.row.key, s.row])), timer: null };
+}
+
+/** The pointer left the To do list: it sorts itself `HOLD_MS` later. */
+function releaseHold(root: HTMLElement, page: Page): void {
+  const hold = page.hold;
+  if (!hold) return;
+  if (hold.timer !== null) clearTimeout(hold.timer);
+  hold.timer = setTimeout(() => {
+    hold.timer = null;
+    if (page.hold !== hold) return;
+    page.hold = null;
+    paint(root, page);
+  }, HOLD_MS);
+}
+
+function endHold(page: Page): void {
+  if (page.hold?.timer != null) clearTimeout(page.hold.timer);
+  page.hold = null;
 }
 
 function head(title: string, count: string): HTMLElement {
@@ -256,7 +328,7 @@ function renderTodo(page: Page): HTMLElement {
   const list = el("div", "todo");
   list.append(addRow(ui, phone(page)));
   if (ui.more) list.append(moreFields(ui, phone(page)));
-  for (const r of rows) list.append(renderRow(r, page));
+  for (const { row, gone } of page.shown) list.append(gone ? goneRow(row, page.now) : renderRow(row, page));
   scroll.append(list);
   return col;
 }
@@ -472,6 +544,25 @@ function renderRow(r: TodoRow, page: Page): HTMLElement {
   body.append(el("span", "todo__title", r.title), meta(r, page.now));
   row.append(body);
   if (!r.done) row.append(buttons(r, page));
+  return row;
+}
+
+/** A row that went away while the list was held: greyed, with nothing to press. */
+function goneRow(r: TodoRow, now: number): HTMLElement {
+  const row = el("div", `todo__row todo__row--${r.kind} todo__row--gone${r.done ? " todo__row--done" : ""}`);
+  row.dataset.row = r.key;
+  row.setAttribute("aria-disabled", "true");
+  const t = el("span", `tick tick--auto${r.done ? " tick--done" : ""}`);
+  t.setAttribute("aria-hidden", "true");
+  if (r.done) t.append(iconElement("tick", 12));
+  const body = el("div", "todo__body");
+  body.append(el("span", "todo__title", r.title), meta(r, now));
+  for (const a of body.querySelectorAll<HTMLElement>("[data-action]")) {
+    a.removeAttribute("data-action");
+    a.removeAttribute("role");
+    a.removeAttribute("tabindex");
+  }
+  row.append(t, body);
   return row;
 }
 
@@ -694,6 +785,14 @@ function wire(root: HTMLElement, page: Page): void {
   root.addEventListener("click", (ev) => onClick(root, page, ev.target as Element));
   root.addEventListener("keydown", (ev) => onKey(root, page, ev));
   root.addEventListener("submit", (ev) => ev.preventDefault());
+  // The To do list holds still under the pointer. Enter and leave do not
+  // bubble: caught on the way down, and only the column's own.
+  const todoColumn = (t: EventTarget | null) => t instanceof Element && t.matches(".column--todo");
+  root.addEventListener("pointerenter", (ev) => todoColumn(ev.target) && startHold(page), true);
+  root.addEventListener("pointerleave", (ev) => todoColumn(ev.target) && releaseHold(root, page), true);
+  root.addEventListener("pointerdown", (ev) => {
+    if (ev.target instanceof Element && ev.target.closest(".column--todo")) startHold(page);
+  });
   // Through `page`, so a later render's deps are the ones used.
   wireCards(root, {
     get guard() {

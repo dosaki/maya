@@ -1,9 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
 import { TICK_HINT } from "./mywork-model";
-import { QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
+import { HOLD_MS, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { NewSessionPreset } from "./newsession";
 import { candidateOf } from "./session-fit";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
@@ -597,5 +597,124 @@ describe("My Work's buttons offer the running session that fits", () => {
     expect(p.prompt).toBe("Address the review on https://github.com/acme/web/pull/3.");
     expect(p.sendTo?.picked).toBe("on-it");
     expect(p.sendTo?.newLabel).toBe("New session");
+  });
+});
+
+describe("the To do list holds still under the pointer", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const a = item("a", { createdAt: NOW - H });
+  const b = item("b", { createdAt: NOW - 2 * H });
+  const c = item("c", { createdAt: NOW - 3 * H });
+  const bDone = { ...b, closed: { how: "done" as const, by: { kind: "you" as const }, at: NOW } };
+  const order = () => [...root.querySelectorAll<HTMLElement>(".todo__row")].map((r) => r.dataset.row);
+  const pointer = (type: string) => {
+    const Ev = typeof PointerEvent === "function" ? PointerEvent : Event;
+    root.querySelector(".column--todo")!.dispatchEvent(new Ev(type));
+  };
+
+  it("a ticked item keeps its place while the pointer is over the list", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d);
+    const bNode = row("action:b");
+    pointer("pointerenter");
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    expect(order()).toEqual(["action:a", "action:b", "action:c"]);
+    expect(row("action:b").classList.contains("todo__row--done")).toBe(true);
+    // Patched in place, never rebuilt.
+    expect(row("action:b")).toBe(bNode);
+  });
+
+  it("the list sorts itself HOLD_MS after the pointer leaves", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d);
+    pointer("pointerenter");
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    pointer("pointerleave");
+    vi.advanceTimersByTime(HOLD_MS - 1);
+    expect(order()).toEqual(["action:a", "action:b", "action:c"]);
+    vi.advanceTimersByTime(1);
+    expect(order()).toEqual(["action:a", "action:c", "action:b"]);
+  });
+
+  it("coming back in before the second is up keeps the hold", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d);
+    pointer("pointerenter");
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    pointer("pointerleave");
+    vi.advanceTimersByTime(500);
+    pointer("pointerenter");
+    vi.advanceTimersByTime(1000);
+    expect(order()).toEqual(["action:a", "action:b", "action:c"]);
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    expect(order()).toEqual(["action:a", "action:b", "action:c"]);
+  });
+
+  it("a touch on the list holds it too", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d, { layout: "phone" });
+    root.querySelector(".todo__row")!.dispatchEvent(new (typeof PointerEvent === "function" ? PointerEvent : Event)("pointerdown", { bubbles: true }));
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d, { layout: "phone" });
+    expect(order()).toEqual(["action:a", "action:b", "action:c"]);
+    pointer("pointerleave");
+    vi.advanceTimersByTime(HOLD_MS);
+    expect(order()).toEqual(["action:a", "action:c", "action:b"]);
+  });
+
+  it("a row that disappears while held stays greyed in place", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d);
+    pointer("pointerenter");
+    renderMyWork(root, view({ actions: [a, c] }), [], NOW, d);
+    expect(order()).toEqual(["action:a", "action:b", "action:c"]);
+    const gone = row("action:b");
+    expect(gone.classList.contains("todo__row--gone")).toBe(true);
+    expect(gone.querySelectorAll("button").length).toBe(0);
+    expect(gone.querySelector("[data-action]")).toBeNull();
+    // It counts for nothing.
+    expect(root.querySelector(".column--todo .column__count")?.textContent).toBe("2");
+    pointer("pointerleave");
+    vi.advanceTimersByTime(HOLD_MS);
+    expect(order()).toEqual(["action:a", "action:c"]);
+  });
+
+  it("a new row while held goes last", () => {
+    const d = deps();
+    const fresh = item("d", { createdAt: NOW - H / 2 });
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d);
+    pointer("pointerenter");
+    renderMyWork(root, view({ actions: [a, b, c, fresh] }), [], NOW, d);
+    expect(order()).toEqual(["action:a", "action:b", "action:c", "action:d"]);
+    pointer("pointerleave");
+    vi.advanceTimersByTime(HOLD_MS);
+    expect(order()).toEqual(["action:d", "action:a", "action:b", "action:c"]);
+  });
+
+  it("with no pointer over the list, nothing is held", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d);
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    expect(order()).toEqual(["action:a", "action:c", "action:b"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("the session columns repaint as usual while the list is held", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [card("w1", { state: "working", stateSince: NOW - 2 * H })], NOW, d);
+    pointer("pointerenter");
+    const board = [card("w1", { state: "working", stateSince: NOW - 2 * H }), card("w2", { state: "working", stateSince: NOW - H })];
+    renderMyWork(root, view({ actions: [a, bDone, c] }), board, NOW, d);
+    expect([...root.querySelectorAll<HTMLElement>(".column--working .card")].map((c) => c.dataset.sessionId)).toEqual(["w2", "w1"]);
+  });
+
+  it("the phone's other columns end the hold", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [a, b, c] }), [], NOW, d, { layout: "phone" });
+    pointer("pointerenter");
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d, { layout: "phone", column: "working" });
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d, { layout: "phone", column: "todo" });
+    expect(order()).toEqual(["action:a", "action:c", "action:b"]);
   });
 });
