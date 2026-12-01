@@ -299,9 +299,12 @@ copy is in `mobile/`.
   raises none, and the phone raises its own on `Down::Work`. Several new
   items in one refresh are one banner ("3 action items added by your
   agents", `action::added`).
-- **The page.** Four columns: To do, then the board's Working, Awaiting
-  decision and Completed cards (the phone shows one at a time, chosen by
-  its strip). A PR or deployment row ends its grey line with
+- **The page.** To do, beside a pair of the board's columns picked by two
+  tabs that count their cards: Working and Awaiting decision (the
+  default), or Idle and Completed. The pick lives in the page's state
+  (`Ui.pair`), so a repaint keeps it and a restart forgets it. The phone
+  shows one column at a time, chosen by its strip (To do, Working,
+  Awaiting, Idle, Completed). A PR or deployment row ends its grey line with
   " · from \<who>": the PR's author, the reviewers of the user's own PR,
   the run's actor; the main writes the same text into `recent`. An open
   action item's Start (`todo-start`) opens the + form with a
