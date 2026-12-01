@@ -36,11 +36,11 @@ export interface MyWorkDeps {
   nextFor?(card: Card): number;
 }
 
-/** One of the page's three columns. */
-export type MyWorkColumn = "todo" | "awaiting" | "completed";
+/** One of the page's four columns. */
+export type MyWorkColumn = "todo" | "working" | "awaiting" | "completed";
 
 /**
- * How the page is laid out: the desktop's three columns side by side, or
+ * How the page is laid out: the desktop's four columns side by side, or
  * the phone's one column at a time (chosen by its strip), with each row's
  * buttons under its text and no folder in the add row's More.
  */
@@ -135,10 +135,11 @@ function paint(root: HTMLElement, page: Page): void {
   const fresh = el("div", phone(page) ? "mywork mywork--phone" : "mywork");
   const columns: Record<MyWorkColumn, () => HTMLElement> = {
     todo: () => renderTodo(page),
+    working: () => cardColumn(page, "working", "Working"),
     awaiting: () => cardColumn(page, "awaiting", "Awaiting decision"),
     completed: () => cardColumn(page, "completed", "Completed"),
   };
-  const shown: MyWorkColumn[] = phone(page) ? [page.opts.column ?? "todo"] : ["todo", "awaiting", "completed"];
+  const shown: MyWorkColumn[] = phone(page) ? [page.opts.column ?? "todo"] : ["todo", "working", "awaiting", "completed"];
   fresh.append(...shown.map((c) => columns[c]()));
   const old = root.querySelector(":scope > .mywork");
   if (old) morph(old, fresh);

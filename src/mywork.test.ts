@@ -97,18 +97,26 @@ const row = (key: string) => root.querySelector<HTMLElement>(`.todo__row[data-ro
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe("renderMyWork", () => {
-  it("renders_three_columns_with_counts", () => {
+  it("shows To do, Working, Awaiting decision and Completed", () => {
     const v = view({ actions: [item("a"), item("b"), item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })], prs: [pr(1)] });
-    const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4")];
+    const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4"), card("w1", { state: "working", stateSince: NOW - 2 * H }), card("w2", { state: "working", stateSince: NOW - H })];
     renderMyWork(root, v, board, NOW, deps());
     const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
-    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Awaiting decision", "Completed"]);
-    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "1"]);
-    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--awaiting", "column column--completed"]);
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Working", "Awaiting decision", "Completed"]);
+    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "2", "1"]);
+    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--working", "column column--awaiting", "column column--completed"]);
     // The board's own order: the most recent state change first.
-    expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
+    expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w2", "w1"]);
+    expect([...cols[2].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
     expect(root.querySelectorAll(".todo__row").length).toBe(4);
     expect(row("action:d").classList.contains("todo__row--done")).toBe(true);
+  });
+
+  it("the phone shows the Working column when picked", () => {
+    renderMyWork(root, view({}), [card("w1", { state: "working" }), card("s2", { state: "awaiting" })], NOW, deps(), { layout: "phone", column: "working" });
+    const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["Working"]);
+    expect([...cols[0].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w1"]);
   });
 
   it("a_hostile_title_is_text", () => {

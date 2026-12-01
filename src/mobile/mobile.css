@@ -21,6 +21,7 @@
 .strip--work .strip__tab { color: var(--muted); }
 .strip--work .strip__tab[aria-pressed="true"] { color: var(--text); background: var(--panel); }
 .strip--work .strip__tab--todo { border-bottom-color: var(--gold); }
+.strip--work .strip__tab--working { border-bottom-color: var(--working); }
 .strip--work .strip__tab--awaiting { border-bottom-color: var(--awaiting); }
 .strip--work .strip__tab--completed { border-bottom-color: var(--completed); }
 .mywork--phone { display: flex; flex-direction: column; padding: 8px 12px 12px; }
