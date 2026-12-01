@@ -618,19 +618,42 @@ describe("new-session terminal pick", () => {
         expect(invoke).not.toHaveBeenCalledWith("send_reply", expect.anything());
       });
 
-      it("New review session calls onNew and closes", async () => {
-        invoke.mockImplementation(answer);
+      it("New review session shows only Start, calls onNew and closes", async () => {
+        // The agents never land: a review needs none of the new-session fields.
+        invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "list_agents" ? new Promise(() => undefined) : answer(cmd, args)));
         const onNew = vi.fn();
         await openNewSession(preset({ newLabel: "New review session", onNew }));
         await settle();
         expect([...pick().options].map((o) => o.textContent).pop()).toBe("New review session");
         choose("");
         await settle();
+        for (const q of ["select[name=machine]", "select[name=dir]", "input[name=name]", "textarea[name=prompt]", "select[name=model]", "input[name=worktree]"]) expect(document.querySelector(q)).toBeNull();
+        expect(button().textContent).toBe("Start");
+        expect(button().disabled).toBe(false);
         button().click();
         await settle();
         expect(onNew).toHaveBeenCalledTimes(1);
         expect(document.querySelector(".modal")).toBeNull();
         expect(invoke).not.toHaveBeenCalledWith("start_session", expect.anything());
+      });
+
+      it("New review session waits for Maya's check", async () => {
+        invoke.mockImplementation(answer);
+        const onNew = vi.fn();
+        let land: (v: { session: string; why: string } | null) => void = () => undefined;
+        const check = new Promise<{ session: string; why: string } | null>((r) => (land = r));
+        await openNewSession(preset({ newLabel: "New review session", onNew, picked: null, check }));
+        await settle();
+        expect(pick().value).toBe("");
+        expect(button().textContent).toBe("Start");
+        expect(button().disabled).toBe(true);
+        expect(button().title).toBe("Maya is checking…");
+        button().click();
+        expect(onNew).not.toHaveBeenCalled();
+        land(null);
+        await settle();
+        expect(button().disabled).toBe(false);
+        expect(button().title).toBe("");
       });
 
       it("Maya is checking holds Send until the check lands, then picks its answer", async () => {

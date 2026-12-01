@@ -373,6 +373,18 @@ describe("Send to", () => {
     expect(h.onStart).not.toHaveBeenCalled();
   });
 
+  it("New review session renders only Send to and Start, which calls onNew", () => {
+    const sendTo = { sessions: [card("s1", { name: "maya-fix" })], picked: null, newLabel: "New review session", onNew: vi.fn() };
+    const h = { ...handlers(), onNew: vi.fn() };
+    const el = renderNewSession({ ...base, prompt: "", agentsLoaded: false, sendTo, sendTarget: null }, h);
+    expect([...el.querySelectorAll("select, input, textarea")].map((n) => n.getAttribute("name"))).toEqual(["sendTo"]);
+    const start = el.querySelector<HTMLButtonElement>(".newsession__actions button")!;
+    expect(start.textContent).toBe("Start");
+    start.click();
+    expect(h.onNew).toHaveBeenCalledTimes(1);
+    expect(h.onStart).not.toHaveBeenCalled();
+  });
+
   it("without Send to renders no Send to field", () => {
     expect(renderNewSession(base, handlers()).querySelector("select[name=sendTo]")).toBeNull();
   });

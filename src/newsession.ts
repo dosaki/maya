@@ -187,6 +187,8 @@ export interface NewSessionHandlers {
   onSendTo?(target: string | null): void;
   /** Send pressed with a session chosen. */
   onSend?(sessionId: string, prompt: string): void;
+  /** Start pressed on New when the item has its own start (a review's). */
+  onNew?(): void;
 }
 
 interface StartResult {
@@ -260,8 +262,10 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   if (m.sendTo) {
     form.append(renderSendTo(m, m.sendTo, h));
     const target = m.sendTarget ? m.sendTo.sessions.find((c) => c.sessionId === m.sendTarget) : undefined;
-    if (target) {
-      form.append(renderSendForm(m, target, h));
+    // A review starts its own way: none of the new-session fields apply.
+    const own = !target && m.sendTo.onNew;
+    if (target || own) {
+      form.append(target ? renderSendForm(m, target, h) : renderOwnStart(m, h));
       panel.append(form);
       const status = statusOf(m);
       if (status) panel.append(status);
@@ -493,6 +497,7 @@ function renderSendForm(m: NewSessionModel, target: Card, h: NewSessionHandlers)
   const send = el("button", "card__btn card__btn--primary", m.busy ? "Sending…" : "Send");
   send.type = "button";
   send.dataset.action = "send";
+  if (m.checking) send.title = "Maya is checking…";
   const sync = () => {
     send.disabled = m.busy || !!m.checking || ta.value.trim() === "";
   };
@@ -510,6 +515,21 @@ function renderSendForm(m: NewSessionModel, target: Card, h: NewSessionHandlers)
   const out = document.createDocumentFragment();
   out.append(promptLabel, actions);
   return out;
+}
+
+/** New with the item's own start: only a Start button, held while Maya checks. */
+function renderOwnStart(m: NewSessionModel, h: NewSessionHandlers): HTMLElement {
+  const start = el("button", "card__btn card__btn--primary", "Start");
+  start.type = "button";
+  start.dataset.action = "start";
+  start.disabled = m.busy || !!m.checking;
+  if (m.checking) start.title = "Maya is checking…";
+  start.addEventListener("click", () => {
+    if (!start.disabled) h.onNew?.();
+  });
+  const actions = el("div", "newsession__actions");
+  actions.append(start);
+  return actions;
 }
 
 /** The open form; `preset` when it was opened from a My Work item, which keeps it off the + draft. */
@@ -578,10 +598,11 @@ function repaint(): void {
   const caret = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : null;
   host.replaceChildren(
     renderNewSession(current.model, {
-      onStart: (machine, dir, prompt, choices) => {
+      onStart: (machine, dir, prompt, choices) => void start(machine, dir, prompt, choices),
+      onNew: () => {
         const onNew = current?.model.sendTo?.onNew;
-        if (!onNew) return void start(machine, dir, prompt, choices);
-        // New does the item's own start (a review's) in place of a session here.
+        if (!onNew) return;
+        // Closed first, so a review that opens its own window is not wiped by this one closing.
         closeNewSession();
         onNew();
       },
