@@ -664,7 +664,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
     case "todo-start": {
       const item = page.view?.snapshot.actions.find((a) => a.id === r.actionId);
       if (!item) return;
-      const task: FitTask = { kind: "action", source: item.source ?? null, link: item.link ?? null };
+      const task: FitTask = { kind: "action", source: item.source ?? null, link: item.link ?? null, here: page.view?.machine ?? null };
       const sendTo = sendToFor(page, task, taskText({ kind: "action", item }), "New session");
       deps.startFor({ ...startPreset(item), sendTo });
       return;

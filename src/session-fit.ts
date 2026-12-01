@@ -3,7 +3,13 @@ import type { ActionSource, Card, CardState, ReviewPr } from "./types";
 
 /** What My Work wants a session for. */
 export type FitTask =
-  | { kind: "action"; source: ActionSource | null; link: string | null }
+  | {
+      kind: "action";
+      source: ActionSource | null;
+      link: string | null;
+      /** This Maya's name, the machine a local card (one with no `machine`) runs on; unknown (the phone, or not loaded yet) lets a local card pass. */
+      here?: string | null;
+    }
   | { kind: "review"; pr: ReviewPr; clonesDir: string | null }
   | { kind: "myPr"; pr: ReviewPr };
 
@@ -94,10 +100,12 @@ function rulesFor(task: FitTask, cards: Card[]): Rule[] {
     const src = task.source;
     const out: Rule[] = [];
     const sameMachine = (c: Card) => !c.machine || !src?.machine || c.machine === src.machine;
+    // `source.machine` is always the name of the Maya the item was added on, so a local card is this Maya's.
+    const onItsMachine = (c: Card) => !src?.machine || (c.machine || task.here || src.machine) === src.machine;
     out.push({ matches: src?.session ? recent(cards.filter((c) => c.sessionId === src.session && sameMachine(c))) : [], preferIdle: false });
     out.push({ matches: task.link ? recent(cards.filter((c) => c.pr?.url === task.link)) : [], preferIdle: false });
     const project = src?.dir ? projectOf(src.dir) : "";
-    out.push({ matches: project ? idleFirst(cards.filter((c) => projectOf(c.cwd) === project && sameMachine(c))) : [], preferIdle: true });
+    out.push({ matches: project ? idleFirst(cards.filter((c) => projectOf(c.cwd) === project && onItsMachine(c))) : [], preferIdle: true });
     return out;
   }
   const repoName = task.pr.repo.split("/").pop() ?? task.pr.repo;

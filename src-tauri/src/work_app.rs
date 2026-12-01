@@ -74,6 +74,9 @@ pub struct WorkView {
     /// Why the list started empty (the file was kept aside) or cannot be
     /// changed (it cannot be read); none when all is well.
     pub notice: Option<String>,
+    /// This Maya's name, as the sources of the items added here name it:
+    /// the machine a local card runs on (`refresh` sets it).
+    pub machine: String,
 }
 
 /// What the main answers when it cannot read or save its list: the op is
@@ -264,7 +267,7 @@ impl WorkService {
                 }
                 None => (WorkSnapshot::default(), self.notice.clone()),
             };
-            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice }, vec![]);
+            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice, machine: String::new() }, vec![]);
         }
         // A list kept as an assistant is this Maya's own once it is the main.
         if self.file.mirrored && self.unreadable.is_none() {
@@ -287,7 +290,7 @@ impl WorkService {
         snap.recent = self.file.recent.clone();
         let fresh = unseen_agent_items(&mut self.seen, &snap.actions);
         self.last = Some(snap.clone());
-        (WorkView { snapshot: snap, main_too_old: false, role, can_answer_deployments: true, notice: self.notice.clone() }, fresh)
+        (WorkView { snapshot: snap, main_too_old: false, role, can_answer_deployments: true, notice: self.notice.clone(), machine: String::new() }, fresh)
     }
 }
 
@@ -567,7 +570,8 @@ pub fn refresh(app: &AppHandle) -> WorkView {
     // Fresh lists only: a forge that failed, or that has not answered yet, keeps its rows.
     let forges = if reviews.fetched_at.is_some() { forges.into_iter().filter(|f| !reviews.errors.iter().any(|e| e.forge == *f)).collect() } else { vec![] };
     let inputs = Inputs { reviews, deployments, forges };
-    let (view, fresh) = state.work.lock().unwrap().view(role, &inputs, now_ms());
+    let (mut view, fresh) = state.work.lock().unwrap().view(role, &inputs, now_ms());
+    view.machine = this_name(&state);
     let _ = app.emit("work", &view);
     if role != NetworkRole::Assistant {
         let server = state.network.lock().unwrap().server.clone();
@@ -1170,9 +1174,10 @@ mod tests {
 
     #[test]
     fn the_view_is_camel_case_with_its_role() {
-        let view = WorkView { snapshot: WorkSnapshot::default(), main_too_old: true, role: Role::Assistant, can_answer_deployments: false, notice: None };
+        let view = WorkView { snapshot: WorkSnapshot::default(), main_too_old: true, role: Role::Assistant, can_answer_deployments: false, notice: None, machine: "Mac".into() };
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["mainTooOld"], true);
+        assert_eq!(v["machine"], "Mac");
         assert_eq!(v["canAnswerDeployments"], false);
         assert_eq!(v["role"], "assistant");
         assert!(v["snapshot"]["deploymentsChecked"].is_boolean());

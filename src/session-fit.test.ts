@@ -63,6 +63,19 @@ describe("fitSessions", () => {
     expect(f.picked?.sessionId).toBe("p");
   });
 
+  it("same_project_takes_a_local_session_as_this_mayas", () => {
+    const local = card("l", { cwd: "/d/maya" });
+    const fromLaptop = { kind: "action", source: src({ machine: "Laptop", session: "gone" }), link: null, here: "Mac" } as const;
+    expect(fitSessions(fromLaptop, [local]).matched).toBe(false);
+    const withLaptop = fitSessions(fromLaptop, [local, card("r", { cwd: "/d/maya", machine: "Laptop" })]);
+    expect(withLaptop.picked?.sessionId).toBe("r");
+    expect(withLaptop.tied).toHaveLength(1);
+    const fromMac = fitSessions({ ...fromLaptop, source: src({ machine: "Mac", session: "gone" }) }, [local]);
+    expect(fromMac.picked?.sessionId).toBe("l");
+    // This Maya's name not known yet (or the phone): a local session still passes.
+    expect(fitSessions({ ...fromLaptop, here: null }, [local]).picked?.sessionId).toBe("l");
+  });
+
   it("same_project_prefers_idle_over_working", () => {
     const f = fitSessions({ kind: "action", source: src({ session: "gone" }), link: null }, [
       card("w", { cwd: "/d/maya", state: "working", stateSince: 9 }),

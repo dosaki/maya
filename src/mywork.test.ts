@@ -492,6 +492,14 @@ describe("My Work's buttons offer the running session that fits", () => {
     expect(p.sendTo?.onNew).toBeUndefined();
   });
 
+  it("▷ takes a local session as this Maya's: an item added on another Maya does not pick it by project", () => {
+    const d = { ...deps(), pickSession: vi.fn(async () => null) };
+    const a = item("a", { source: { machine: "Laptop", dir: "/w", harness: "claude-code" } });
+    renderMyWork(root, view({ actions: [a] }, { machine: "Mac" }), [card("l", { cwd: "/w" })], NOW, d);
+    start("action:a");
+    expect(presetOf(d).sendTo?.picked).toBeNull();
+  });
+
   it("▷ with no running session lists none and picks New", () => {
     const d = { ...deps(), pickSession: vi.fn(async () => null) };
     renderMyWork(root, view({ actions: [item("a")] }), [], NOW, d);
