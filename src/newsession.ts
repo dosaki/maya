@@ -167,7 +167,7 @@ export interface NewSessionModel {
   sendTo?: SendTo;
   /** The chosen session's id; null (or absent) for a new session. */
   sendTarget?: string | null;
-  /** Maya's check is in flight: the button waits for it. */
+  /** Maya's check is in flight: the button waits for it, until the user changes Send to. */
   checking?: boolean;
   /** Why Maya's check chose the session, shown under Send to. */
   checkWhy?: string;
@@ -421,7 +421,7 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   if (!m.agentsLoaded) start.title = "Finding the agents on this machine…";
   if (m.findingMachine) start.title = "Finding the item's machine…";
   const sync = () => {
-    start.disabled = m.busy || !!m.checking || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || (remoteMachine && select.value === "");
+    start.disabled = m.busy || waitsForCheck(m) || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || (remoteMachine && select.value === "");
   };
   const tryStart = () => {
     if (start.disabled) return;
@@ -449,9 +449,14 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   return root;
 }
 
+/** Maya's check runs and still decides: once the user has changed Send to, nothing waits for it. */
+function waitsForCheck(m: NewSessionModel): boolean {
+  return !!m.checking && !m.sendTouched;
+}
+
 /** The status line: the last outcome, else Maya's check while it runs. */
 function statusOf(m: NewSessionModel): HTMLElement | null {
-  const s = m.status ?? (m.checking ? { ok: true, text: "Maya is checking…" } : null);
+  const s = m.status ?? (waitsForCheck(m) ? { ok: true, text: "Maya is checking…" } : null);
   return s ? el("div", `modal__status modal__status--${s.ok ? "ok" : "error"}`, s.text) : null;
 }
 
@@ -497,9 +502,9 @@ function renderSendForm(m: NewSessionModel, target: Card, h: NewSessionHandlers)
   const send = el("button", "card__btn card__btn--primary", m.busy ? "Sending…" : "Send");
   send.type = "button";
   send.dataset.action = "send";
-  if (m.checking) send.title = "Maya is checking…";
+  if (waitsForCheck(m)) send.title = "Maya is checking…";
   const sync = () => {
-    send.disabled = m.busy || !!m.checking || ta.value.trim() === "";
+    send.disabled = m.busy || waitsForCheck(m) || ta.value.trim() === "";
   };
   const trySend = () => {
     if (send.disabled) return;
@@ -522,8 +527,8 @@ function renderOwnStart(m: NewSessionModel, h: NewSessionHandlers): HTMLElement 
   const start = el("button", "card__btn card__btn--primary", "Start");
   start.type = "button";
   start.dataset.action = "start";
-  start.disabled = m.busy || !!m.checking;
-  if (m.checking) start.title = "Maya is checking…";
+  start.disabled = m.busy || waitsForCheck(m);
+  if (waitsForCheck(m)) start.title = "Maya is checking…";
   start.addEventListener("click", () => {
     if (!start.disabled) h.onNew?.();
   });

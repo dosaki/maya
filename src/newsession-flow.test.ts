@@ -703,6 +703,71 @@ describe("new-session terminal pick", () => {
         expect(document.querySelector(".newsession__hint")?.textContent ?? "").not.toContain("PR #110");
       });
 
+      describe("a choice made while Maya checks does not wait for her", () => {
+        let land: (v: { session: string; why: string } | null) => void = () => undefined;
+        const pending = () => new Promise<{ session: string; why: string } | null>((r) => (land = r));
+
+        it("another session: Send at once, and the late answer changes nothing", async () => {
+          let sent: (v: unknown) => void = () => undefined;
+          invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "send_reply" ? new Promise((r) => (sent = r)) : answer(cmd, args)));
+          const s3 = card("s3", { name: "web" });
+          await openNewSession(preset({ sessions: [s1, s2, s3], picked: "s1", check: pending() }));
+          await settle();
+          expect(button().disabled).toBe(true);
+          choose("s3");
+          await settle();
+          expect(button().textContent).toBe("Send");
+          expect(button().disabled).toBe(false);
+          expect(button().title).toBe("");
+          button().click();
+          expect(invoke).toHaveBeenCalledWith("send_reply", { sessionId: "s3", text: "Rotate the token", attachments: [] });
+          land({ session: "s1", why: "It is on PR #110" });
+          await settle();
+          expect(pick().value).toBe("s3");
+          expect(document.querySelector(".newsession__hint")?.textContent ?? "").not.toContain("PR #110");
+          expect(invoke.mock.calls.filter(([c]) => c === "send_reply")).toHaveLength(1);
+          sent("typed");
+          await settle();
+          expect(document.getElementById("toast")!.textContent).toBe("Sent to web");
+        });
+
+        it("New session: Start at once, and the late answer changes nothing", async () => {
+          invoke.mockImplementation(answer);
+          await openNewSession(preset({ picked: "s1", check: pending() }));
+          await settle();
+          choose("");
+          await settle();
+          expect(button().textContent).toBe("Start");
+          expect(button().disabled).toBe(false);
+          button().click();
+          await settle();
+          expect(invoke).toHaveBeenCalledWith("start_session", expect.objectContaining({ prompt: "Rotate the token" }));
+          land({ session: "s1", why: "It is on PR #110" });
+          await settle();
+          expect(invoke).not.toHaveBeenCalledWith("send_reply", expect.anything());
+          expect(invoke.mock.calls.filter(([c]) => c === "start_session")).toHaveLength(1);
+        });
+
+        it("New review session: Start at once, and the late answer changes nothing", async () => {
+          invoke.mockImplementation(answer);
+          const onNew = vi.fn();
+          await openNewSession(preset({ newLabel: "New review session", onNew, picked: "s1", check: pending() }));
+          await settle();
+          choose("");
+          await settle();
+          expect(button().textContent).toBe("Start");
+          expect(button().disabled).toBe(false);
+          expect(button().title).toBe("");
+          button().click();
+          expect(onNew).toHaveBeenCalledTimes(1);
+          land({ session: "s1", why: "It is on PR #110" });
+          await settle();
+          expect(onNew).toHaveBeenCalledTimes(1);
+          expect(document.querySelector(".modal")).toBeNull();
+          expect(invoke).not.toHaveBeenCalledWith("send_reply", expect.anything());
+        });
+      });
+
       it("keeps the chosen session when the item's machine list lands late", async () => {
         let land: (v: unknown) => void = () => undefined;
         invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "list_machines" ? new Promise((r) => (land = r)) : answer(cmd, args)));
