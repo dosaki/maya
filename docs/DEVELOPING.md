@@ -308,7 +308,8 @@ copy is in `mobile/`.
   `NewSessionPreset` (`startPreset`): the title, detail and link as the
   prompt, the item's machine when it is connected (`presetMachine`), and
   the last segment of its folder that the machine offers (`folderFor`),
-  else Maya chooses. Nothing starts until the user presses Start, so an
+  else the form's usual default (Maya chooses on this computer; an
+  assistant preselects its first folder). Nothing starts until the user presses Start, so an
   agent's text is read before another agent acts on it. A form opened
   from an item never reads or writes the + draft.
 
