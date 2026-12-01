@@ -315,6 +315,26 @@ copy is in `mobile/`.
   assistant preselects its first folder). Nothing starts until the user presses Start, so an
   agent's text is read before another agent acts on it. A form opened
   from an item never reads or writes the + draft.
+- **Send to.** The ▷ on an action item, Review on a PR that asks for the
+  user's review, and ▷ "Address the review" on the user's own PR with
+  changes requested open the form with a first field, "Send to", set to
+  the running session that fits: the one that added the item, the one on
+  the PR, or an idle one in the project or repository. The rules are in
+  `src/session-fit.ts`. When they are unclear (a tie, or no match while
+  sessions run), the brain checks (`pick_session` in
+  `src-tauri/src/work_app.rs`, with `core/src/session_pick.rs`) and the
+  form shows "Maya is checking…". `review_prompt` in
+  `src-tauri/src/lib.rs` writes the prompt for Review. Send types the
+  prompt into the session through `send_reply`; "New session" (or "New
+  review session") works as before. Nothing is sent until the user
+  presses Send. A session awaiting a decision is listed but cannot be
+  chosen. The phone uses the rules only, with no brain, and its Review
+  keeps the old flow.
+- **The To do hold.** While the pointer is over the To do list, and for
+  `HOLD_MS` (1 second, in `src/mywork.ts`) after it leaves, the list
+  keeps its order: a crossed-off item stays in place, a vanished item
+  stays greyed in place, and new items go to the bottom. On the phone
+  the finger counts as the pointer.
 
 ## Windows
 
