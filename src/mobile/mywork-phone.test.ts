@@ -42,6 +42,7 @@ function deps(): MyWorkDeps & { invoke: ReturnType<typeof vi.fn> } {
     openSession: vi.fn(),
     listDirs: vi.fn(async () => ["eye"]),
     cards: { guard: makeClickGuard(), act: vi.fn(), newSession: vi.fn(), resumeSession: vi.fn() },
+    startFor: vi.fn(),
   };
 }
 

@@ -188,6 +188,10 @@ const myWorkDeps: MyWorkDeps = {
     );
   },
   openSession: (t) => openWorkTarget(t, cards, open, showToast),
+  startFor: (preset) => {
+    closeResume();
+    void openNewSession(preset);
+  },
   // The phone's add has no folder, so its More never lists any.
   listDirs: async () => [],
   // The + and Resume do what the Sessions tab's do.

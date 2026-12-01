@@ -12,7 +12,8 @@ import { renderCard } from "./card";
 import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
-import { buildTodo, type OpenTarget, type TodoRow } from "./mywork-model";
+import { buildTodo, startPreset, type OpenTarget, type TodoRow } from "./mywork-model";
+import type { NewSessionPreset } from "./newsession";
 import type { ActionItem, Card, CardState, ReviewPr, WorkView } from "./types";
 
 export interface MyWorkDeps {
@@ -26,6 +27,8 @@ export interface MyWorkDeps {
    * only a PR on its own list. Always, when not given.
    */
   canReview?(pr: ReviewPr): boolean;
+  /** Open the new-session form filled in from an action item. */
+  startFor(preset: NewSessionPreset): void;
   /** Open a row's session: its card's window, or a closed session's way back. */
   openSession(target: OpenTarget): void;
   /** The folders the add row's More offers (the New session dialog's). */
@@ -339,6 +342,7 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
   const open = () => add(action(iconButton("reply", "Open session", "todo__btn"), "todo-open") as HTMLButtonElement);
   const forge = (pr: ReviewPr) => add(action(iconButton(pr.forge, `Open on ${FORGE_LABEL[pr.forge]}`, "todo__btn todo__btn--quiet"), "todo-forge") as HTMLButtonElement);
   if (r.kind === "action") {
+    if (!r.done) add(action(iconButton("play", "Start a session for this", "todo__btn"), "todo-start") as HTMLButtonElement);
     if (r.session) open();
     add(action(iconButton("edit", "Edit", "todo__btn todo__btn--quiet"), "todo-edit") as HTMLButtonElement);
   } else if (r.kind === "review" && r.pr) {
@@ -502,6 +506,11 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
     case "todo-reopen":
       if (r.actionId) void run(root, page, r.key, "work_reopen", { id: r.actionId });
       return;
+    case "todo-start": {
+      const item = page.view?.snapshot.actions.find((a) => a.id === r.actionId);
+      if (item) deps.startFor(startPreset(item));
+      return;
+    }
     case "todo-open":
       if (r.session) deps.openSession(r.session);
       return;

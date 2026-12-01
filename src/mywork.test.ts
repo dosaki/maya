@@ -82,6 +82,7 @@ function deps(): MyWorkDeps & { invoke: ReturnType<typeof vi.fn> } {
     openSession: vi.fn(),
     listDirs: vi.fn(async () => ["/Users/x/dev/eye"]),
     cards: { guard: makeClickGuard(), act: vi.fn(), newSession: vi.fn(), resumeSession: vi.fn() },
+    startFor: vi.fn(),
   };
 }
 
@@ -179,7 +180,7 @@ describe("renderMyWork", () => {
       expect(b.textContent?.trim(), b.outerHTML).toBe("");
     }
     const labels = (key: string) => [...row(key).querySelectorAll(".todo__acts button")].map((b) => b.getAttribute("aria-label"));
-    expect(labels("action:a")).toEqual(["Open session", "Edit"]);
+    expect(labels("action:a")).toEqual(["Start a session for this", "Open session", "Edit"]);
     expect(labels(pr(1).url)).toEqual(["Review", "Open on GitHub"]);
     expect(labels(mine.url)).toEqual(["Open session", "Open on GitHub"]);
     expect(labels("9")).toEqual(["Approve", "Reject"]);
@@ -313,6 +314,22 @@ describe("renderMyWork", () => {
     expect(d.invoke).toHaveBeenCalledWith("open_review_pr", { forge: "gitlab", repo: "g/sub/r", number: 1 });
     row("action:a").querySelector<HTMLButtonElement>("[aria-label='Open session']")!.click();
     expect(d.openSession).toHaveBeenCalledWith({ kind: "history", machine: "laptop", dir: "/w", harness: "codex", session: "gone" });
+  });
+
+  it("an open action item offers Start, which hands its preset to startFor", () => {
+    const d = deps();
+    const a = item("a", { title: "Rotate the token", link: "https://x/1", source: { machine: "Laptop", dir: "/d/maya", harness: "codex" } });
+    renderMyWork(root, view({ actions: [a] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
+    expect(d.startFor).toHaveBeenCalledTimes(1);
+    expect(d.startFor).toHaveBeenCalledWith({ prompt: "Rotate the token\n\nhttps://x/1", machine: "Laptop", path: "/d/maya" });
+  });
+
+  it("done items and other rows have no Start", () => {
+    const done = item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } });
+    const mine = pr(2, { reasons: ["assigned"], prReview: "approved", prReviewers: ["priya"] });
+    renderMyWork(root, view({ actions: [done], prs: [pr(1), mine], deployments: [run(9)] }), [], NOW, deps());
+    expect(root.querySelectorAll("[aria-label='Start a session for this']").length).toBe(0);
   });
 
   it("Enter in the add box adds an item, with the More fields when open", async () => {

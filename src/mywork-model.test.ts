@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTodo, openSession, TICK_HINT } from "./mywork-model";
+import { buildTodo, openSession, startPreset, TICK_HINT } from "./mywork-model";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -187,5 +187,14 @@ describe("openSession", () => {
     expect(openSession(gone, [card("s3"), c])).toEqual({ kind: "card", card: c });
     const rev = buildTodo(view({ prs: [pr(8)] }), [], NOW)[0];
     expect(openSession(rev, [card("s2", { pr: { number: 8, url: rev.link!, state: "open" } })])).toBeNull();
+  });
+});
+
+describe("startPreset", () => {
+  it("writes the item as a prompt and says where it came from", () => {
+    const full = item("a", { title: "  Rotate the token ", detail: "It expires Friday", link: "https://x/1", source: { machine: "Laptop", dir: "/d/maya", harness: "claude-code", session: "s1" } });
+    expect(startPreset(full)).toEqual({ prompt: "Rotate the token\n\nIt expires Friday\n\nhttps://x/1", machine: "Laptop", path: "/d/maya" });
+    expect(startPreset(item("b", { title: "Rotate the token", source: null }))).toEqual({ prompt: "Rotate the token", machine: null, path: null });
+    expect(startPreset(item("c", { title: "Rotate the token", detail: "  ", link: "" }))).toEqual({ prompt: "Rotate the token", machine: null, path: null });
   });
 });

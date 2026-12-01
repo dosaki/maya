@@ -281,6 +281,10 @@ const myWorkDeps: MyWorkDeps = {
   // An assistant reviews from its own forge list, which may lack the main's PR.
   canReview: (pr) => work?.role !== "assistant" || reviews.prs.some((p) => p.forge === pr.forge && p.repo === pr.repo && p.number === pr.number),
   openSession: openWorkSession,
+  startFor: (preset) => {
+    closeResume();
+    void openNewSession(preset);
+  },
   listDirs: () => invoke<string[]>("list_project_dirs", { machine: "" }),
   cards: cardDeps(workGuard, (at) => {
     workPointer = at;

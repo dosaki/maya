@@ -93,7 +93,7 @@ export interface NewSessionPreset {
   path: string | null;
 }
 
-/** The offered folder `path` is in: its last segment (by / or \\) that `dirs` lists. */
+/** The offered folder `path` is in: its last segment (split at / or \) that `dirs` lists. */
 export function folderFor(path: string, dirs: string[]): string | null {
   const parts = path.split(/[\\/]/).filter(Boolean);
   for (let i = parts.length - 1; i >= 0; i--) if (dirs.includes(parts[i])) return parts[i];

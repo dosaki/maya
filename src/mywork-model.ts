@@ -1,5 +1,6 @@
 import { harnessLabel } from "./harness";
 import { prRef } from "./types";
+import type { NewSessionPreset } from "./newsession";
 import type { ActionItem, ActionSource, Card, CreatedBy, DeploymentRun, Harness, ReviewMark, ReviewPr, WorkView } from "./types";
 
 export type TodoKind = "action" | "review" | "myPr" | "deployment";
@@ -152,4 +153,10 @@ export function openSession(row: TodoRow, board: Card[]): OpenTarget | null {
   const card = board.find((c) => c.sessionId === src.session && (!c.machine || !src.machine || c.machine === src.machine));
   if (card) return { kind: "card", card };
   return { kind: "history", machine: src.machine || null, dir: src.dir, harness: src.harness, session: src.session };
+}
+
+/** The new-session form for an action item: its title, detail and link as the prompt, and where it came from. */
+export function startPreset(item: ActionItem): NewSessionPreset {
+  const parts = [item.title, item.detail ?? "", item.link ?? ""].map((p) => p.trim()).filter(Boolean);
+  return { prompt: parts.join("\n\n"), machine: item.source?.machine || null, path: item.source?.dir || null };
 }
