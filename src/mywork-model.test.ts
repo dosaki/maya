@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildTodo, openSession, startPreset, TICK_HINT } from "./mywork-model";
+import { addressPrompt, buildTodo, openSession, startPreset, taskText, TICK_HINT } from "./mywork-model";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -196,5 +196,21 @@ describe("startPreset", () => {
     expect(startPreset(full)).toEqual({ prompt: "Rotate the token\n\nIt expires Friday\n\nhttps://x/1", machine: "Laptop", path: "/d/maya" });
     expect(startPreset(item("b", { title: "Rotate the token", source: null }))).toEqual({ prompt: "Rotate the token", machine: null, path: null });
     expect(startPreset(item("c", { title: "Rotate the token", detail: "  ", link: "" }))).toEqual({ prompt: "Rotate the token", machine: null, path: null });
+  });
+});
+
+describe("addressPrompt", () => {
+  it("asks the session to address the review on the PR", () => {
+    expect(addressPrompt(pr(3))).toBe("Address the review on https://github.com/acme/web/pull/3.");
+  });
+});
+
+describe("taskText", () => {
+  it("is an action item's prompt, or what a PR asks for with its repo, number, title and address", () => {
+    const a = item("a", { title: "Rotate the token", detail: "It expires Friday", link: "https://x/1" });
+    expect(taskText({ kind: "action", item: a })).toBe(startPreset(a).prompt);
+    const p = pr(3, { title: "Fix login" });
+    expect(taskText({ kind: "review", pr: p })).toBe("review acme/web #3: Fix login (https://github.com/acme/web/pull/3)");
+    expect(taskText({ kind: "myPr", pr: p })).toBe("address the review on acme/web #3: Fix login (https://github.com/acme/web/pull/3)");
   });
 });

@@ -13,6 +13,7 @@
 use crate::{AppState, DeploymentState, ReviewState};
 use maya_core::config::{GitProvider, NetworkRole};
 use maya_core::deployments::{DeploymentRun, RunWait};
+use maya_core::launch;
 use maya_core::log;
 use maya_core::model::{Card, Harness};
 use maya_core::net::client::{LOST, NOT_CONNECTED, TIMED_OUT};
@@ -20,6 +21,7 @@ use maya_core::net::protocol::{new_id, Request};
 use maya_core::net::routing::ROUTE_TIMEOUT;
 use maya_core::notify;
 use maya_core::reviews::{Reason, ReviewMark, ReviewPr};
+use maya_core::session_pick::{self, Candidate};
 use maya_core::store::now_ms;
 use maya_core::work::action::{self, unseen_agent_items, ActionItem, Added, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
 use maya_core::work::inbox::{self, Claimed};
@@ -72,6 +74,9 @@ pub struct WorkView {
     /// Why the list started empty (the file was kept aside) or cannot be
     /// changed (it cannot be read); none when all is well.
     pub notice: Option<String>,
+    /// This Maya's name, as the sources of the items added here name it:
+    /// the machine a local card runs on (`refresh` sets it).
+    pub machine: String,
 }
 
 /// What the main answers when it cannot read or save its list: the op is
@@ -262,7 +267,7 @@ impl WorkService {
                 }
                 None => (WorkSnapshot::default(), self.notice.clone()),
             };
-            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice }, vec![]);
+            return (WorkView { snapshot, main_too_old: self.main_too_old, role, can_answer_deployments: self.may_mirror, notice, machine: String::new() }, vec![]);
         }
         // A list kept as an assistant is this Maya's own once it is the main.
         if self.file.mirrored && self.unreadable.is_none() {
@@ -285,7 +290,7 @@ impl WorkService {
         snap.recent = self.file.recent.clone();
         let fresh = unseen_agent_items(&mut self.seen, &snap.actions);
         self.last = Some(snap.clone());
-        (WorkView { snapshot: snap, main_too_old: false, role, can_answer_deployments: true, notice: self.notice.clone() }, fresh)
+        (WorkView { snapshot: snap, main_too_old: false, role, can_answer_deployments: true, notice: self.notice.clone(), machine: String::new() }, fresh)
     }
 }
 
@@ -565,7 +570,8 @@ pub fn refresh(app: &AppHandle) -> WorkView {
     // Fresh lists only: a forge that failed, or that has not answered yet, keeps its rows.
     let forges = if reviews.fetched_at.is_some() { forges.into_iter().filter(|f| !reviews.errors.iter().any(|e| e.forge == *f)).collect() } else { vec![] };
     let inputs = Inputs { reviews, deployments, forges };
-    let (view, fresh) = state.work.lock().unwrap().view(role, &inputs, now_ms());
+    let (mut view, fresh) = state.work.lock().unwrap().view(role, &inputs, now_ms());
+    view.machine = this_name(&state);
     let _ = app.emit("work", &view);
     if role != NetworkRole::Assistant {
         let server = state.network.lock().unwrap().server.clone();
@@ -892,6 +898,37 @@ pub(crate) fn work_reopen(app: AppHandle, id: String) -> Result<Option<ActionIte
     submit(&app, by_you(OpKind::Reopen { item: id }))
 }
 
+/// The running session Maya's brain says holds a to-do.
+#[derive(Serialize)]
+pub(crate) struct Picked {
+    session: String,
+    why: String,
+}
+
+/// Maya's brain picks, from `candidates`, the running session already working
+/// on `task`; None when none fits or the brain gave no answer.
+#[tauri::command(async)]
+pub(crate) fn pick_session(app: AppHandle, task: String, candidates: Vec<Candidate>) -> Option<Picked> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let state = app.state::<AppState>();
+    let (brain, model, maya_dir) = {
+        let store = state.store.lock().unwrap();
+        let c = &store.config;
+        (c.brain(), c.brain_model().map(String::from), store.claude_dir().join("maya"))
+    };
+    // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
+    let answer = launch::find_binary(brain)
+        .ok()
+        .and_then(|binary| launch::oneshot_text(brain, &binary, model.as_deref(), &session_pick::pick_prompt(&task, &candidates), &maya_dir, launch::CLASSIFIER_TIMEOUT))
+        .and_then(|reply| session_pick::parse_pick(&reply, &candidates));
+    if answer.is_none() {
+        log::line("app", "my work: Maya picked no running session for a to-do");
+    }
+    answer.map(|(session, why)| Picked { session, why })
+}
+
 /// Approve or Reject on a To do deployment row: here on a main, else at the main.
 #[tauri::command(async)]
 pub(crate) fn work_deployment(app: AppHandle, repo: String, run_id: u64, environment_ids: Vec<u64>, approve: bool) -> Result<(), String> {
@@ -1137,9 +1174,10 @@ mod tests {
 
     #[test]
     fn the_view_is_camel_case_with_its_role() {
-        let view = WorkView { snapshot: WorkSnapshot::default(), main_too_old: true, role: Role::Assistant, can_answer_deployments: false, notice: None };
+        let view = WorkView { snapshot: WorkSnapshot::default(), main_too_old: true, role: Role::Assistant, can_answer_deployments: false, notice: None, machine: "Mac".into() };
         let v = serde_json::to_value(&view).unwrap();
         assert_eq!(v["mainTooOld"], true);
+        assert_eq!(v["machine"], "Mac");
         assert_eq!(v["canAnswerDeployments"], false);
         assert_eq!(v["role"], "assistant");
         assert!(v["snapshot"]["deploymentsChecked"].is_boolean());

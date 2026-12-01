@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import css from "./mobile.css?raw";
 import { makeClickGuard } from "../clickguard";
 import { renderMyWork, type MyWorkDeps } from "../mywork";
-import type { ActionItem, Card, DeploymentRun, WorkView } from "../types";
+import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "../types";
 import type { NetworkStatus } from "./network";
 import { MY_WORK_TAP, RESUME_FROM_SESSIONS, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
 import { renderWorkStrip, wireWorkStrip } from "./strip";
@@ -157,6 +157,22 @@ describe("My Work on the phone", () => {
     root.querySelector<HTMLButtonElement>("[data-action=todo-add]")!.click();
     await flush();
     expect(d.invoke).toHaveBeenCalledWith("work_add", { title: "Rotate the token", detail: "before Friday", link: "https://x.test" });
+  });
+
+  it("routes ▷ with rules only, and Review as before, having no brain or review prompt", () => {
+    const d = deps();
+    const a = item("a", { title: "Rotate the token", source: { machine: "", dir: "/w", harness: "claude-code" } });
+    const older = { ...card("older", "idle"), stateSince: NOW - 2 * H };
+    const newer = card("newer", "idle");
+    const p: ReviewPr = { number: 1, forge: "github", repo: "acme/w", title: "pr 1", author: "omar", url: "https://github.com/acme/w/pull/1", isDraft: false, updatedAt: new Date(NOW - H).toISOString(), reasons: ["review"], myReview: null, prReview: null, prReviewers: [] };
+    renderMyWork(root, view({ actions: [a], prs: [p] }), [older, newer], NOW, d, { layout: "phone" });
+    root.querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
+    const preset = vi.mocked(d.startFor).mock.calls[0]![0];
+    expect(preset.sendTo?.picked).toBe("newer");
+    expect(preset.sendTo?.check).toBeUndefined();
+    root.querySelector<HTMLButtonElement>("[aria-label=Review]")!.click();
+    expect(d.review).toHaveBeenCalledTimes(1);
+    expect(d.startFor).toHaveBeenCalledTimes(1);
   });
 
   it("the desktop keeps its folder", async () => {

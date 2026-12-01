@@ -989,6 +989,9 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 .tick:disabled { opacity: .6; cursor: default; }
 .todo__row--done .todo__body { opacity: .55; }
 .todo__row--done .todo__title { text-decoration: line-through; }
+/* Went away while the list was held under the pointer: greyed in place until the hold ends. */
+.todo__row--gone { opacity: .45; }
+.todo__row--gone .todo__body { opacity: 1; }
 .resume__row--focus { border-color: var(--gold-deep); box-shadow: inset 0 0 0 1px var(--gold-deep); }
 
 /* The light theme. The dark look above is the default and is not touched: every

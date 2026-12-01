@@ -757,6 +757,16 @@ fn review_pr_for(state: &AppState, forge: Option<GitProvider>, repo: &str, numbe
     state.reviews.lock().unwrap().prs.iter().find(|p| p.forge == forge && p.repo == repo && p.number == number).cloned().ok_or("That pull request is no longer on the list.".into())
 }
 
+/// The review prompt for a listed PR, for a session that is already running:
+/// the Settings template, without the built-in sentence that says the pull
+/// request is checked out in the folder.
+#[tauri::command(async)]
+fn review_prompt(state: TauriState<AppState>, forge: Option<GitProvider>, repo: String, number: u64) -> Result<String, String> {
+    let pr = review_pr_for(&state, forge, &repo, number)?;
+    let template = state.store.lock().unwrap().config.review_prompt.clone();
+    Ok(reviews::render_prompt(&template, &pr, false))
+}
+
 /// Opens a listed PR in the browser; the URL comes from the fetched list.
 #[tauri::command(async)]
 fn open_review_pr(state: TauriState<AppState>, forge: Option<GitProvider>, repo: String, number: u64) -> Result<(), String> {
@@ -2200,6 +2210,7 @@ pub fn run() {
             clones_dir,
             open_review_pr,
             review_pr,
+            review_prompt,
             list_project_dirs,
             project_folder_of,
             list_resumable_sessions,
@@ -2271,7 +2282,8 @@ pub fn run() {
             work_app::work_edit,
             work_app::work_close,
             work_app::work_reopen,
-            work_app::work_deployment
+            work_app::work_deployment,
+            work_app::pick_session
         ])
         .setup(move |app| {
             let log_path = dir.join("maya").join("maya.log");

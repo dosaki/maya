@@ -1,3 +1,11 @@
+# 0.66.0
+
+## New
+
+- The buttons on My Work now offer the session that is already on the job. The start button on an action item, Review on a pull request that asks for your review, and a new "Address the review" button on your own pull request with changes requested open the form with a "Send to" choice at the top. It is set to the running session that fits: the one that added the item, the one working on the pull request, or an idle one in the project on the computer where the item was added. When that is not clear, Maya checks which one fits and says "Maya is checking…".
+- You still choose before anything is sent. Pick the session and press Send to type the prompt into it, or choose "New session" (or "New review session" for Review) to start a new one as before. A session that waits for a decision is listed but cannot be chosen. On the phone, the start button and Address the review pick by simple rules only, and Review works as it did.
+- The To do list holds still while your pointer is over it, and for a second after it leaves. An item you cross off stays where it is, an item that disappears stays greyed in place, and new items go to the bottom. On the phone, the same holds while your finger is on the list.
+
 # 0.65.1
 
 ## Fixed

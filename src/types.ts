@@ -563,4 +563,6 @@ export interface WorkView {
   role: "main" | "assistant" | "standalone";
   canAnswerDeployments: boolean;
   notice: string | null;
+  /** This Maya's name, as an item's `source.machine` names it; absent on the phone. */
+  machine?: string;
 }

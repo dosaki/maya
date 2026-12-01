@@ -1239,6 +1239,13 @@ mod tests {
     }
 
     #[test]
+    fn review_prompt_for_a_running_session_drops_the_checked_out_sentence() {
+        let p = render_prompt("", &pr(), false);
+        assert_eq!(p, DEFAULT_REVIEW_PROMPT.replace(" The pull request is checked out in this folder.", "").replace("{number}", "451").replace("{repo}", "Org/bedrock").replace("{url}", "https://github.com/Org/bedrock/pull/451"));
+        assert!(!p.contains("checked out") && !p.contains('{'), "{p}");
+    }
+
+    #[test]
     fn the_review_prompt_fills_placeholders_or_appends_the_pr() {
         let d = render_prompt("", &pr(), true);
         assert!(d.starts_with("Review pull request #451 of Org/bedrock (https://github.com/Org/bedrock/pull/451). The pull request is checked out in this folder. Make use"), "{d}");

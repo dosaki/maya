@@ -12,8 +12,9 @@ import { renderCard } from "./card";
 import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
-import { buildTodo, startPreset, type OpenTarget, type TodoRow } from "./mywork-model";
-import type { NewSessionPreset } from "./newsession";
+import { addressPrompt, buildTodo, startPreset, taskText, type OpenTarget, type TodoRow } from "./mywork-model";
+import type { NewSessionPreset, SendTo } from "./newsession";
+import { candidateOf, fitSessions, needsCheck, sendable, type Candidate, type FitTask } from "./session-fit";
 import type { ActionItem, Card, CardState, ReviewPr, WorkView } from "./types";
 
 export interface MyWorkDeps {
@@ -37,6 +38,19 @@ export interface MyWorkDeps {
   cards: CardDeps;
   /** Which question of a card's ask to show, as the board does. */
   nextFor?(card: Card): number;
+  /** Where Maya clones a PR to review it; what tells a review session by its folder. */
+  clonesDir?: () => string | null;
+  /**
+   * Maya's brain picks one of `candidates` for `task`, with a reason; null
+   * for none or no answer. Without it (the phone) the rules alone decide.
+   */
+  pickSession?(task: string, candidates: Candidate[]): Promise<{ session: string; why: string } | null>;
+  /**
+   * The configured review prompt for `pr`, for a session that has not
+   * checked it out. Without it (the phone) Review starts a review session
+   * at once, as the Pull Requests tab's does.
+   */
+  reviewPrompt?(pr: ReviewPr): Promise<string>;
 }
 
 /** One of the page's columns: To do, and the board's four. */
@@ -54,6 +68,9 @@ export interface MyWorkOptions {
   /** The phone's shown column; To do when not said. */
   column?: MyWorkColumn;
 }
+
+/** How long the To do list stays held after the pointer leaves it. */
+export const HOLD_MS = 1000;
 
 export const TOO_OLD = "Your main Maya is too old for My Work.";
 export const ON_THE_MAIN = "Answer it on the main";
@@ -85,13 +102,35 @@ const PAIRS: Record<Pair, { name: string; columns: [CardState, string][] }> = {
   rest: { name: "Idle · Completed", columns: [["idle", "Idle"], ["completed", "Completed"]] },
 };
 
+/**
+ * The To do list held still while the pointer is over it: the rows keep
+ * `order`, and a row that went away is drawn from `last`, greyed.
+ */
+interface Hold {
+  order: string[];
+  /** Each held row as last drawn. */
+  last: Map<string, TodoRow>;
+  /** Ends the hold, once the pointer has left. */
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** A row as the list draws it: `gone` when it went away while the list was held. */
+interface Shown {
+  row: TodoRow;
+  gone: boolean;
+}
+
 interface Page {
   view: WorkView | null;
   board: Card[];
   now: number;
   deps: MyWorkDeps;
   opts: MyWorkOptions;
+  /** The live rows, in the list's own order; what a click acts on. */
   rows: TodoRow[];
+  /** The rows as drawn: `rows`, or in the held order while held. */
+  shown: Shown[];
+  hold: Hold | null;
   ui: Ui;
 }
 
@@ -131,7 +170,7 @@ function given(v: string | undefined): string | null {
 export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
   let page = pages.get(root);
   if (!page) {
-    page = { view, board, now, deps, opts, rows: [], ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active" } };
+    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active" } };
     pages.set(root, page);
     wire(root, page);
   }
@@ -145,6 +184,9 @@ function phone(page: Page): boolean {
 
 function paint(root: HTMLElement, page: Page): void {
   page.rows = page.view && !page.view.mainTooOld ? buildTodo(page.view, page.board, page.now) : [];
+  // The phone's other columns take the To do list off screen: nothing to hold.
+  if (phone(page) && (page.opts.column ?? "todo") !== "todo") endHold(page);
+  page.shown = held(page);
   const fresh = el("div", phone(page) ? "mywork mywork--phone" : "mywork");
   const columns: Record<MyWorkColumn, () => HTMLElement> = {
     todo: () => renderTodo(page),
@@ -158,6 +200,50 @@ function paint(root: HTMLElement, page: Page): void {
   const old = root.querySelector(":scope > .mywork");
   if (old) morph(old, fresh);
   else root.append(fresh);
+}
+
+/** The rows in the held order: kept rows first (a vanished one greyed), then new ones. */
+function held(page: Page): Shown[] {
+  const { hold, rows } = page;
+  if (!hold) return rows.map((row) => ({ row, gone: false }));
+  const live = new Map(rows.map((r) => [r.key, r]));
+  for (const r of rows) if (!hold.last.has(r.key)) hold.order.push(r.key);
+  const shown: Shown[] = [];
+  for (const key of hold.order) {
+    const r = live.get(key);
+    if (r) hold.last.set(key, r);
+    const row = r ?? hold.last.get(key);
+    if (row) shown.push({ row, gone: !r });
+  }
+  return shown;
+}
+
+/** The pointer is over the To do list (or a finger on it): hold it, or keep holding it. */
+function startHold(page: Page): void {
+  if (page.hold) {
+    if (page.hold.timer !== null) clearTimeout(page.hold.timer);
+    page.hold.timer = null;
+    return;
+  }
+  page.hold = { order: page.shown.map((s) => s.row.key), last: new Map(page.shown.map((s) => [s.row.key, s.row])), timer: null };
+}
+
+/** The pointer left the To do list: it sorts itself `HOLD_MS` later. */
+function releaseHold(root: HTMLElement, page: Page): void {
+  const hold = page.hold;
+  if (!hold) return;
+  if (hold.timer !== null) clearTimeout(hold.timer);
+  hold.timer = setTimeout(() => {
+    hold.timer = null;
+    if (page.hold !== hold) return;
+    page.hold = null;
+    paint(root, page);
+  }, HOLD_MS);
+}
+
+function endHold(page: Page): void {
+  if (page.hold?.timer != null) clearTimeout(page.hold.timer);
+  page.hold = null;
 }
 
 function head(title: string, count: string): HTMLElement {
@@ -242,7 +328,7 @@ function renderTodo(page: Page): HTMLElement {
   const list = el("div", "todo");
   list.append(addRow(ui, phone(page)));
   if (ui.more) list.append(moreFields(ui, phone(page)));
-  for (const r of rows) list.append(renderRow(r, page));
+  for (const { row, gone } of page.shown) list.append(gone ? goneRow(row, page.now) : renderRow(row, page));
   scroll.append(list);
   return col;
 }
@@ -395,6 +481,7 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
     add(review);
     forge(r.pr);
   } else if (r.kind === "myPr" && r.pr) {
+    if (r.review === "changesRequested") add(action(iconButton("play", "Address the review", "todo__btn"), "todo-address") as HTMLButtonElement);
     if (r.session) open();
     forge(r.pr);
   } else if (r.kind === "deployment" && r.run?.wait.kind === "approval") {
@@ -457,6 +544,25 @@ function renderRow(r: TodoRow, page: Page): HTMLElement {
   body.append(el("span", "todo__title", r.title), meta(r, page.now));
   row.append(body);
   if (!r.done) row.append(buttons(r, page));
+  return row;
+}
+
+/** A row that went away while the list was held: greyed, with nothing to press. */
+function goneRow(r: TodoRow, now: number): HTMLElement {
+  const row = el("div", `todo__row todo__row--${r.kind} todo__row--gone${r.done ? " todo__row--done" : ""}`);
+  row.dataset.row = r.key;
+  row.setAttribute("aria-disabled", "true");
+  const t = el("span", `tick tick--auto${r.done ? " tick--done" : ""}`);
+  t.setAttribute("aria-hidden", "true");
+  if (r.done) t.append(iconElement("tick", 12));
+  const body = el("div", "todo__body");
+  body.append(el("span", "todo__title", r.title), meta(r, now));
+  for (const a of body.querySelectorAll<HTMLElement>("[data-action]")) {
+    a.removeAttribute("data-action");
+    a.removeAttribute("role");
+    a.removeAttribute("tabindex");
+  }
+  row.append(t, body);
   return row;
 }
 
@@ -557,9 +663,18 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       return;
     case "todo-start": {
       const item = page.view?.snapshot.actions.find((a) => a.id === r.actionId);
-      if (item) deps.startFor(startPreset(item));
+      if (!item) return;
+      const task: FitTask = { kind: "action", source: item.source ?? null, link: item.link ?? null, here: page.view?.machine ?? null };
+      const sendTo = sendToFor(page, task, taskText({ kind: "action", item }), "New session");
+      deps.startFor({ ...startPreset(item), sendTo });
       return;
     }
+    case "todo-address":
+      if (r.pr) {
+        const sendTo = sendToFor(page, { kind: "myPr", pr: r.pr }, taskText({ kind: "myPr", pr: r.pr }), "New session");
+        deps.startFor({ prompt: addressPrompt(r.pr), machine: null, path: null, sendTo });
+      }
+      return;
     case "todo-open":
       if (r.session) deps.openSession(r.session);
       return;
@@ -567,7 +682,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (r.link) deps.invoke("open_url", { url: r.link }).catch((e) => deps.toast(String(e)));
       return;
     case "todo-review":
-      if (r.pr) deps.review(r.pr);
+      if (r.pr) void review(root, page, r.key, r.pr);
       return;
     case "todo-forge":
       if (!r.pr) return;
@@ -607,6 +722,46 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
   }
 }
 
+/**
+ * What the form's Send to offers for `task`: the fitting sessions, the one
+ * the rules pick (New when none matched), and Maya's brain asked when
+ * the rules tie or match nothing while sessions run.
+ */
+function sendToFor(page: Page, task: FitTask, text: string, newLabel: string, onNew?: () => void): SendTo {
+  const fit = fitSessions(task, page.board);
+  const pick = page.deps.pickSession;
+  const candidates = fit.tied.length > 1 ? fit.tied : fit.sessions.filter((c) => sendable(c).preselect);
+  const check = needsCheck(fit) && pick ? pick(text, candidates.map(candidateOf)).catch(() => null) : undefined;
+  return { sessions: fit.sessions, picked: fit.picked?.sessionId ?? null, check, newLabel, onNew };
+}
+
+/**
+ * Review on a PR asking for the user's review: the form with the review
+ * prompt when a running session fits (or Maya must check), whose New
+ * review session reviews as before; otherwise the review starts at once.
+ */
+async function review(root: HTMLElement, page: Page, key: string, pr: ReviewPr): Promise<void> {
+  const { deps } = page;
+  const task: FitTask = { kind: "review", pr, clonesDir: deps.clonesDir?.() ?? null };
+  const fit = fitSessions(task, page.board);
+  if (!deps.reviewPrompt || (!fit.matched && !needsCheck(fit))) return deps.review(pr);
+  if (page.ui.busy.has(key)) return;
+  page.ui.busy.add(key);
+  paint(root, page);
+  let prompt: string;
+  try {
+    prompt = await deps.reviewPrompt(pr);
+  } catch (e) {
+    deps.toast(String(e));
+    return;
+  } finally {
+    page.ui.busy.delete(key);
+    paint(root, page);
+  }
+  const sendTo = sendToFor(page, task, taskText({ kind: "review", pr }), "New review session", () => deps.review(pr));
+  deps.startFor({ prompt, machine: null, path: null, sendTo });
+}
+
 function onKey(root: HTMLElement, page: Page, ev: KeyboardEvent): void {
   const target = ev.target as HTMLElement;
   if (ev.key === "Enter" && target.matches(".todo__link")) {
@@ -630,6 +785,14 @@ function wire(root: HTMLElement, page: Page): void {
   root.addEventListener("click", (ev) => onClick(root, page, ev.target as Element));
   root.addEventListener("keydown", (ev) => onKey(root, page, ev));
   root.addEventListener("submit", (ev) => ev.preventDefault());
+  // The To do list holds still under the pointer. Enter and leave do not
+  // bubble: caught on the way down, and only the column's own.
+  const todoColumn = (t: EventTarget | null) => t instanceof Element && t.matches(".column--todo");
+  root.addEventListener("pointerenter", (ev) => todoColumn(ev.target) && startHold(page), true);
+  root.addEventListener("pointerleave", (ev) => todoColumn(ev.target) && releaseHold(root, page), true);
+  root.addEventListener("pointerdown", (ev) => {
+    if (ev.target instanceof Element && ev.target.closest(".column--todo")) startHold(page);
+  });
   // Through `page`, so a later render's deps are the ones used.
   wireCards(root, {
     get guard() {

@@ -3,6 +3,7 @@ import { setLocalMachine } from "./machines";
 import { comboLabel, defaultKeys, setKeyBindings } from "./keys";
 import { CLAUDE_AGENT, folderFor, optionFields, presetMachine, renderNewSession, type AgentInfo, type NewSessionModel } from "./newsession";
 import styles from "./styles.css?raw";
+import type { Card } from "./types";
 
 const handlers = () => ({ onStart: vi.fn(), onClose: vi.fn(), onOpenSettings: vi.fn(), onMachine: vi.fn(), onAgent: vi.fn(), onModel: vi.fn() });
 const base: NewSessionModel = {
@@ -351,5 +352,40 @@ describe("a preset's machine and folder", () => {
     expect(presetMachine("Gone", choices)).toBeNull();
     expect(presetMachine(null, choices)).toBeNull();
     expect(presetMachine("", choices)).toBeNull();
+  });
+});
+
+describe("Send to", () => {
+  const card = (sessionId: string, over: Partial<Card>): Card =>
+    ({ sessionId, pid: 1, name: "c", cwd: "/d/maya", state: "idle", stateSince: 0, snippet: "", awaiting: null, hasInbox: false, harness: "claude-code", pr: null, context: null, ...over }) as Card;
+
+  it("sets session names as text and shows a busy session's hint under the field", () => {
+    const busy = card("s1", { name: "<b>busy</b>", state: "working" });
+    const sendTo = { sessions: [busy], picked: "s1", newLabel: "New session" };
+    const h = { ...handlers(), onSend: vi.fn() };
+    const el = renderNewSession({ ...base, prompt: "go", sendTo, sendTarget: "s1" }, h);
+    const opt = el.querySelector<HTMLOptionElement>("select[name=sendTo] option")!;
+    expect(opt.textContent).toBe("<b>busy</b> · working");
+    expect(opt.querySelector("b")).toBeNull();
+    expect(el.querySelector(".newsession__hint")?.textContent).toBe("Gets this when it finishes its current step");
+    el.querySelector<HTMLButtonElement>(".newsession__actions button")!.click();
+    expect(h.onSend).toHaveBeenCalledWith("s1", "go");
+    expect(h.onStart).not.toHaveBeenCalled();
+  });
+
+  it("New review session renders only Send to and Start, which calls onNew", () => {
+    const sendTo = { sessions: [card("s1", { name: "maya-fix" })], picked: null, newLabel: "New review session", onNew: vi.fn() };
+    const h = { ...handlers(), onNew: vi.fn() };
+    const el = renderNewSession({ ...base, prompt: "", agentsLoaded: false, sendTo, sendTarget: null }, h);
+    expect([...el.querySelectorAll("select, input, textarea")].map((n) => n.getAttribute("name"))).toEqual(["sendTo"]);
+    const start = el.querySelector<HTMLButtonElement>(".newsession__actions button")!;
+    expect(start.textContent).toBe("Start");
+    start.click();
+    expect(h.onNew).toHaveBeenCalledTimes(1);
+    expect(h.onStart).not.toHaveBeenCalled();
+  });
+
+  it("without Send to renders no Send to field", () => {
+    expect(renderNewSession(base, handlers()).querySelector("select[name=sendTo]")).toBeNull();
   });
 });
