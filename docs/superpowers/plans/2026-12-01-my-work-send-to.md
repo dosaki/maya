@@ -126,11 +126,42 @@
 - [ ] **Step 4:** tests pass; `pnpm test`, `tsc` clean.
 - [ ] **Step 5: Commit** `feat: offer the running session that fits from My Work's buttons`.
 
-### Task 5: Docs and release 0.66.0
+### Task 5: Hold the To do list still under the pointer
+
+User request (2026-12-01, approved design): when an item is ticked, it stays where it is while the pointer is over the To do column, and for 1 second after the pointer leaves, so the user does not click another row's buttons by accident.
+
+**Files:**
+- Modify: `src/mywork.ts` (page state, `paint`/`renderTodo` ordering, pointer listeners in `wire`)
+- Test: `src/mywork.test.ts`
+
+**Interfaces:**
+- Produces: `export const HOLD_MS = 1000;` in `src/mywork.ts`; `Ui.hold: { order: string[]; gone: Map<string, TodoRow> } | null` (or equivalent private state); no change to `MyWorkDeps`.
+
+**Behaviour (the approved design):**
+- While the pointer is over the To do column (`pointerenter` on `.column--todo`, delegated from the pane), rows keep the order they had when the pointer came in: a ticked item crosses off in place, a PR row that ticked itself stays in place, edits change a row's text in place.
+- `HOLD_MS` after `pointerleave` the hold ends and the page repaints in the normal order (done rows at the bottom). Coming back in before then cancels the timer and keeps the hold.
+- A row whose key disappears while held stays in its place, rendered greyed (`todo__row--gone`) with no buttons and an inert tick, until the hold ends.
+- A row whose key is new while held is appended after the held rows.
+- Touch works the same through pointer events: the hold starts on `pointerdown`/`pointerenter` in the column and ends `HOLD_MS` after the pointer leaves (a finger lift fires `pointerleave`).
+- Repaints still use `morph`; the held rows keep their nodes.
+
+- [ ] **Step 1: Failing tests** in `src/mywork.test.ts` (use `vi.useFakeTimers()`; dispatch `new PointerEvent("pointerenter")`/`"pointerleave"` on the `.column--todo` element — jsdom lacks `PointerEvent` in older versions, so fall back to `new Event("pointerenter")` if needed):
+  - `it("a ticked item keeps its place while the pointer is over the list")`: items a, b, c open; pointer enters; re-render with b closed as done → row order still a, b, c and b has `todo__row--done`.
+  - `it("the list sorts itself HOLD_MS after the pointer leaves")`: continue: pointerleave; advance `HOLD_MS - 1` → still a, b, c; advance 1 → a, c, b.
+  - `it("coming back in before the second is up keeps the hold")`: pointerleave, advance 500, pointerenter, advance 1000 → order unchanged.
+  - `it("a row that disappears while held stays greyed in place")`: held, re-render without b → a, b, c with b `todo__row--gone` and no buttons in it; after leave + `HOLD_MS` → a, c.
+  - `it("a new row while held goes last")`: held, re-render adding d (newest) → a, b, c, d; after the hold ends d moves to its sorted place.
+  - `it("with no pointer over the list, nothing is held")`: re-render with b done and no pointer events → b at the bottom at once.
+- [ ] **Step 2:** `pnpm vitest run src/mywork.test.ts` — FAIL.
+- [ ] **Step 3: Implement.** Keep the hold on the `Page` (not module state). `pointerenter` captures the current `page.rows` keys as the order; each paint while held orders fresh rows by that list, keeps vanished rows (last rendered copy, marked gone), appends new ones. `pointerleave` sets a `HOLD_MS` timer that clears the hold and calls `paint`; clear the timer on re-enter. Do not let the hold affect the Working/Awaiting/Idle/Completed columns.
+- [ ] **Step 4:** tests pass; `pnpm test`, `tsc` clean.
+- [ ] **Step 5: Commit** `feat: hold My Work's To do list still while the pointer is over it`.
+
+### Task 6: Docs and release 0.66.0
 
 **Files:** `docs/DEVELOPING.md` (My Work "The page" bullet: Send to, the rules, the brain check, `pick_session`, `review_prompt`), `README.md` (the My Work line: Maya offers the session already on it), `RELEASE_NOTES.md` (`# 0.66.0`, `## New`), version files.
 
-- [ ] **Step 1:** Edit the docs; release notes in plain words: the buttons offer the session already working on it (the one that added the item, or is on the PR, or is idle in the project), with Maya deciding when it is unclear; you still choose before anything is sent; a new session stays one choice away; Review and Address the review on your PR do the same.
+- [ ] **Step 1:** Edit the docs (also describe the To do hold); release notes in plain words, including that a crossed-off item stays put while your pointer is over the list and moves down a second after you leave: the buttons offer the session already working on it (the one that added the item, or is on the PR, or is idle in the project), with Maya deciding when it is unclear; you still choose before anything is sent; a new session stays one choice away; Review and Address the review on your PR do the same.
 - [ ] **Step 2:** `sh scripts/set-version.sh 0.66.0`; check `Cargo.lock` changed.
 - [ ] **Step 3:** `pnpm test`, `pnpm exec tsc --noEmit`, `cargo test --workspace` (rerun a flaky fake-agent test once before debugging).
 - [ ] **Step 4:** Commit the docs (`docs: describe sending a My Work task to a running session`), then `chore(release): 0.66.0`.
