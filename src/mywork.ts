@@ -39,11 +39,13 @@ export interface MyWorkDeps {
   nextFor?(card: Card): number;
 }
 
-/** One of the page's four columns. */
-export type MyWorkColumn = "todo" | "working" | "awaiting" | "completed";
+/** One of the page's columns: To do, and the board's four. */
+export type MyWorkColumn = "todo" | "working" | "awaiting" | "idle" | "completed";
 
 /**
- * How the page is laid out: the desktop's four columns side by side, or
+ * How the page is laid out: the desktop's To do beside a pair of the
+ * board's columns (Working and Awaiting decision, or Idle and Completed,
+ * picked by two tabs), or
  * the phone's one column at a time (chosen by its strip), with each row's
  * buttons under its text and no folder in the add row's More.
  */
@@ -73,7 +75,15 @@ interface Ui {
   dirs: string[] | null;
   /** Rows (or "add") with a command in flight: their buttons wait. */
   busy: Set<string>;
+  /** The desktop's pair of card columns: Working and Awaiting decision, or Idle and Completed. */
+  pair: Pair;
 }
+
+type Pair = "active" | "rest";
+const PAIRS: Record<Pair, { name: string; columns: [CardState, string][] }> = {
+  active: { name: "Working · Awaiting decision", columns: [["working", "Working"], ["awaiting", "Awaiting decision"]] },
+  rest: { name: "Idle · Completed", columns: [["idle", "Idle"], ["completed", "Completed"]] },
+};
 
 interface Page {
   view: WorkView | null;
@@ -121,7 +131,7 @@ function given(v: string | undefined): string | null {
 export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
   let page = pages.get(root);
   if (!page) {
-    page = { view, board, now, deps, opts, rows: [], ui: { editing: null, more: false, dirs: null, busy: new Set() } };
+    page = { view, board, now, deps, opts, rows: [], ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active" } };
     pages.set(root, page);
     wire(root, page);
   }
@@ -140,10 +150,11 @@ function paint(root: HTMLElement, page: Page): void {
     todo: () => renderTodo(page),
     working: () => cardColumn(page, "working", "Working"),
     awaiting: () => cardColumn(page, "awaiting", "Awaiting decision"),
+    idle: () => cardColumn(page, "idle", "Idle"),
     completed: () => cardColumn(page, "completed", "Completed"),
   };
-  const shown: MyWorkColumn[] = phone(page) ? [page.opts.column ?? "todo"] : ["todo", "working", "awaiting", "completed"];
-  fresh.append(...shown.map((c) => columns[c]()));
+  if (phone(page)) fresh.append(columns[page.opts.column ?? "todo"]());
+  else fresh.append(renderTodo(page), pairColumns(page));
   const old = root.querySelector(":scope > .mywork");
   if (old) morph(old, fresh);
   else root.append(fresh);
@@ -165,6 +176,36 @@ function cardColumn(page: Page, state: CardState, title: string): HTMLElement {
   for (const c of cards) list.append(renderCard(c, page.now, page.deps.nextFor?.(c) ?? 0));
   col.append(head(title, String(cards.length)), list);
   return col;
+}
+
+/** The two tabs and the pair of card columns the chosen one shows. */
+function pairColumns(page: Page): HTMLElement {
+  const box = el("section", "mywork__pair");
+  const tabs = el("div", "mywork__tabs");
+  tabs.setAttribute("role", "group");
+  tabs.setAttribute("aria-label", "Sessions");
+  for (const pair of ["active", "rest"] as const) {
+    const { name, columns } = PAIRS[pair];
+    const b = el("button", `mywork__tab mywork__tab--${pair}`);
+    b.type = "button";
+    b.dataset.action = "work-pair";
+    b.dataset.pair = pair;
+    b.setAttribute("aria-pressed", String(page.ui.pair === pair));
+    const count = page.board.filter((c) => columns.some(([state]) => state === c.state)).length;
+    b.append(el("span", "mywork__tab-name", name), el("span", "mywork__tab-count", String(count)));
+    tabs.append(b);
+  }
+  const cols = el("div", "mywork__cols");
+  // Keyed by state, so a tab switch never turns one tab's column (and its scroll) into the other's.
+  cols.append(
+    ...PAIRS[page.ui.pair].columns.map(([state, title]) => {
+      const col = cardColumn(page, state, title);
+      col.dataset.key = `column:${state}`;
+      return col;
+    }),
+  );
+  box.append(tabs, cols);
+  return box;
 }
 
 /** The Idle column's + and Resume, under the To do heading. */
@@ -489,6 +530,14 @@ function toggleMore(root: HTMLElement, page: Page): void {
 function onClick(root: HTMLElement, page: Page, target: Element): void {
   const control = target.closest<HTMLElement>("[data-action]");
   const name = control?.dataset.action;
+  if (name === "work-pair") {
+    const pair = control?.dataset.pair;
+    if ((pair === "active" || pair === "rest") && pair !== page.ui.pair) {
+      page.ui.pair = pair;
+      paint(root, page);
+    }
+    return;
+  }
   if (!control || !name?.startsWith("todo-") || (control as HTMLButtonElement).disabled) return;
   if (name === "todo-more") return toggleMore(root, page);
   if (name === "todo-add") return void addItem(root, page);

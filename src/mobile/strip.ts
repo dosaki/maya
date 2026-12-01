@@ -67,11 +67,12 @@ export function renderStrip(counts: Record<CardState, number>, visible: number[]
 }
 
 /** The My Work tab's columns, in the strip's order. */
-export type WorkColumn = "todo" | "working" | "awaiting" | "completed";
+export type WorkColumn = "todo" | "working" | "awaiting" | "idle" | "completed";
 export const WORK_COLUMNS: { column: WorkColumn; title: string }[] = [
   { column: "todo", title: "To do" },
   { column: "working", title: "Working" },
   { column: "awaiting", title: "Awaiting" },
+  { column: "idle", title: "Idle" },
   { column: "completed", title: "Completed" },
 ];
 

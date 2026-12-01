@@ -3,8 +3,8 @@
 // selection, focus and a CSS transition go with the node. So a repaint
 // changes the nodes already on screen wherever the fresh render matches them.
 
-/** A card's session id (or a list row's `data-row`): keyed children are matched by it rather than by place. */
-const keyOf = (n: Node): string | null => (n instanceof Element ? (n.getAttribute("data-session-id") ?? n.getAttribute("data-row")) : null);
+/** A card's session id (or a list row's `data-row`, or any node's `data-key`): keyed children are matched by it rather than by place. */
+const keyOf = (n: Node): string | null => (n instanceof Element ? (n.getAttribute("data-session-id") ?? n.getAttribute("data-row") ?? n.getAttribute("data-key")) : null);
 
 const sameKind = (a: Node, b: Node): boolean =>
   a.nodeType === b.nodeType && (!(a instanceof Element) || a.tagName === (b as Element).tagName);

@@ -69,7 +69,7 @@ describe("My Work on the phone", () => {
     const board = [card("s1", "awaiting"), card("s2", "completed"), card("s3", "completed"), card("s4", "idle"), card("s5", "working")];
     const v = view({ actions: [item("a"), item("b"), item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })] });
     const counts = workCounts(v, board, NOW);
-    expect(counts).toEqual({ todo: 2, working: 1, awaiting: 1, completed: 2 });
+    expect(counts).toEqual({ todo: 2, working: 1, awaiting: 1, idle: 1, completed: 2 });
 
     const host = document.createElement("div");
     document.body.append(host);
@@ -77,12 +77,12 @@ describe("My Work on the phone", () => {
     wireWorkStrip(host, picked);
     host.append(renderWorkStrip(counts, "todo"));
     const tabs = [...host.querySelectorAll<HTMLButtonElement>(".strip__tab")];
-    expect(tabs.map((t) => t.dataset.workColumn)).toEqual(["todo", "working", "awaiting", "completed"]);
-    expect(tabs.map((t) => t.querySelector(".strip__name")?.textContent)).toEqual(["To do", "Working", "Awaiting", "Completed"]);
-    expect(tabs.map((t) => t.querySelector(".strip__count")?.textContent)).toEqual(["2", "1", "1", "2"]);
-    expect(tabs.map((t) => t.className)).toEqual(["strip__tab strip__tab--todo", "strip__tab strip__tab--working", "strip__tab strip__tab--awaiting", "strip__tab strip__tab--completed"]);
-    expect(tabs.map((t) => t.getAttribute("aria-pressed"))).toEqual(["true", "false", "false", "false"]);
-    tabs[3].click();
+    expect(tabs.map((t) => t.dataset.workColumn)).toEqual(["todo", "working", "awaiting", "idle", "completed"]);
+    expect(tabs.map((t) => t.querySelector(".strip__name")?.textContent)).toEqual(["To do", "Working", "Awaiting", "Idle", "Completed"]);
+    expect(tabs.map((t) => t.querySelector(".strip__count")?.textContent)).toEqual(["2", "1", "1", "1", "2"]);
+    expect(tabs.map((t) => t.className)).toEqual(["strip__tab strip__tab--todo", "strip__tab strip__tab--working", "strip__tab strip__tab--awaiting", "strip__tab strip__tab--idle", "strip__tab strip__tab--completed"]);
+    expect(tabs.map((t) => t.getAttribute("aria-pressed"))).toEqual(["true", "false", "false", "false", "false"]);
+    tabs[4].click();
     expect(picked).toHaveBeenCalledWith("completed");
 
     const d = deps();
@@ -92,6 +92,9 @@ describe("My Work on the phone", () => {
     renderMyWork(root, v, board, NOW, d, { layout: "phone", column: "completed" });
     expect([...root.querySelectorAll(".mywork > .column")].map((c) => c.className)).toEqual(["column column--completed"]);
     expect([...root.querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId).sort()).toEqual(["s2", "s3"]);
+    renderMyWork(root, v, board, NOW, d, { layout: "phone", column: "idle" });
+    expect([...root.querySelectorAll(".mywork > .column")].map((c) => c.className)).toEqual(["column column--idle"]);
+    expect([...root.querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s4"]);
     renderMyWork(root, v, board, NOW, d, { layout: "phone", column: "awaiting" });
     expect([...root.querySelectorAll(".mywork > .column")].map((c) => c.className)).toEqual(["column column--awaiting"]);
     expect(root.querySelectorAll(".mywork").length).toBe(1);
@@ -100,6 +103,7 @@ describe("My Work on the phone", () => {
   it("the strip's colours are To do gold, Working blue, Awaiting orange, Completed green", () => {
     expect(rule(".strip--work .strip__tab--todo")).toContain("border-bottom-color: var(--gold)");
     expect(rule(".strip--work .strip__tab--working")).toContain("border-bottom-color: var(--working)");
+    expect(rule(".strip--work .strip__tab--idle")).toContain("border-bottom-color: var(--idle)");
     expect(rule(".strip--work .strip__tab--awaiting")).toContain("border-bottom-color: var(--awaiting)");
     expect(rule(".strip--work .strip__tab--completed")).toContain("border-bottom-color: var(--completed)");
   });
@@ -162,7 +166,7 @@ describe("My Work on the phone", () => {
     await flush();
     expect(d.listDirs).toHaveBeenCalled();
     expect(root.querySelector("[name=dir]")).not.toBeNull();
-    expect(root.querySelectorAll(".mywork > .column").length).toBe(4);
+    expect(root.querySelectorAll(".mywork .column").length).toBe(3);
   });
 });
 
@@ -190,7 +194,7 @@ describe("the phone's My Work glue", () => {
   });
 
   it("counts nothing to do before the list comes, or from a main too old for it", () => {
-    expect(workCounts(null, [card("s1", "awaiting")], NOW)).toEqual({ todo: 0, working: 0, awaiting: 1, completed: 0 });
+    expect(workCounts(null, [card("s1", "awaiting")], NOW)).toEqual({ todo: 0, working: 0, awaiting: 1, idle: 0, completed: 0 });
     expect(workCounts(view({ actions: [item("a")] }, { mainTooOld: true }), [], NOW).todo).toBe(0);
   });
 });
