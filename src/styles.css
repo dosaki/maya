@@ -918,8 +918,8 @@ body { margin: 0; background: var(--bg); }
 .chat__cancel:hover, .chat__stop:hover, .chat__send:hover { border-color: var(--gold); }
 .chat__dormant { margin: 0; padding: 8px 12px; color: var(--muted); border: 1px dashed var(--border); border-radius: 8px; text-align: center; }
 
-/* My Work: one To do list, half as wide again, beside the board's Awaiting
-   decision and Completed columns; each column scrolls on its own. */
+/* My Work: the To do list beside the board's Working, Awaiting decision
+   and Completed columns, four equal widths; each column scrolls on its own. */
 #mywork { flex: 1; min-height: 0; display: flex; }
 .mywork { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 12px 16px; flex: 1; min-height: 0; overflow: hidden; }
 .column--todo { border-top-color: var(--gold); }

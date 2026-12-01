@@ -484,6 +484,31 @@ describe("new-session terminal pick", () => {
       expect(value("dir")).toBe("api");
     });
 
+    it("Start waits until the form has moved to the item's machine", async () => {
+      let land: (v: unknown) => void = () => undefined;
+      invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "list_machines" ? new Promise((r) => (land = r)) : answer(cmd, args)));
+      void openNewSession({ prompt: "Rotate the token", machine: "Laptop", path: "/x/maya" });
+      await settle();
+      const start = () => document.querySelector<HTMLButtonElement>("button[data-action=start]")!;
+      expect(start().disabled).toBe(true);
+      expect(start().title).toBe("Finding the item's machine…");
+      land([{ name: "Laptop", hostname: "laptop", platform: "macos", connected: true }]);
+      await settle();
+      expect(value("machine")).toBe("Laptop");
+      expect(start().disabled).toBe(false);
+    });
+
+    it("Start is free once the item's machine turns out not to be connected", async () => {
+      let land: (v: unknown) => void = () => undefined;
+      invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "list_machines" ? new Promise((r) => (land = r)) : answer(cmd, args)));
+      void openNewSession({ prompt: "Rotate the token", machine: "Gone", path: null });
+      await settle();
+      expect(document.querySelector<HTMLButtonElement>("button[data-action=start]")!.disabled).toBe(true);
+      land([]);
+      await settle();
+      expect(document.querySelector<HTMLButtonElement>("button[data-action=start]")!.disabled).toBe(false);
+    });
+
     it("a form opened from an item leaves the + draft alone", async () => {
       invoke.mockImplementation(answer);
       await openNewSession();

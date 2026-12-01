@@ -133,6 +133,8 @@ export interface NewSessionModel {
   worktree: boolean;
   /** The machine's agent listing has landed: until then Start waits, so a prompt cannot run under a provisional agent. */
   agentsLoaded: boolean;
+  /** Opened from an item that names a machine, and the machine list has not come yet: Start waits, so it cannot start here by mistake. */
+  findingMachine?: boolean;
   name: string;
   /** Where the machine can open a session; null when its Maya is too old to say, and then no pick is offered. */
   terminals: TerminalChoices | null;
@@ -361,8 +363,9 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   start.type = "button";
   start.dataset.action = "start";
   if (!m.agentsLoaded) start.title = "Finding the agents on this machine…";
+  if (m.findingMachine) start.title = "Finding the item's machine…";
   const sync = () => {
-    start.disabled = m.busy || !m.agentsLoaded || ta.value.trim() === "" || (remoteMachine && select.value === "");
+    start.disabled = m.busy || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || (remoteMachine && select.value === "");
   };
   const tryStart = () => {
     if (start.disabled) return;
@@ -640,6 +643,7 @@ export async function openNewSession(preset?: NewSessionPreset): Promise<void> {
       worktrees: true,
       worktree: false,
       agentsLoaded: false,
+      findingMachine: hasLocalMachine() && !!preset?.machine,
       name: preset ? "" : draftName,
       terminals: null,
       terminal: null,
@@ -655,6 +659,7 @@ export async function openNewSession(preset?: NewSessionPreset): Promise<void> {
     const listed = listing.then((machines) => {
       if (current !== me) return;
       me.model.machines = machineChoices(machines);
+      me.model.findingMachine = false;
       paint();
       // The item's own machine, when it is connected.
       const picked = presetMachine(me.preset?.machine ?? null, me.model.machines);

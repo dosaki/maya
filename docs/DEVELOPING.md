@@ -302,7 +302,7 @@ copy is in `mobile/`.
 - **The page.** Four columns: To do, then the board's Working, Awaiting
   decision and Completed cards (the phone shows one at a time, chosen by
   its strip). A PR or deployment row ends its grey line with
-  " · from <who>": the PR's author, the reviewers of the user's own PR,
+  " · from \<who>": the PR's author, the reviewers of the user's own PR,
   the run's actor; the main writes the same text into `recent`. An open
   action item's Start (`todo-start`) opens the + form with a
   `NewSessionPreset` (`startPreset`): the title, detail and link as the

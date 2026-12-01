@@ -14,7 +14,7 @@
 .strip__tab--working[aria-pressed="true"] { border-bottom-color: var(--working); }
 .strip__tab--completed[aria-pressed="true"] { border-bottom-color: var(--completed); }
 
-/* My Work: a strip of its three columns (To do, Awaiting, Completed, each
+/* My Work: a strip of its four columns (To do, Working, Awaiting, Completed, each
    in its colour with its count) over the one it shows, which scrolls. A
    row's buttons go under its text, right-aligned, in 44px squares. */
 #mywork { flex-direction: column; }
