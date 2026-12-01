@@ -429,4 +429,89 @@ describe("new-session terminal pick", () => {
     model.dispatchEvent(new Event("change"));
     expect(document.querySelector<HTMLSelectElement>("select[name=terminal]")!.value).toBe("iterm");
   });
+
+  describe("opened from an item", () => {
+    const dirsOf: Record<string, string[]> = { "": ["maya", "web"], Laptop: ["maya", "api"], Mini: ["api"] };
+    const answer = (cmd: string, args?: { machine?: string }) => {
+      if (cmd === "list_machines")
+        return Promise.resolve([
+          { name: "Laptop", hostname: "laptop", platform: "macos", connected: true },
+          { name: "Mini", hostname: "mini", platform: "linux", connected: true },
+        ]);
+      if (cmd === "list_project_dirs") return Promise.resolve(dirsOf[args?.machine ?? ""] ?? []);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true });
+      if (cmd === "start_session") return Promise.resolve({ dir: "/x/dev/maya", how: "chosen" });
+      return Promise.reject(new Error("unexpected " + cmd));
+    };
+    const value = (name: string) => document.querySelector<HTMLSelectElement | HTMLTextAreaElement>(`[name=${name}]`)!.value;
+    const settle = async () => {
+      for (let i = 0; i < 4; i++) await flush();
+    };
+
+    it("a preset fills the prompt and picks the item's machine and folder", async () => {
+      invoke.mockImplementation(answer);
+      await openNewSession({ prompt: "Rotate the token\n\nhttps://x", machine: "Laptop", path: "/Users/me/dev/maya" });
+      await settle();
+      expect(value("prompt")).toBe("Rotate the token\n\nhttps://x");
+      expect(value("machine")).toBe("Laptop");
+      expect(value("dir")).toBe("maya");
+    });
+
+    it("a preset with an unknown machine stays on this computer and lets Maya choose", async () => {
+      invoke.mockImplementation(answer);
+      await openNewSession({ prompt: "Rotate the token", machine: "Gone", path: "/Users/me/elsewhere" });
+      await settle();
+      expect(value("machine")).toBe("");
+      expect(value("dir")).toBe("");
+      expect(value("prompt")).toBe("Rotate the token");
+    });
+
+    it("a machine switch looks for the item's folder again", async () => {
+      invoke.mockImplementation(answer);
+      await openNewSession({ prompt: "p", machine: null, path: "/x/maya" });
+      await settle();
+      expect(value("dir")).toBe("maya");
+      const machine = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
+      machine.value = "Laptop";
+      machine.dispatchEvent(new Event("change"));
+      await settle();
+      expect(value("dir")).toBe("maya");
+      const again = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
+      again.value = "Mini";
+      again.dispatchEvent(new Event("change"));
+      await settle();
+      // No maya there: the assistant's usual first folder.
+      expect(value("dir")).toBe("api");
+    });
+
+    it("a form opened from an item leaves the + draft alone", async () => {
+      invoke.mockImplementation(answer);
+      await openNewSession();
+      await settle();
+      const typed = document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!;
+      typed.value = "my draft";
+      closeNewSession();
+
+      await openNewSession({ prompt: "from the item", machine: null, path: null });
+      await settle();
+      document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!.value = "from the item, edited";
+      closeNewSession();
+      await openNewSession();
+      await settle();
+      expect(value("prompt")).toBe("my draft");
+      closeNewSession();
+
+      await openNewSession({ prompt: "start me", machine: null, path: "/x/maya" });
+      await settle();
+      document.querySelector<HTMLButtonElement>("button[data-action=start]")!.click();
+      await settle();
+      expect(invoke).toHaveBeenCalledWith("start_session", expect.objectContaining({ prompt: "start me", dir: "maya" }));
+      closeNewSession();
+      await openNewSession();
+      await settle();
+      expect(value("prompt")).toBe("my draft");
+      // The draft is module state: empty it for the other tests.
+      document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!.value = "";
+    });
+  });
 });

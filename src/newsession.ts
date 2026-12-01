@@ -84,6 +84,28 @@ export function renderChoice(name: string, label: string, choices: [string, stri
 
 export type { MachineChoice } from "./machines";
 
+/** What a form opened from a My Work item starts with: its prompt, and where it came from. */
+export interface NewSessionPreset {
+  prompt: string;
+  /** The machine the item came from, by name; null when not known. */
+  machine: string | null;
+  /** The folder the item came from, as that machine wrote it; null when not known. */
+  path: string | null;
+}
+
+/** The offered folder `path` is in: its last segment (by / or \\) that `dirs` lists. */
+export function folderFor(path: string, dirs: string[]): string | null {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) if (dirs.includes(parts[i])) return parts[i];
+  return null;
+}
+
+/** The machine choice named `name`, when one is offered (never this computer's ""). */
+export function presetMachine(name: string | null, choices: MachineChoice[]): string | null {
+  if (!name) return null;
+  return choices.find((c) => c.value === name)?.value ?? null;
+}
+
 export interface NewSessionModel {
   dirs: string[];
   dir: string | null;
@@ -367,7 +389,8 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   return root;
 }
 
-let current: { model: NewSessionModel; keyHandler: (e: KeyboardEvent) => void } | null = null;
+/** The open form; `preset` when it was opened from a My Work item, which keeps it off the + draft. */
+let current: { model: NewSessionModel; keyHandler: (e: KeyboardEvent) => void; preset: NewSessionPreset | null } | null = null;
 let draft = "";
 let draftName = "";
 /** The last options per agent; unlike the prompt they are kept after a start. */
@@ -468,6 +491,18 @@ async function loadDirs(machine: string): Promise<void> {
   try {
     const dirs = await invoke<string[]>("list_project_dirs", { machine });
     if (current !== me || me.model.machine !== machine) return;
+    if (me.preset?.path) {
+      const folder = folderFor(me.preset.path, dirs);
+      if (folder) {
+        // Read the screen first, so the repaint below cannot take the old (empty) folder back.
+        capture();
+        me.model.dirs = dirs;
+        me.model.dir = folder;
+        me.model.needsSetup = false;
+        repaint();
+        return;
+      }
+    }
     me.model.dirs = dirs;
     // An assistant with no folders has no projects directory set over there.
     me.model.needsSetup = machine !== "" && dirs.length === 0;
@@ -550,8 +585,10 @@ async function start(machine: string, dir: string | null, prompt: string, choice
   paint();
   try {
     const r = await invoke<StartResult>("start_session", { dir, prompt, options: choices, machine });
-    draft = "";
-    draftName = "";
+    if (!me.preset) {
+      draft = "";
+      draftName = "";
+    }
     // The prompt is spent: closing the form, which the opener below does, must not keep it as a draft.
     me.model.done = true;
     // A Native session's terminal opens at once, in place of this form.
@@ -579,7 +616,8 @@ async function start(machine: string, dir: string | null, prompt: string, choice
   }
 }
 
-export async function openNewSession(): Promise<void> {
+/** Opens the + form; with a `preset`, filled in from a My Work item. */
+export async function openNewSession(preset?: NewSessionPreset): Promise<void> {
   closeNewSession();
   const keyHandler = (e: KeyboardEvent) => {
     if (e.key === "Escape") closeNewSession();
@@ -588,7 +626,7 @@ export async function openNewSession(): Promise<void> {
     model: {
       dirs: [],
       dir: null,
-      prompt: draft,
+      prompt: preset ? preset.prompt : draft,
       options: optionsFor("claude-code"),
       status: null,
       busy: false,
@@ -602,23 +640,29 @@ export async function openNewSession(): Promise<void> {
       worktrees: true,
       worktree: false,
       agentsLoaded: false,
-      name: draftName,
+      name: preset ? "" : draftName,
       terminals: null,
       terminal: null,
     },
     keyHandler,
+    preset: preset ?? null,
   };
   document.addEventListener("keydown", keyHandler);
   paint();
   const listing = invoke<MachineInfo[]>("list_machines").catch(() => [] as MachineInfo[]);
   if (hasLocalMachine()) {
-    void listing.then((machines) => {
-      if (!current) return;
-      current.model.machines = machineChoices(machines);
+    const me = current;
+    const listed = listing.then((machines) => {
+      if (current !== me) return;
+      me.model.machines = machineChoices(machines);
       paint();
+      // The item's own machine, when it is connected.
+      const picked = presetMachine(me.preset?.machine ?? null, me.model.machines);
+      if (picked && picked !== me.model.machine) return chooseMachine(picked);
     });
     void loadAgents("");
     await loadDirs("");
+    await listed;
     return;
   }
   // No sessions here: the first connected assistant is the machine, or there is nothing to start.
@@ -630,7 +674,7 @@ export async function openNewSession(): Promise<void> {
     paint();
     return;
   }
-  await chooseMachine(machines[0].value);
+  await chooseMachine(presetMachine(current.preset?.machine ?? null, machines) ?? machines[0].value);
 }
 
 export function closeNewSession(): void {
@@ -639,8 +683,9 @@ export function closeNewSession(): void {
   const ta = host?.querySelector<HTMLTextAreaElement>("textarea[name=prompt]");
   const name = host?.querySelector<HTMLInputElement>("input[name=name]");
   // Keep the drafts even mid-start; only a successful start spends them.
-  if (ta && !current.model.done) draft = ta.value;
-  if (name && !current.model.done) draftName = name.value;
+  // A form opened from an item is not the + form: it leaves the draft alone.
+  if (ta && !current.model.done && !current.preset) draft = ta.value;
+  if (name && !current.model.done && !current.preset) draftName = name.value;
   if (host) saveOptions(host, current.model.agent);
   document.removeEventListener("keydown", current.keyHandler);
   current = null;
