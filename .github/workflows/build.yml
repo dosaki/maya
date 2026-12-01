@@ -135,6 +135,19 @@ jobs:
           pnpm test
           sh scripts/test-ear.sh
           cargo test --workspace
+      # The bundler's tools (AppRun, linuxdeploy and its plugins), kept
+      # from the last good build on main, since GitHub's release downloads
+      # now and then hand back an error page or a broken file. Keyed by the
+      # Tauri CLI, which pins the tools' versions.
+      - name: Name the bundler's tools
+        id: cli
+        run: echo "version=$(node -p "require('@tauri-apps/cli/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore the bundler's tools
+        id: tools
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/tauri
+          key: tauri-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.cli.outputs.version }}
       # The bundler downloads AppRun (the AppImage's launcher) only when its
       # cache lacks it, and packs whatever came back: on the arm64 runners
       # GitHub sometimes answers with an XML error page, and the AppImage
@@ -146,10 +159,12 @@ jobs:
           arch="$(uname -m)"
           dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
           mkdir -p "$dir"
+          elf() { [ "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; }
+          if elf "$dir/AppRun-$arch"; then exit 0; fi
           for attempt in 1 2 3 4 5; do
             curl --proto '=https' --tlsv1.2 --location --silent --show-error --fail --retry 3 \
               -o "$dir/AppRun-$arch.part" "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch" || true
-            if [ "$(head -c 4 "$dir/AppRun-$arch.part" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+            if elf "$dir/AppRun-$arch.part"; then
               mv "$dir/AppRun-$arch.part" "$dir/AppRun-$arch"
               chmod +x "$dir/AppRun-$arch"
               exit 0
@@ -206,6 +221,14 @@ jobs:
           name: smoke-${{ matrix.arch }}
           path: smoke-${{ matrix.arch }}.png
           if-no-files-found: ignore
+      # Only after a build on main whose AppImage started, so a broken
+      # download is never kept; a pull request reads main's copy.
+      - name: Keep the bundler's tools
+        if: success() && github.ref == 'refs/heads/main' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/tauri
+          key: ${{ steps.tools.outputs.cache-primary-key }}
 
   # The Windows port's tests, then the sidecars and the NSIS and MSI
   # installers. The installers are not Authenticode-signed yet, so
@@ -260,6 +283,17 @@ jobs:
       - name: Build the tests
         if: ${{ !inputs.test }}
         run: cargo test --no-run -p maya-core -p maya-hook -p maya-ear -p maya
+      # NSIS and WiX, which the bundler downloads (and checks against a
+      # hash) unless they are here: kept from the last good build on main.
+      - name: Name the bundler's tools
+        id: cli
+        run: echo "version=$(node -p "require('@tauri-apps/cli/package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Restore the bundler's tools
+        id: tools
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: tauri-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.cli.outputs.version }}
       - name: Build the installers
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ inputs.sign && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
@@ -284,6 +318,12 @@ jobs:
           name: maya-windows
           path: release/*
           if-no-files-found: error
+      - name: Keep the bundler's tools
+        if: success() && github.ref == 'refs/heads/main' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/AppData/Local/tauri
+          key: ${{ steps.tools.outputs.cache-primary-key }}
 
   # The app, its disk image and the macOS CLI binary, one job per
   # architecture, both on Apple Silicon runners: the Intel build is
