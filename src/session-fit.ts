@@ -76,7 +76,7 @@ function idleFirst(cards: Card[]): Card[] {
   return [...cards].sort((a, b) => Number(isIdle(b)) - Number(isIdle(a)) || byRecent(a, b));
 }
 
-/** Where a rule's choice narrows to idle sessions when there are any (a working one is a second best). */
+/** Narrows an action item's project matches to idle sessions when there are any; a working one is second best. */
 function narrow(cards: Card[], preferIdle: boolean): Card[] {
   if (!preferIdle) return cards;
   const idle = cards.filter(isIdle);
@@ -101,7 +101,7 @@ function rulesFor(task: FitTask, cards: Card[]): Rule[] {
     return out;
   }
   const repoName = task.pr.repo.split("/").pop() ?? task.pr.repo;
-  const inRepo = { matches: idleFirst(cards.filter((c) => projectOf(c.cwd) === repoName)), preferIdle: true };
+  const inRepo = { matches: recent(cards.filter((c) => projectOf(c.cwd) === repoName && isIdle(c))), preferIdle: false };
   if (task.kind === "review") {
     const related = relatedSession(task.pr, cards, task.clonesDir);
     return [{ matches: related ? [related] : [], preferIdle: false }, inRepo];
@@ -112,7 +112,7 @@ function rulesFor(task: FitTask, cards: Card[]): Rule[] {
 export function fitSessions(task: FitTask, board: Card[]): Fit {
   const cards = board.filter((c) => !c.brain);
   const rules = rulesFor(task, cards);
-  const matched = rules.some((r) => r.matches.length > 0);
+  const matched = rules.some((r) => r.matches.some((c) => sendable(c).preselect));
   let tied: Card[] = [];
   for (const r of rules) {
     const ok = r.matches.filter((c) => sendable(c).preselect);

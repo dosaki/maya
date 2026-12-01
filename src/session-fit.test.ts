@@ -105,6 +105,27 @@ describe("fitSessions", () => {
     expect(needsCheck(other)).toBe(true);
   });
 
+  it("a_working_session_in_the_repo_is_not_a_match", () => {
+    const w = card("w", { cwd: "/d/web", state: "working" });
+    for (const task of [{ kind: "review", pr: pr(7), clonesDir: null }, { kind: "myPr", pr: pr(7) }] as const) {
+      const f = fitSessions(task, [w]);
+      expect(f.picked).toBeNull();
+      expect(f.matched).toBe(false);
+      expect(needsCheck(f)).toBe(true);
+    }
+  });
+
+  it("an_awaiting_only_match_is_not_matched", () => {
+    const task = { kind: "action", source: src(), link: null } as const;
+    const aw = card("s1", { state: "awaiting", cwd: "/d/elsewhere" });
+    const f = fitSessions(task, [aw, card("o", { cwd: "/d/other" })]);
+    expect(f.picked).toBeNull();
+    expect(f.matched).toBe(false);
+    expect(needsCheck(f)).toBe(true);
+    expect(f.sessions[0].sessionId).toBe("s1");
+    expect(needsCheck(fitSessions(task, [aw]))).toBe(false);
+  });
+
   it("my_pr_matches_by_url_then_repo", () => {
     const p = pr(4);
     const byUrl = fitSessions({ kind: "myPr", pr: p }, [card("w", { cwd: "/d/web" }), card("u", { pr: { number: 4, url: p.url, state: "open" } })]);
