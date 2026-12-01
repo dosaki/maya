@@ -299,6 +299,18 @@ copy is in `mobile/`.
   raises none, and the phone raises its own on `Down::Work`. Several new
   items in one refresh are one banner ("3 action items added by your
   agents", `action::added`).
+- **The page.** Four columns: To do, then the board's Working, Awaiting
+  decision and Completed cards (the phone shows one at a time, chosen by
+  its strip). A PR or deployment row ends its grey line with
+  " · from <who>": the PR's author, the reviewers of the user's own PR,
+  the run's actor; the main writes the same text into `recent`. An open
+  action item's Start (`todo-start`) opens the + form with a
+  `NewSessionPreset` (`startPreset`): the title, detail and link as the
+  prompt, the item's machine when it is connected (`presetMachine`), and
+  the last segment of its folder that the machine offers (`folderFor`),
+  else Maya chooses. Nothing starts until the user presses Start, so an
+  agent's text is read before another agent acts on it. A form opened
+  from an item never reads or writes the + draft.
 
 ## Windows
 
