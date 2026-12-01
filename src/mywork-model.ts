@@ -1,5 +1,6 @@
 import { harnessLabel } from "./harness";
 import { prRef } from "./types";
+import type { NewSessionPreset } from "./newsession";
 import type { ActionItem, ActionSource, Card, CreatedBy, DeploymentRun, Harness, ReviewMark, ReviewPr, WorkView } from "./types";
 
 export type TodoKind = "action" | "review" | "myPr" | "deployment";
@@ -53,6 +54,11 @@ function host(link: string): string | null {
   }
 }
 
+/** `line`, then " · from <who>" when there is someone to name. */
+function from(line: string, who: string): string {
+  return who.trim() ? `${line} · from ${who.trim()}` : line;
+}
+
 function time(iso: string): number {
   const t = Date.parse(iso);
   return Number.isFinite(t) ? t : 0;
@@ -76,10 +82,10 @@ function actionRow(a: ActionItem, now: number): TodoRow | null {
 function prRow(p: ReviewPr): TodoRow | null {
   const base = { title: p.title, age: time(p.updatedAt), done: null, tickable: false, link: p.url, pr: p };
   if (p.reasons.includes("review") && p.myReview === null) {
-    return { ...base, key: p.url, kind: "review", line: [`${p.repo} ${prRef(p)} · ${p.author}`], tickHint: TICK_HINT.review };
+    return { ...base, key: p.url, kind: "review", line: [from(`${p.repo} ${prRef(p)}`, p.author)], tickHint: TICK_HINT.review };
   }
   if (p.reasons.includes("assigned") && (p.prReview === "approved" || p.prReview === "changesRequested")) {
-    return { ...base, key: p.url, kind: "myPr", line: [p.prReviewers.length ? `${p.repo} ${prRef(p)} · ${p.prReviewers.join(", ")}` : `${p.repo} ${prRef(p)}`], review: p.prReview, tickHint: TICK_HINT.myPr };
+    return { ...base, key: p.url, kind: "myPr", line: [from(`${p.repo} ${prRef(p)}`, p.prReviewers.join(", "))], review: p.prReview, tickHint: TICK_HINT.myPr };
   }
   return null;
 }
@@ -90,7 +96,7 @@ function runRow(r: DeploymentRun): TodoRow {
     key: String(r.runId),
     kind: "deployment",
     title: envs ? `${r.title} to ${envs}` : r.title,
-    line: [`${r.repo} · ${r.branch}`],
+    line: [from(`${r.repo} · ${r.branch}`, r.actor)],
     age: time(r.since),
     done: null,
     tickable: false,
@@ -147,4 +153,10 @@ export function openSession(row: TodoRow, board: Card[]): OpenTarget | null {
   const card = board.find((c) => c.sessionId === src.session && (!c.machine || !src.machine || c.machine === src.machine));
   if (card) return { kind: "card", card };
   return { kind: "history", machine: src.machine || null, dir: src.dir, harness: src.harness, session: src.session };
+}
+
+/** The new-session form for an action item: its title, detail and link as the prompt, and where it came from. */
+export function startPreset(item: ActionItem): NewSessionPreset {
+  const parts = [item.title, item.detail ?? "", item.link ?? ""].map((p) => p.trim()).filter(Boolean);
+  return { prompt: parts.join("\n\n"), machine: item.source?.machine || null, path: item.source?.dir || null };
 }

@@ -82,6 +82,7 @@ function deps(): MyWorkDeps & { invoke: ReturnType<typeof vi.fn> } {
     openSession: vi.fn(),
     listDirs: vi.fn(async () => ["/Users/x/dev/eye"]),
     cards: { guard: makeClickGuard(), act: vi.fn(), newSession: vi.fn(), resumeSession: vi.fn() },
+    startFor: vi.fn(),
   };
 }
 
@@ -97,18 +98,26 @@ const row = (key: string) => root.querySelector<HTMLElement>(`.todo__row[data-ro
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe("renderMyWork", () => {
-  it("renders_three_columns_with_counts", () => {
+  it("shows To do, Working, Awaiting decision and Completed", () => {
     const v = view({ actions: [item("a"), item("b"), item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })], prs: [pr(1)] });
-    const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4")];
+    const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4"), card("w1", { state: "working", stateSince: NOW - 2 * H }), card("w2", { state: "working", stateSince: NOW - H })];
     renderMyWork(root, v, board, NOW, deps());
     const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
-    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Awaiting decision", "Completed"]);
-    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "1"]);
-    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--awaiting", "column column--completed"]);
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Working", "Awaiting decision", "Completed"]);
+    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "2", "1"]);
+    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--working", "column column--awaiting", "column column--completed"]);
     // The board's own order: the most recent state change first.
-    expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
+    expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w2", "w1"]);
+    expect([...cols[2].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
     expect(root.querySelectorAll(".todo__row").length).toBe(4);
     expect(row("action:d").classList.contains("todo__row--done")).toBe(true);
+  });
+
+  it("the phone shows the Working column when picked", () => {
+    renderMyWork(root, view({}), [card("w1", { state: "working" }), card("s2", { state: "awaiting" })], NOW, deps(), { layout: "phone", column: "working" });
+    const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["Working"]);
+    expect([...cols[0].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w1"]);
   });
 
   it("a_hostile_title_is_text", () => {
@@ -171,7 +180,7 @@ describe("renderMyWork", () => {
       expect(b.textContent?.trim(), b.outerHTML).toBe("");
     }
     const labels = (key: string) => [...row(key).querySelectorAll(".todo__acts button")].map((b) => b.getAttribute("aria-label"));
-    expect(labels("action:a")).toEqual(["Open session", "Edit"]);
+    expect(labels("action:a")).toEqual(["Start a session for this", "Open session", "Edit"]);
     expect(labels(pr(1).url)).toEqual(["Review", "Open on GitHub"]);
     expect(labels(mine.url)).toEqual(["Open session", "Open on GitHub"]);
     expect(labels("9")).toEqual(["Approve", "Reject"]);
@@ -305,6 +314,22 @@ describe("renderMyWork", () => {
     expect(d.invoke).toHaveBeenCalledWith("open_review_pr", { forge: "gitlab", repo: "g/sub/r", number: 1 });
     row("action:a").querySelector<HTMLButtonElement>("[aria-label='Open session']")!.click();
     expect(d.openSession).toHaveBeenCalledWith({ kind: "history", machine: "laptop", dir: "/w", harness: "codex", session: "gone" });
+  });
+
+  it("an open action item offers Start, which hands its preset to startFor", () => {
+    const d = deps();
+    const a = item("a", { title: "Rotate the token", link: "https://x/1", source: { machine: "Laptop", dir: "/d/maya", harness: "codex" } });
+    renderMyWork(root, view({ actions: [a] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
+    expect(d.startFor).toHaveBeenCalledTimes(1);
+    expect(d.startFor).toHaveBeenCalledWith({ prompt: "Rotate the token\n\nhttps://x/1", machine: "Laptop", path: "/d/maya" });
+  });
+
+  it("done items and other rows have no Start", () => {
+    const done = item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } });
+    const mine = pr(2, { reasons: ["assigned"], prReview: "approved", prReviewers: ["priya"] });
+    renderMyWork(root, view({ actions: [done], prs: [pr(1), mine], deployments: [run(9)] }), [], NOW, deps());
+    expect(root.querySelectorAll("[aria-label='Start a session for this']").length).toBe(0);
   });
 
   it("Enter in the add box adds an item, with the More fields when open", async () => {

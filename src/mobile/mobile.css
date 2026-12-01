@@ -14,13 +14,14 @@
 .strip__tab--working[aria-pressed="true"] { border-bottom-color: var(--working); }
 .strip__tab--completed[aria-pressed="true"] { border-bottom-color: var(--completed); }
 
-/* My Work: a strip of its three columns (To do, Awaiting, Completed, each
+/* My Work: a strip of its four columns (To do, Working, Awaiting, Completed, each
    in its colour with its count) over the one it shows, which scrolls. A
    row's buttons go under its text, right-aligned, in 44px squares. */
 #mywork { flex-direction: column; }
 .strip--work .strip__tab { color: var(--muted); }
 .strip--work .strip__tab[aria-pressed="true"] { color: var(--text); background: var(--panel); }
 .strip--work .strip__tab--todo { border-bottom-color: var(--gold); }
+.strip--work .strip__tab--working { border-bottom-color: var(--working); }
 .strip--work .strip__tab--awaiting { border-bottom-color: var(--awaiting); }
 .strip--work .strip__tab--completed { border-bottom-color: var(--completed); }
 .mywork--phone { display: flex; flex-direction: column; padding: 8px 12px 12px; }

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { setLocalMachine } from "./machines";
 import { comboLabel, defaultKeys, setKeyBindings } from "./keys";
-import { CLAUDE_AGENT, optionFields, renderNewSession, type AgentInfo, type NewSessionModel } from "./newsession";
+import { CLAUDE_AGENT, folderFor, optionFields, presetMachine, renderNewSession, type AgentInfo, type NewSessionModel } from "./newsession";
 import styles from "./styles.css?raw";
 
 const handlers = () => ({ onStart: vi.fn(), onClose: vi.fn(), onOpenSettings: vi.fn(), onMachine: vi.fn(), onAgent: vi.fn(), onModel: vi.fn() });
@@ -333,5 +333,23 @@ describe("agents", () => {
     expect(el.querySelector("input[name=worktree]")).toBeNull();
     el.querySelector<HTMLButtonElement>("button[data-action=start]")!.click();
     expect(h.onStart).toHaveBeenCalledWith("", null, "go", defaults);
+  });
+});
+
+describe("a preset's machine and folder", () => {
+  it("folderFor takes the last segment of the path that is an offered folder", () => {
+    expect(folderFor("/Users/me/dev/maya", ["maya", "web"])).toBe("maya");
+    expect(folderFor("/Users/me/dev/maya/.worktrees/fix", ["maya", "fix-other"])).toBe("maya");
+    expect(folderFor("C:\\Users\\me\\dev\\maya", ["maya"])).toBe("maya");
+    expect(folderFor("/Users/me/dev", ["maya"])).toBeNull();
+    expect(folderFor("", ["maya"])).toBeNull();
+  });
+
+  it("presetMachine names an offered machine only", () => {
+    const choices = [{ name: "This Mac", value: "" }, { name: "Laptop", value: "Laptop" }];
+    expect(presetMachine("Laptop", choices)).toBe("Laptop");
+    expect(presetMachine("Gone", choices)).toBeNull();
+    expect(presetMachine(null, choices)).toBeNull();
+    expect(presetMachine("", choices)).toBeNull();
   });
 });

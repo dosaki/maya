@@ -8,6 +8,7 @@ import close from "./assets/icons/close.svg?raw";
 import compact from "./assets/icons/compact.svg?raw";
 import edit from "./assets/icons/edit.svg?raw";
 import more from "./assets/icons/more.svg?raw";
+import play from "./assets/icons/play.svg?raw";
 import remote from "./assets/icons/remote.svg?raw";
 import reply from "./assets/icons/reply.svg?raw";
 import resume from "./assets/icons/resume.svg?raw";
@@ -31,8 +32,8 @@ const FILES = {
   // The Pull Requests rows: the heading, the behind badge and its button,
   // and one icon per reviewer state so colour is never the only difference.
   "pull-request": pullRequest, branch, refresh, "check-circle": checkCircle, "x-circle": xCircle, comment, clock, tick, team, spinner,
-  // The My Work rows: Edit (a pencil) and the add row's More (three dots).
-  edit, more,
+  // The My Work rows: Edit (a pencil), the add row's More (three dots) and Start (a play triangle).
+  edit, more, play,
 } as const;
 
 export type IconName = keyof typeof FILES;

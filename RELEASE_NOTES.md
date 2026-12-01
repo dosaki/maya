@@ -1,3 +1,11 @@
+# 0.65.0
+
+## New
+
+- My Work now shows the sessions that are working, in their own column between To do and Awaiting decision. On the phone, the column strip has a Working button too.
+- The pull request and deployment rows on My Work say who they come from: who opened the pull request you are asked to review, who reviewed your own pull request, and who started the deployment.
+- An action item on My Work has a new button to start a session for it. It opens the new-session form with the item already written as the prompt, on the computer and in the project the item came from when Maya knows them. Otherwise you pick the project, or on this computer you can leave it to Maya, who chooses it from the prompt. Nothing starts until you press Start, and your own unsent draft in the + form stays as it was.
+
 # 0.64.0
 
 ## New

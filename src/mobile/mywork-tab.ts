@@ -16,10 +16,11 @@ export function myWorkTabShown(s: NetworkStatus): boolean {
   return s.role === "assistant";
 }
 
-/** The strip's counts: the open To do rows, and the board's waiting and finished cards. */
+/** The strip's counts: the open To do rows, and the board's working, waiting and finished cards. */
 export function workCounts(view: WorkView | null, board: Card[], now: number): Record<WorkColumn, number> {
   const todo = view && !view.mainTooOld ? buildTodo(view, board, now).filter((r) => !r.done).length : 0;
-  return { todo, awaiting: board.filter((c) => c.state === "awaiting").length, completed: board.filter((c) => c.state === "completed").length };
+  const working = board.filter((c) => c.state === "working").length;
+  return { todo, working, awaiting: board.filter((c) => c.state === "awaiting").length, completed: board.filter((c) => c.state === "completed").length };
 }
 
 /** Opens a row's session: a running one's card, as tapping it on Sessions does; a closed one is resumed from Sessions. */
