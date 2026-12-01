@@ -4,6 +4,8 @@ import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
 import { TICK_HINT } from "./mywork-model";
 import { QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
+import type { NewSessionPreset } from "./newsession";
+import { candidateOf } from "./session-fit";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -208,7 +210,8 @@ describe("renderMyWork", () => {
   it("buttons_are_icons_with_labels", () => {
     const linked = item("a", { source: { machine: "mac", dir: "/w", harness: "claude-code", session: "s1" } });
     const mine = pr(2, { reasons: ["assigned"], prReview: "approved", prReviewers: ["priya"] });
-    const v = view({ actions: [linked], prs: [pr(1), mine], deployments: [run(9)] });
+    const asked = pr(3, { reasons: ["assigned"], prReview: "changesRequested", prReviewers: ["priya"] });
+    const v = view({ actions: [linked], prs: [pr(1), mine, asked], deployments: [run(9)] });
     renderMyWork(root, v, [card("s1"), card("s2", { pr: { number: 2, url: mine.url, state: "open", forge: "github" } as Card["pr"] })], NOW, deps());
     const buttons = [...root.querySelectorAll<HTMLButtonElement>(".todo__row button, .todo__add button")];
     expect(buttons.length).toBeGreaterThan(0);
@@ -221,6 +224,7 @@ describe("renderMyWork", () => {
     expect(labels("action:a")).toEqual(["Start a session for this", "Open session", "Edit"]);
     expect(labels(pr(1).url)).toEqual(["Review", "Open on GitHub"]);
     expect(labels(mine.url)).toEqual(["Open session", "Open on GitHub"]);
+    expect(labels(asked.url)).toEqual(["Address the review", "Open on GitHub"]);
     expect(labels("9")).toEqual(["Approve", "Reject"]);
     expect(root.querySelector(".todo__add button")?.getAttribute("aria-label")).toBe("More: detail, link, folder");
   });
@@ -362,7 +366,7 @@ describe("renderMyWork", () => {
     renderMyWork(root, view({ actions: [a] }), [], NOW, d);
     row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
     expect(d.startFor).toHaveBeenCalledTimes(1);
-    expect(d.startFor).toHaveBeenCalledWith({ prompt: "Rotate the token\n\nhttps://x/1", machine: "Laptop", path: "/d/maya" });
+    expect(d.startFor).toHaveBeenCalledWith({ prompt: "Rotate the token\n\nhttps://x/1", machine: "Laptop", path: "/d/maya", sendTo: { sessions: [], picked: null, newLabel: "New session" } });
   });
 
   it("done items and other rows have no Start", () => {
@@ -466,5 +470,132 @@ describe("renderMyWork", () => {
     row("action:a").querySelector<HTMLButtonElement>("button.tick")!.click();
     await flush();
     expect(main.toast).not.toHaveBeenCalled();
+  });
+});
+
+describe("My Work's buttons offer the running session that fits", () => {
+  const start = (key: string) => row(key).querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
+  const presetOf = (d: MyWorkDeps) => (d.startFor as ReturnType<typeof vi.fn>).mock.calls[0]![0] as NewSessionPreset;
+
+  it("▷ on an action item picks the session that added it, and offers New session", () => {
+    const d = deps();
+    const a = item("a", { title: "Rotate the token", source: { machine: "mac", dir: "/w", harness: "claude-code", session: "s1" } });
+    renderMyWork(root, view({ actions: [a] }), [card("s2", { cwd: "/elsewhere" }), card("s1", { cwd: "/w" })], NOW, d);
+    start("action:a");
+    const p = presetOf(d);
+    expect(p.prompt).toBe("Rotate the token");
+    expect(p.machine).toBe("mac");
+    expect(p.path).toBe("/w");
+    expect(p.sendTo?.picked).toBe("s1");
+    expect(p.sendTo?.newLabel).toBe("New session");
+    expect(p.sendTo?.sessions.map((c) => c.sessionId)).toEqual(["s1", "s2"]);
+    expect(p.sendTo?.onNew).toBeUndefined();
+  });
+
+  it("▷ with no running session lists none and picks New", () => {
+    const d = { ...deps(), pickSession: vi.fn(async () => null) };
+    renderMyWork(root, view({ actions: [item("a")] }), [], NOW, d);
+    start("action:a");
+    const p = presetOf(d);
+    expect(p.sendTo?.sessions).toEqual([]);
+    expect(p.sendTo?.picked).toBeNull();
+    expect(p.sendTo?.check).toBeUndefined();
+    expect(d.pickSession).not.toHaveBeenCalled();
+  });
+
+  it("a tie asks Maya's brain once, with the tied sessions", async () => {
+    const answer = { session: "older", why: "It is on that branch" };
+    const d = { ...deps(), pickSession: vi.fn(async () => answer) };
+    const a = item("a", { title: "Rotate the token", source: { machine: "", dir: "/Users/x/dev/eye", harness: "claude-code" } });
+    const older = card("older", { stateSince: NOW - 2 * H });
+    const newer = card("newer", { stateSince: NOW - H });
+    const away = card("away", { cwd: "/Users/x/dev/other" });
+    renderMyWork(root, view({ actions: [a] }), [older, away, newer], NOW, d);
+    start("action:a");
+    const p = presetOf(d);
+    expect(p.sendTo?.picked).toBe("newer");
+    expect(d.pickSession).toHaveBeenCalledTimes(1);
+    expect(d.pickSession).toHaveBeenCalledWith("Rotate the token", [candidateOf(newer), candidateOf(older)]);
+    await expect(p.sendTo?.check).resolves.toEqual(answer);
+  });
+
+  it("with no rule matched, the brain gets every session that may be picked", () => {
+    const d = { ...deps(), pickSession: vi.fn(async () => null) };
+    const idle = card("idle", { cwd: "/Users/x/dev/other" });
+    const waiting = asking("waiting");
+    renderMyWork(root, view({ actions: [item("a", { title: "Rotate the token" })] }), [idle, waiting], NOW, d);
+    start("action:a");
+    expect(presetOf(d).sendTo?.picked).toBeNull();
+    expect(d.pickSession).toHaveBeenCalledWith("Rotate the token", [candidateOf(idle)]);
+  });
+
+  it("without a brain (the phone) a tie takes the most recent and asks nothing", () => {
+    const d = deps();
+    const a = item("a", { source: { machine: "", dir: "/Users/x/dev/eye", harness: "claude-code" } });
+    renderMyWork(root, view({ actions: [a] }), [card("older", { stateSince: NOW - 2 * H }), card("newer", { stateSince: NOW - H })], NOW, d);
+    start("action:a");
+    const p = presetOf(d);
+    expect(p.sendTo?.picked).toBe("newer");
+    expect(p.sendTo?.check).toBeUndefined();
+  });
+
+  it("Review with a fitting session opens the form with the review prompt; New review session reviews as before", async () => {
+    const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR."), pickSession: vi.fn(async () => null) };
+    const web = card("web", { cwd: "/Users/x/dev/web" });
+    renderMyWork(root, view({ prs: [pr(1)] }), [web], NOW, d);
+    row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!.click();
+    await flush();
+    expect(d.reviewPrompt).toHaveBeenCalledWith(expect.objectContaining({ number: 1, repo: "acme/web" }));
+    expect(d.review).not.toHaveBeenCalled();
+    const p = presetOf(d);
+    expect(p.prompt).toBe("Review this PR.");
+    expect(p.sendTo?.picked).toBe("web");
+    expect(p.sendTo?.newLabel).toBe("New review session");
+    expect(d.pickSession).not.toHaveBeenCalled();
+    p.sendTo?.onNew?.();
+    expect(d.review).toHaveBeenCalledWith(expect.objectContaining({ number: 1 }));
+  });
+
+  it("Review with no running session reviews at once", () => {
+    const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR.") };
+    renderMyWork(root, view({ prs: [pr(1)] }), [], NOW, d);
+    row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!.click();
+    expect(d.review).toHaveBeenCalledWith(expect.objectContaining({ number: 1 }));
+    expect(d.reviewPrompt).not.toHaveBeenCalled();
+    expect(d.startFor).not.toHaveBeenCalled();
+  });
+
+  it("Review when no rule matched but sessions run asks the brain in the form", async () => {
+    const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR."), pickSession: vi.fn(async () => null) };
+    const other = card("other", { cwd: "/Users/x/dev/other" });
+    renderMyWork(root, view({ prs: [pr(1, { title: "Fix login" })] }), [other], NOW, d);
+    row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!.click();
+    await flush();
+    expect(presetOf(d).sendTo?.picked).toBeNull();
+    expect(d.pickSession).toHaveBeenCalledWith("review acme/web #1: Fix login (https://github.com/acme/web/pull/1)", [candidateOf(other)]);
+  });
+
+  it("Review without a review prompt (the phone) reviews as before", () => {
+    const d = deps();
+    renderMyWork(root, view({ prs: [pr(1)] }), [card("web", { cwd: "/Users/x/dev/web" })], NOW, d);
+    row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!.click();
+    expect(d.review).toHaveBeenCalledTimes(1);
+    expect(d.startFor).not.toHaveBeenCalled();
+  });
+
+  it("Your PR with changes requested offers Address the review; an approved one does not", () => {
+    const d = deps();
+    const asked = pr(3, { reasons: ["assigned"], prReview: "changesRequested", prReviewers: ["priya"] });
+    const ok = pr(4, { reasons: ["assigned"], prReview: "approved", prReviewers: ["priya"] });
+    const onIt = card("on-it", { cwd: "/Users/x/dev/other", pr: { number: 3, url: asked.url, state: "open", forge: "github" } as Card["pr"] });
+    renderMyWork(root, view({ prs: [asked, ok] }), [card("web", { cwd: "/Users/x/dev/web" }), onIt], NOW, d);
+    const labels = (key: string) => [...row(key).querySelectorAll(".todo__acts button")].map((b) => b.getAttribute("aria-label"));
+    expect(labels(asked.url)).toEqual(["Address the review", "Open session", "Open on GitHub"]);
+    expect(labels(ok.url)).not.toContain("Address the review");
+    row(asked.url).querySelector<HTMLButtonElement>("[aria-label='Address the review']")!.click();
+    const p = presetOf(d);
+    expect(p.prompt).toBe("Address the review on https://github.com/acme/web/pull/3.");
+    expect(p.sendTo?.picked).toBe("on-it");
+    expect(p.sendTo?.newLabel).toBe("New session");
   });
 });

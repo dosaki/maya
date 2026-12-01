@@ -160,3 +160,15 @@ export function startPreset(item: ActionItem): NewSessionPreset {
   const parts = [item.title, item.detail ?? "", item.link ?? ""].map((p) => p.trim()).filter(Boolean);
   return { prompt: parts.join("\n\n"), machine: item.source?.machine || null, path: item.source?.dir || null };
 }
+
+/** What Address the review sends: the PR's address. */
+export function addressPrompt(pr: ReviewPr): string {
+  return `Address the review on ${pr.url}.`;
+}
+
+/** The task as Maya's brain reads it when it picks a session: an action item's prompt, or what a PR asks for. */
+export function taskText(task: { kind: "action"; item: ActionItem } | { kind: "review" | "myPr"; pr: ReviewPr }): string {
+  if (task.kind === "action") return startPreset(task.item).prompt;
+  const { pr } = task;
+  return `${task.kind === "review" ? "review" : "address the review on"} ${pr.repo} #${pr.number}: ${pr.title} (${pr.url})`;
+}

@@ -12,8 +12,9 @@ import { renderCard } from "./card";
 import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
-import { buildTodo, startPreset, type OpenTarget, type TodoRow } from "./mywork-model";
-import type { NewSessionPreset } from "./newsession";
+import { addressPrompt, buildTodo, startPreset, taskText, type OpenTarget, type TodoRow } from "./mywork-model";
+import type { NewSessionPreset, SendTo } from "./newsession";
+import { candidateOf, fitSessions, needsCheck, sendable, type Candidate, type FitTask } from "./session-fit";
 import type { ActionItem, Card, CardState, ReviewPr, WorkView } from "./types";
 
 export interface MyWorkDeps {
@@ -37,6 +38,19 @@ export interface MyWorkDeps {
   cards: CardDeps;
   /** Which question of a card's ask to show, as the board does. */
   nextFor?(card: Card): number;
+  /** Where Maya clones a PR to review it; what tells a review session by its folder. */
+  clonesDir?: () => string | null;
+  /**
+   * Maya's brain picks one of `candidates` for `task`, with a reason; null
+   * for none or no answer. Without it (the phone) the rules alone decide.
+   */
+  pickSession?(task: string, candidates: Candidate[]): Promise<{ session: string; why: string } | null>;
+  /**
+   * The configured review prompt for `pr`, for a session that has not
+   * checked it out. Without it (the phone) Review starts a review session
+   * at once, as the Pull Requests tab's does.
+   */
+  reviewPrompt?(pr: ReviewPr): Promise<string>;
 }
 
 /** One of the page's columns: To do, and the board's four. */
@@ -395,6 +409,7 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
     add(review);
     forge(r.pr);
   } else if (r.kind === "myPr" && r.pr) {
+    if (r.review === "changesRequested") add(action(iconButton("play", "Address the review", "todo__btn"), "todo-address") as HTMLButtonElement);
     if (r.session) open();
     forge(r.pr);
   } else if (r.kind === "deployment" && r.run?.wait.kind === "approval") {
@@ -557,9 +572,18 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       return;
     case "todo-start": {
       const item = page.view?.snapshot.actions.find((a) => a.id === r.actionId);
-      if (item) deps.startFor(startPreset(item));
+      if (!item) return;
+      const task: FitTask = { kind: "action", source: item.source ?? null, link: item.link ?? null };
+      const sendTo = sendToFor(page, task, taskText({ kind: "action", item }), "New session");
+      deps.startFor({ ...startPreset(item), sendTo });
       return;
     }
+    case "todo-address":
+      if (r.pr) {
+        const sendTo = sendToFor(page, { kind: "myPr", pr: r.pr }, taskText({ kind: "myPr", pr: r.pr }), "New session");
+        deps.startFor({ prompt: addressPrompt(r.pr), machine: null, path: null, sendTo });
+      }
+      return;
     case "todo-open":
       if (r.session) deps.openSession(r.session);
       return;
@@ -567,7 +591,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (r.link) deps.invoke("open_url", { url: r.link }).catch((e) => deps.toast(String(e)));
       return;
     case "todo-review":
-      if (r.pr) deps.review(r.pr);
+      if (r.pr) void review(root, page, r.key, r.pr);
       return;
     case "todo-forge":
       if (!r.pr) return;
@@ -605,6 +629,46 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       }
       return;
   }
+}
+
+/**
+ * What the form's Send to offers for `task`: the fitting sessions, the one
+ * the rules pick (New when none matched), and Maya's brain asked when
+ * the rules tie or match nothing while sessions run.
+ */
+function sendToFor(page: Page, task: FitTask, text: string, newLabel: string, onNew?: () => void): SendTo {
+  const fit = fitSessions(task, page.board);
+  const pick = page.deps.pickSession;
+  const candidates = fit.tied.length > 1 ? fit.tied : fit.sessions.filter((c) => sendable(c).preselect);
+  const check = needsCheck(fit) && pick ? pick(text, candidates.map(candidateOf)).catch(() => null) : undefined;
+  return { sessions: fit.sessions, picked: fit.picked?.sessionId ?? null, check, newLabel, onNew };
+}
+
+/**
+ * Review on a PR asking for the user's review: the form with the review
+ * prompt when a running session fits (or Maya must check), whose New
+ * review session reviews as before; otherwise the review starts at once.
+ */
+async function review(root: HTMLElement, page: Page, key: string, pr: ReviewPr): Promise<void> {
+  const { deps } = page;
+  const task: FitTask = { kind: "review", pr, clonesDir: deps.clonesDir?.() ?? null };
+  const fit = fitSessions(task, page.board);
+  if (!deps.reviewPrompt || (!fit.matched && !needsCheck(fit))) return deps.review(pr);
+  if (page.ui.busy.has(key)) return;
+  page.ui.busy.add(key);
+  paint(root, page);
+  let prompt: string;
+  try {
+    prompt = await deps.reviewPrompt(pr);
+  } catch (e) {
+    deps.toast(String(e));
+    return;
+  } finally {
+    page.ui.busy.delete(key);
+    paint(root, page);
+  }
+  const sendTo = sendToFor(page, task, taskText({ kind: "review", pr }), "New review session", () => deps.review(pr));
+  deps.startFor({ prompt, machine: null, path: null, sendTo });
 }
 
 function onKey(root: HTMLElement, page: Page, ev: KeyboardEvent): void {

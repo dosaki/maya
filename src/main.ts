@@ -290,6 +290,9 @@ const myWorkDeps: MyWorkDeps = {
     workPointer = at;
   }),
   nextFor: (c) => progress.next(c),
+  clonesDir: () => clonesDir,
+  pickSession: (task, candidates) => invoke<{ session: string; why: string } | null>("pick_session", { task, candidates }),
+  reviewPrompt: (pr) => invoke<string>("review_prompt", { forge: pr.forge, repo: pr.repo, number: pr.number }),
 };
 
 function paintMyWork(): void {
