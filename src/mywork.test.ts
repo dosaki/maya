@@ -98,24 +98,49 @@ const row = (key: string) => root.querySelector<HTMLElement>(`.todo__row[data-ro
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
 describe("renderMyWork", () => {
-  it("shows To do, Working, Awaiting decision and Completed", () => {
+  it("shows To do beside a pair of tabs, Working and Awaiting decision first", () => {
     const v = view({ actions: [item("a"), item("b"), item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })], prs: [pr(1)] });
     const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4"), card("w1", { state: "working", stateSince: NOW - 2 * H }), card("w2", { state: "working", stateSince: NOW - H })];
     renderMyWork(root, v, board, NOW, deps());
-    const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
-    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Working", "Awaiting decision", "Completed"]);
-    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "2", "1"]);
-    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--working", "column column--awaiting", "column column--completed"]);
+    const cols = [...root.querySelectorAll<HTMLElement>(".mywork .column")];
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Working", "Awaiting decision"]);
+    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "2"]);
+    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--working", "column column--awaiting"]);
     // The board's own order: the most recent state change first.
     expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w2", "w1"]);
     expect([...cols[2].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
     expect(root.querySelectorAll(".todo__row").length).toBe(4);
     expect(row("action:d").classList.contains("todo__row--done")).toBe(true);
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>(".mywork__tab")];
+    expect(tabs.map((t) => t.querySelector(".mywork__tab-name")?.textContent)).toEqual(["Working · Awaiting decision", "Idle · Completed"]);
+    // Each tab counts the cards behind it.
+    expect(tabs.map((t) => t.querySelector(".mywork__tab-count")?.textContent)).toEqual(["4", "2"]);
+    expect(tabs.map((t) => t.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+  });
+
+  it("the Idle · Completed tab shows Idle and Completed, and stays through a repaint", () => {
+    const v = view({});
+    const board = [card("i1"), card("c1", { state: "completed" }), card("w1", { state: "working" })];
+    const d = deps();
+    renderMyWork(root, v, board, NOW, d);
+    const tabNode = root.querySelector<HTMLElement>(".mywork__tabs");
+    root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=rest]")!.click();
+    const titles = () => [...root.querySelectorAll<HTMLElement>(".mywork .column")].map((c) => c.querySelector(".column__title")?.textContent);
+    expect(titles()).toEqual(["To do", "Idle", "Completed"]);
+    expect([...root.querySelectorAll<HTMLElement>(".column--idle .card")].map((c) => c.dataset.sessionId)).toEqual(["i1"]);
+    expect([...root.querySelectorAll(".mywork__tab")].map((t) => t.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
+    renderMyWork(root, v, board, NOW + 1000, d);
+    expect(titles()).toEqual(["To do", "Idle", "Completed"]);
+    // A repaint patches the tabs in place.
+    expect(root.querySelector(".mywork__tabs")).toBe(tabNode);
+    root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=active]")!.click();
+    expect(titles()).toEqual(["To do", "Working", "Awaiting decision"]);
   });
 
   it("the phone shows the Working column when picked", () => {
     renderMyWork(root, view({}), [card("w1", { state: "working" }), card("s2", { state: "awaiting" })], NOW, deps(), { layout: "phone", column: "working" });
-    const cols = [...root.querySelectorAll<HTMLElement>(".mywork > .column")];
+    const cols = [...root.querySelectorAll<HTMLElement>(".mywork .column")];
+    expect(root.querySelector(".mywork__tabs")).toBeNull();
     expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["Working"]);
     expect([...cols[0].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w1"]);
   });
@@ -194,11 +219,13 @@ describe("renderMyWork", () => {
     renderMyWork(root, view(), [c, done], NOW, d);
     const shown = root.querySelector<HTMLElement>(".column--awaiting .card")!;
     expect(shown.outerHTML).toBe(renderCard(c, NOW).outerHTML);
-    expect(root.querySelector(".column--completed .card")!.outerHTML).toBe(renderCard(done, NOW).outerHTML);
     const option = shown.querySelector<HTMLButtonElement>("[data-action=answer]")!;
     option.click();
     expect(d.cards.act).toHaveBeenCalledWith(option);
     expect(cardActionFor(option)).toMatchObject({ kind: "answer", sessionId: "s1", optionIndex: 0 });
+    // Completed is behind the Idle · Completed tab.
+    root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=rest]")!.click();
+    expect(root.querySelector(".column--completed .card")!.outerHTML).toBe(renderCard(done, NOW).outerHTML);
   });
 
   it("the Sessions row's buttons do what the Idle column's do", () => {
