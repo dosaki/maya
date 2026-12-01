@@ -13,6 +13,7 @@
 use crate::{AppState, DeploymentState, ReviewState};
 use maya_core::config::{GitProvider, NetworkRole};
 use maya_core::deployments::{DeploymentRun, RunWait};
+use maya_core::launch;
 use maya_core::log;
 use maya_core::model::{Card, Harness};
 use maya_core::net::client::{LOST, NOT_CONNECTED, TIMED_OUT};
@@ -20,6 +21,7 @@ use maya_core::net::protocol::{new_id, Request};
 use maya_core::net::routing::ROUTE_TIMEOUT;
 use maya_core::notify;
 use maya_core::reviews::{Reason, ReviewMark, ReviewPr};
+use maya_core::session_pick::{self, Candidate};
 use maya_core::store::now_ms;
 use maya_core::work::action::{self, unseen_agent_items, ActionItem, Added, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
 use maya_core::work::inbox::{self, Claimed};
@@ -890,6 +892,37 @@ pub(crate) fn work_close(app: AppHandle, id: String, how: CloseHow) -> Result<Op
 #[tauri::command(async)]
 pub(crate) fn work_reopen(app: AppHandle, id: String) -> Result<Option<ActionItem>, String> {
     submit(&app, by_you(OpKind::Reopen { item: id }))
+}
+
+/// The running session Maya's brain says holds a to-do.
+#[derive(Serialize)]
+pub(crate) struct Picked {
+    session: String,
+    why: String,
+}
+
+/// Maya's brain picks, from `candidates`, the running session already working
+/// on `task`; None when none fits or the brain gave no answer.
+#[tauri::command(async)]
+pub(crate) fn pick_session(app: AppHandle, task: String, candidates: Vec<Candidate>) -> Option<Picked> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let state = app.state::<AppState>();
+    let (brain, model, maya_dir) = {
+        let store = state.store.lock().unwrap();
+        let c = &store.config;
+        (c.brain(), c.brain_model().map(String::from), store.claude_dir().join("maya"))
+    };
+    // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
+    let answer = launch::find_binary(brain)
+        .ok()
+        .and_then(|binary| launch::oneshot_text(brain, &binary, model.as_deref(), &session_pick::pick_prompt(&task, &candidates), &maya_dir, launch::CLASSIFIER_TIMEOUT))
+        .and_then(|reply| session_pick::parse_pick(&reply, &candidates));
+    if answer.is_none() {
+        log::line("app", "my work: Maya picked no running session for a to-do");
+    }
+    answer.map(|(session, why)| Picked { session, why })
 }
 
 /// Approve or Reject on a To do deployment row: here on a main, else at the main.
