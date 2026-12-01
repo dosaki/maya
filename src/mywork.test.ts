@@ -137,6 +137,19 @@ describe("renderMyWork", () => {
     expect(titles()).toEqual(["To do", "Working", "Awaiting decision"]);
   });
 
+  it("switching tabs never reuses the other tab's columns, so their scroll is not carried over", () => {
+    const board = [card("i1"), card("w1", { state: "working" })];
+    const d = deps();
+    renderMyWork(root, view({}), board, NOW, d);
+    const working = root.querySelector(".column--working");
+    root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=rest]")!.click();
+    const idle = root.querySelector(".column--idle")!;
+    expect([...root.querySelectorAll(".mywork__cols .column")]).not.toContain(working);
+    // A repaint keeps the shown columns' own nodes.
+    renderMyWork(root, view({}), board, NOW + 1000, d);
+    expect(root.querySelector(".column--idle")).toBe(idle);
+  });
+
   it("the phone shows the Working column when picked", () => {
     renderMyWork(root, view({}), [card("w1", { state: "working" }), card("s2", { state: "awaiting" })], NOW, deps(), { layout: "phone", column: "working" });
     const cols = [...root.querySelectorAll<HTMLElement>(".mywork .column")];

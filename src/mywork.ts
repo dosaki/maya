@@ -196,7 +196,14 @@ function pairColumns(page: Page): HTMLElement {
     tabs.append(b);
   }
   const cols = el("div", "mywork__cols");
-  cols.append(...PAIRS[page.ui.pair].columns.map(([state, title]) => cardColumn(page, state, title)));
+  // Keyed by state, so a tab switch never turns one tab's column (and its scroll) into the other's.
+  cols.append(
+    ...PAIRS[page.ui.pair].columns.map(([state, title]) => {
+      const col = cardColumn(page, state, title);
+      col.dataset.key = `column:${state}`;
+      return col;
+    }),
+  );
   box.append(tabs, cols);
   return box;
 }
