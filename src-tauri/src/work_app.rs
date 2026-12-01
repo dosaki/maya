@@ -432,11 +432,9 @@ pub fn diff_recent(before: &WorkSnapshot, after: &WorkSnapshot, known: &Known, n
 
 fn pr_done(pr: &ReviewPr, why: &str, now: u64) -> RecentDone {
     let (kind, line) = if pr.reasons.contains(&Reason::Review) {
-        (RecentKind::Review, format!("{} #{} · {}", pr.repo, pr.number, pr.author))
-    } else if pr.pr_reviewers.is_empty() {
-        (RecentKind::MyPr, format!("{} #{}", pr.repo, pr.number))
+        (RecentKind::Review, from(format!("{} #{}", pr.repo, pr.number), &pr.author))
     } else {
-        (RecentKind::MyPr, format!("{} #{} · {}", pr.repo, pr.number, pr.pr_reviewers.join(", ")))
+        (RecentKind::MyPr, from(format!("{} #{}", pr.repo, pr.number), &pr.pr_reviewers.join(", ")))
     };
     RecentDone { kind, key: pr.url.clone(), title: pr.title.trim().to_string(), line, why: why.into(), at: now }
 }
@@ -448,7 +446,15 @@ fn run_done(run: &DeploymentRun, why: &str, now: u64) -> RecentDone {
         }
         _ => run.title.clone(),
     };
-    RecentDone { kind: RecentKind::Deployment, key: run.run_id.to_string(), title, line: format!("{} · {}", run.repo, run.branch), why: why.into(), at: now }
+    RecentDone { kind: RecentKind::Deployment, key: run.run_id.to_string(), title, line: from(format!("{} · {}", run.repo, run.branch), &run.actor), why: why.into(), at: now }
+}
+
+/// `line`, then " · from <who>" when there is someone to name.
+fn from(line: String, who: &str) -> String {
+    match who.trim() {
+        "" => line,
+        who => format!("{line} · from {who}"),
+    }
 }
 
 /// What became of an op sent to the main: its answer, or none yet (the
@@ -926,6 +932,28 @@ mod tests {
         DeploymentRun { repo: "acme/billing-api".into(), run_id, run_number: 7, workflow: "Deploy".into(), branch: "main".into(), sha: "abc".into(), title: "fix: rotate".into(), actor: "jane".into(), url: format!("https://github.com/acme/billing-api/actions/runs/{run_id}"), since: "2026-11-30T10:00:00Z".into(), wait: RunWait::Approval { environments: vec![Environment { id: 11, name: "production".into() }] } }
     }
 
+    #[test]
+    fn pr_done_names_who_it_is_from() {
+        let mut review = pr(12, vec![Reason::Review], None, None);
+        review.author = "alice".into();
+        assert_eq!(pr_done(&review, "you approved", 1).line, "acme/web #12 · from alice");
+        let mut mine = pr(3, vec![Reason::Assigned], None, Some(ReviewMark::Approved));
+        mine.pr_reviewers = vec!["bob".into(), "carol".into()];
+        assert_eq!(pr_done(&mine, "merged", 1).line, "acme/web #3 · from bob, carol");
+        mine.pr_reviewers = vec![];
+        assert_eq!(pr_done(&mine, "merged", 1).line, "acme/web #3");
+    }
+
+    #[test]
+    fn run_done_names_who_started_it() {
+        let mut r = run(9);
+        r.repo = "acme/web".into();
+        r.actor = "dave".into();
+        assert_eq!(run_done(&r, "approved", 1).line, "acme/web · main · from dave");
+        r.actor = " ".into();
+        assert_eq!(run_done(&r, "approved", 1).line, "acme/web · main");
+    }
+
     fn numbers(prs: &[ReviewPr]) -> Vec<u64> {
         prs.iter().map(|p| p.number).collect()
     }
@@ -1002,8 +1030,8 @@ mod tests {
             ]
         );
         assert!(recent.iter().all(|r| r.at == 1_000));
-        assert_eq!((recent[0].title.as_str(), recent[0].line.as_str()), ("PR 1", "acme/web #1 · omar"));
-        assert_eq!((recent[2].title.as_str(), recent[2].line.as_str()), ("fix: rotate to production", "acme/billing-api · main"));
+        assert_eq!((recent[0].title.as_str(), recent[0].line.as_str()), ("PR 1", "acme/web #1 · from omar"));
+        assert_eq!((recent[2].title.as_str(), recent[2].line.as_str()), ("fix: rotate to production", "acme/billing-api · main · from jane"));
     }
 
     #[test]

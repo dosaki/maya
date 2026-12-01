@@ -28,7 +28,7 @@ const pr = (n: number, over: Partial<ReviewPr> = {}): ReviewPr => ({
   prReviewers: [],
   ...over,
 });
-const run = (id: number, since: string): DeploymentRun => ({
+const run = (id: number, since: string, over: Partial<DeploymentRun> = {}): DeploymentRun => ({
   repo: "acme/billing-api",
   runId: id,
   runNumber: id,
@@ -40,6 +40,7 @@ const run = (id: number, since: string): DeploymentRun => ({
   url: `https://github.com/acme/billing-api/actions/runs/${id}`,
   since,
   wait: { kind: "approval", environments: [{ id: 1, name: "production" }] },
+  ...over,
 });
 const view = (snap: Partial<WorkView["snapshot"]>): WorkView => ({
   snapshot: { actions: [], prs: [], deployments: [], recent: [], errors: [], deploymentsChecked: true, ...snap },
@@ -108,7 +109,7 @@ describe("buildTodo", () => {
     const rows = buildTodo(view({ prs: [reviewed] }), [], NOW);
     expect(rows.map((r) => r.kind)).toEqual(["myPr"]);
     expect(rows[0].review).toBe("changesRequested");
-    expect(rows[0].line).toEqual(["acme/web #5 · zed"]);
+    expect(rows[0].line).toEqual(["acme/web #5 · from zed"]);
   });
 
   it("line_parts", () => {
@@ -131,10 +132,28 @@ describe("buildTodo", () => {
     expect(line("m")).toEqual(["Maya"]);
     expect(line("u")).toEqual(["Codex"]);
     expect(line("y")).toEqual(["You"]);
-    expect(rows.find((r) => r.kind === "review")!.line).toEqual(["acme/web #88 · omar"]);
+    expect(rows.find((r) => r.kind === "review")!.line).toEqual(["acme/web #88 · from omar"]);
     expect(rows.find((r) => r.kind === "deployment")!.title).toBe("fix: rotate to production");
     expect(buildTodo(view({ prs: [pr(6, { reasons: ["assigned"], prReview: "approved" })] }), [], NOW)[0].line).toEqual(["acme/web #6"]);
-    expect(rows.find((r) => r.kind === "deployment")!.line).toEqual(["acme/billing-api · main"]);
+    expect(rows.find((r) => r.kind === "deployment")!.line).toEqual(["acme/billing-api · main · from jane"]);
+  });
+
+  it("a review row says who the PR is from", () => {
+    const rows = buildTodo(view({ prs: [pr(12, { author: "alice" })] }), [], NOW);
+    expect(rows[0].line).toEqual(["acme/web #12 · from alice"]);
+  });
+
+  it("a reviewed PR of yours says who reviewed it", () => {
+    const mine = (prReviewers: string[]) => buildTodo(view({ prs: [pr(3, { reasons: ["assigned"], prReview: "approved", prReviewers })] }), [], NOW)[0].line;
+    expect(mine(["bob", "carol"])).toEqual(["acme/web #3 · from bob, carol"]);
+    expect(mine([])).toEqual(["acme/web #3"]);
+  });
+
+  it("a deployment row says who started the run", () => {
+    const line = (actor: string) => buildTodo(view({ deployments: [run(9, new Date(NOW - H).toISOString(), { repo: "acme/web", actor })] }), [], NOW)[0].line;
+    expect(line("dave")).toEqual(["acme/web · main · from dave"]);
+    expect(line("")).toEqual(["acme/web · main"]);
+    expect(line("  ")).toEqual(["acme/web · main"]);
   });
 });
 
