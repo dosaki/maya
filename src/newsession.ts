@@ -6,7 +6,8 @@ import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, ty
 import { harnessLabel } from "./harness";
 import { brainAgent, defaultAgent } from "./brain";
 import { renderTerminalPick } from "./terminalpick";
-import type { Harness, NewSessionTerminal, TerminalChoices } from "./types";
+import { sendable, sessionLabel } from "./session-fit";
+import type { Card, Harness, NewSessionTerminal, TerminalChoices } from "./types";
 
 /** Choices for a new session; "" means "use the agent's default". */
 export interface SessionOptions {
@@ -91,6 +92,28 @@ export interface NewSessionPreset {
   machine: string | null;
   /** The folder the item came from, as that machine wrote it; null when not known. */
   path: string | null;
+  /** Running sessions the prompt can go to instead of a new one. */
+  sendTo?: SendTo;
+}
+
+/** The running sessions a form offers, with what to call (and do for) a new one. */
+export interface SendTo {
+  /** In the order offered: the fitting one first. */
+  sessions: Card[];
+  /** The session chosen at open; null for new. */
+  picked: string | null;
+  /** Maya's check in flight; its answer replaces `picked` when it names a listed, preselectable session. */
+  check?: Promise<{ session: string; why: string } | null>;
+  /** "New session", or "New review session" for a review. */
+  newLabel: string;
+  /** Instead of starting a session, New does this (the review's own start). */
+  onNew?: () => void;
+}
+
+/** The session `id` names in `sendTo`, when it may be chosen for the user. */
+function preselectable(sendTo: SendTo, id: string | null): Card | null {
+  const card = id ? sendTo.sessions.find((c) => c.sessionId === id) : undefined;
+  return card && sendable(card).preselect ? card : null;
 }
 
 /** The offered folder `path` is in: its last segment (split at / or \) that `dirs` lists. */
@@ -140,6 +163,16 @@ export interface NewSessionModel {
   terminals: TerminalChoices | null;
   /** The pick; null until the user (or the machine's default) sets it. */
   terminal: NewSessionTerminal | null;
+  /** Running sessions offered first, under Send to. */
+  sendTo?: SendTo;
+  /** The chosen session's id; null (or absent) for a new session. */
+  sendTarget?: string | null;
+  /** Maya's check is in flight: the button waits for it. */
+  checking?: boolean;
+  /** Why Maya's check chose the session, shown under Send to. */
+  checkWhy?: string;
+  /** The user changed Send to: a late check leaves it alone. */
+  sendTouched?: boolean;
 }
 
 export interface NewSessionHandlers {
@@ -150,6 +183,10 @@ export interface NewSessionHandlers {
   onAgent(agent: Harness): void;
   /** The model changed: Codex's efforts depend on it. */
   onModel(model: string): void;
+  /** Send to changed: a session's id, or null for new. */
+  onSendTo?(target: string | null): void;
+  /** Send pressed with a session chosen. */
+  onSend?(sessionId: string, prompt: string): void;
 }
 
 interface StartResult {
@@ -220,6 +257,19 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
 
   const form = el("div", "newsession");
 
+  if (m.sendTo) {
+    form.append(renderSendTo(m, m.sendTo, h));
+    const target = m.sendTarget ? m.sendTo.sessions.find((c) => c.sessionId === m.sendTarget) : undefined;
+    if (target) {
+      form.append(renderSendForm(m, target, h));
+      panel.append(form);
+      const status = statusOf(m);
+      if (status) panel.append(status);
+      root.append(backdrop, panel);
+      return root;
+    }
+  }
+
   // The picker comes first, so a machine without folders can still be left for another.
   if (m.machines.length > 1 || (!hasLocalMachine() && m.machines.length > 0)) {
     const machineLabel = el("label", "newsession__field");
@@ -239,6 +289,8 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   }
 
   if (m.noMachines) {
+    // Send to stays, so another session can still be chosen.
+    if (form.childElementCount > 0) panel.append(form);
     panel.append(renderNoMachines(h));
     root.append(backdrop, panel);
     return root;
@@ -365,7 +417,7 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   if (!m.agentsLoaded) start.title = "Finding the agents on this machine…";
   if (m.findingMachine) start.title = "Finding the item's machine…";
   const sync = () => {
-    start.disabled = m.busy || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || (remoteMachine && select.value === "");
+    start.disabled = m.busy || !!m.checking || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || (remoteMachine && select.value === "");
   };
   const tryStart = () => {
     if (start.disabled) return;
@@ -386,10 +438,78 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   const fields: (HTMLElement | null)[] = [agentLabel, terminalLabelEl, dirLabel, optionRow, worktreeLabel, worktreeWarning, nameLabel, promptLabel, actions];
   form.append(...fields.filter((n): n is HTMLElement => n !== null));
   panel.append(form);
-  if (m.status) panel.append(el("div", `modal__status modal__status--${m.status.ok ? "ok" : "error"}`, m.status.text));
+  const status = statusOf(m);
+  if (status) panel.append(status);
 
   root.append(backdrop, panel);
   return root;
+}
+
+/** The status line: the last outcome, else Maya's check while it runs. */
+function statusOf(m: NewSessionModel): HTMLElement | null {
+  const s = m.status ?? (m.checking ? { ok: true, text: "Maya is checking…" } : null);
+  return s ? el("div", `modal__status modal__status--${s.ok ? "ok" : "error"}`, s.text) : null;
+}
+
+/** The Send to field: each running session, then a new one; the chosen session's hints under it. */
+function renderSendTo(m: NewSessionModel, sendTo: SendTo, h: NewSessionHandlers): HTMLLabelElement {
+  const field = el("label", "newsession__field");
+  field.append(el("span", "newsession__label", "Send to"));
+  const select = el("select", "newsession__select");
+  select.name = "sendTo";
+  for (const c of sendTo.sessions) {
+    const o = document.createElement("option");
+    o.value = c.sessionId;
+    o.textContent = sessionLabel(c);
+    const s = sendable(c);
+    o.disabled = !s.enabled;
+    if (s.hint) o.title = s.hint;
+    select.append(o);
+  }
+  const fresh = document.createElement("option");
+  fresh.value = "";
+  fresh.textContent = sendTo.newLabel;
+  select.append(fresh);
+  select.value = m.sendTarget ?? "";
+  select.addEventListener("change", () => h.onSendTo?.(select.value || null));
+  field.append(select);
+  const chosen = sendTo.sessions.find((c) => c.sessionId === m.sendTarget);
+  if (chosen && m.checkWhy) field.append(el("p", "newsession__hint", m.checkWhy));
+  const hint = chosen ? sendable(chosen).hint : "";
+  if (hint) field.append(el("p", "newsession__hint", hint));
+  return field;
+}
+
+/** With a session chosen: only the prompt and Send, since the session already has the rest. */
+function renderSendForm(m: NewSessionModel, target: Card, h: NewSessionHandlers): DocumentFragment {
+  const promptLabel = el("label", "newsession__field");
+  promptLabel.append(el("span", "newsession__label", "Prompt"));
+  const ta = el("textarea", "modal__input");
+  ta.name = "prompt";
+  ta.rows = 5;
+  ta.placeholder = `What should this session do? (${sendShortcut()} to send)`;
+  ta.value = m.prompt;
+  promptLabel.append(ta);
+  const send = el("button", "card__btn card__btn--primary", m.busy ? "Sending…" : "Send");
+  send.type = "button";
+  send.dataset.action = "send";
+  const sync = () => {
+    send.disabled = m.busy || !!m.checking || ta.value.trim() === "";
+  };
+  const trySend = () => {
+    if (send.disabled) return;
+    const prompt = ta.value.trim();
+    if (prompt) h.onSend?.(target.sessionId, prompt);
+  };
+  ta.addEventListener("input", sync);
+  ta.addEventListener("keydown", (ev) => composerKey(ev, ta, trySend));
+  send.addEventListener("click", trySend);
+  sync();
+  const actions = el("div", "newsession__actions");
+  actions.append(send);
+  const out = document.createDocumentFragment();
+  out.append(promptLabel, actions);
+  return out;
 }
 
 /** The open form; `preset` when it was opened from a My Work item, which keeps it off the + draft. */
@@ -440,6 +560,8 @@ function capture(): void {
   if (worktree) m.worktree = worktree.checked;
   const sel = host.querySelector<HTMLSelectElement>("select[name=dir]");
   if (sel) m.dir = sel.value || null;
+  const sendTo = host.querySelector<HTMLSelectElement>("select[name=sendTo]");
+  if (sendTo) m.sendTarget = sendTo.value || null;
   const terminal = host.querySelector<HTMLSelectElement>("select[name=terminal]");
   if (terminal) m.terminal = terminal.value as NewSessionTerminal;
   saveOptions(host, m.agent);
@@ -456,7 +578,23 @@ function repaint(): void {
   const caret = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : null;
   host.replaceChildren(
     renderNewSession(current.model, {
-      onStart: (machine, dir, prompt, choices) => void start(machine, dir, prompt, choices),
+      onStart: (machine, dir, prompt, choices) => {
+        const onNew = current?.model.sendTo?.onNew;
+        if (!onNew) return void start(machine, dir, prompt, choices);
+        // New does the item's own start (a review's) in place of a session here.
+        closeNewSession();
+        onNew();
+      },
+      onSendTo: (target) => {
+        if (!current) return;
+        capture();
+        const m = current.model;
+        m.sendTarget = target;
+        m.sendTouched = true;
+        m.checkWhy = "";
+        repaint();
+      },
+      onSend: (sessionId, prompt) => void send(sessionId, prompt),
       onClose: closeNewSession,
       onOpenSettings: () => {
         closeNewSession();
@@ -619,6 +757,50 @@ async function start(machine: string, dir: string | null, prompt: string, choice
   }
 }
 
+/** Types `prompt` into a running session; the form closes on success and keeps the error otherwise. */
+async function send(sessionId: string, prompt: string): Promise<void> {
+  if (!current || current.model.busy) return;
+  const me = current;
+  const name = me.model.sendTo?.sessions.find((c) => c.sessionId === sessionId)?.name ?? "the session";
+  capture();
+  me.model.busy = true;
+  me.model.prompt = prompt;
+  me.model.status = { ok: true, text: "Sending…" };
+  repaint();
+  try {
+    await invoke("send_reply", { sessionId, text: prompt, attachments: [] });
+    me.model.done = true;
+    if (current === me) closeNewSession();
+    showToast(`Sent to ${name}`);
+  } catch (e) {
+    if (current !== me) {
+      showToast(String(e));
+      return;
+    }
+    capture();
+    me.model.busy = false;
+    me.model.status = { ok: false, text: String(e) };
+    repaint();
+  }
+}
+
+/** Waits for Maya's check, then picks its session unless the user has chosen meanwhile. */
+async function awaitCheck(check: Promise<{ session: string; why: string } | null>): Promise<void> {
+  const me = current;
+  if (!me) return;
+  const answer = await check.catch(() => null);
+  if (current !== me) return;
+  capture();
+  const m = me.model;
+  m.checking = false;
+  const card = m.sendTo && answer ? preselectable(m.sendTo, answer.session) : null;
+  if (card && answer && !m.sendTouched) {
+    m.sendTarget = card.sessionId;
+    m.checkWhy = answer.why;
+  }
+  repaint();
+}
+
 /** Opens the + form; with a `preset`, filled in from a My Work item. */
 export async function openNewSession(preset?: NewSessionPreset): Promise<void> {
   closeNewSession();
@@ -647,12 +829,18 @@ export async function openNewSession(preset?: NewSessionPreset): Promise<void> {
       name: preset ? "" : draftName,
       terminals: null,
       terminal: null,
+      sendTo: preset?.sendTo,
+      sendTarget: preset?.sendTo ? (preselectable(preset.sendTo, preset.sendTo.picked)?.sessionId ?? null) : null,
+      checking: !!preset?.sendTo?.check,
+      checkWhy: "",
+      sendTouched: false,
     },
     keyHandler,
     preset: preset ?? null,
   };
   document.addEventListener("keydown", keyHandler);
   paint();
+  if (preset?.sendTo?.check) void awaitCheck(preset.sendTo.check);
   const listing = invoke<MachineInfo[]>("list_machines").catch(() => [] as MachineInfo[]);
   if (hasLocalMachine()) {
     const me = current;

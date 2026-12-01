@@ -4,8 +4,9 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
 import { setLocalMachine } from "./machines";
-import { CLAUDE_AGENT, closeNewSession, openNewSession } from "./newsession";
+import { CLAUDE_AGENT, closeNewSession, openNewSession, type SendTo } from "./newsession";
 import { setNativeOpener } from "./nativeopen";
+import type { Card } from "./types";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -537,6 +538,164 @@ describe("new-session terminal pick", () => {
       expect(value("prompt")).toBe("my draft");
       // The draft is module state: empty it for the other tests.
       document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!.value = "";
+    });
+
+    describe("with Send to", () => {
+      const card = (sessionId: string, over: Partial<Card>): Card =>
+        ({ sessionId, pid: 1, name: "c", cwd: "/d/maya", state: "idle", stateSince: 0, snippet: "", awaiting: null, hasInbox: false, harness: "claude-code", pr: null, context: null, ...over }) as Card;
+      const s1 = card("s1", { name: "maya-fix", pr: { number: 110, url: "https://github.com/o/maya/pull/110", state: "open" } as Card["pr"] });
+      const s2 = card("s2", { name: "docs", state: "awaiting" });
+      const sendTo = (over: Partial<SendTo> = {}): SendTo => ({ sessions: [s1, s2], picked: "s1", newLabel: "New session", ...over });
+      const preset = (over: Partial<SendTo> = {}) => ({ prompt: "Rotate the token", machine: null, path: "/x/maya", sendTo: sendTo(over) });
+      const pick = () => document.querySelector<HTMLSelectElement>("select[name=sendTo]")!;
+      const button = () => document.querySelector<HTMLButtonElement>(".newsession__actions button")!;
+      const choose = (v: string) => {
+        pick().value = v;
+        pick().dispatchEvent(new Event("change"));
+      };
+
+      it("Send to lists the sessions, the fitting one chosen, and hides the new-session fields", async () => {
+        invoke.mockImplementation(answer);
+        await openNewSession(preset());
+        await settle();
+        const options = [...pick().options];
+        expect(options.map((o) => o.textContent)).toEqual(["maya-fix · idle · PR #110", "docs · awaiting a decision", "New session"]);
+        expect(pick().value).toBe("s1");
+        expect(options[1].disabled).toBe(true);
+        expect(options[1].title).toBe("Answer its question first");
+        expect(document.querySelector("select[name=machine]")).toBeNull();
+        expect(document.querySelector("select[name=dir]")).toBeNull();
+        expect(document.querySelector("input[name=name]")).toBeNull();
+        expect(document.querySelector("select[name=model]")).toBeNull();
+        expect(document.querySelector("input[name=worktree]")).toBeNull();
+        expect(value("prompt")).toBe("Rotate the token");
+        expect(button().textContent).toBe("Send");
+        expect(button().disabled).toBe(false);
+      });
+
+      it("Send types the prompt into the chosen session", async () => {
+        let sent: (v: unknown) => void = () => undefined;
+        invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "send_reply" ? new Promise((r) => (sent = r)) : answer(cmd, args)));
+        await openNewSession(preset());
+        await settle();
+        button().click();
+        expect(invoke).toHaveBeenCalledWith("send_reply", { sessionId: "s1", text: "Rotate the token", attachments: [] });
+        expect(invoke).not.toHaveBeenCalledWith("start_session", expect.anything());
+        expect(document.querySelector(".modal")).not.toBeNull();
+        sent("typed");
+        await settle();
+        expect(document.getElementById("toast")!.textContent).toBe("Sent to maya-fix");
+        expect(document.querySelector(".modal")).toBeNull();
+      });
+
+      it("a failed send keeps the form open with the error", async () => {
+        invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "send_reply" ? Promise.reject("Session is no longer running.") : answer(cmd, args)));
+        await openNewSession(preset());
+        await settle();
+        button().click();
+        await settle();
+        expect(document.querySelector(".modal__status")?.textContent).toBe("Session is no longer running.");
+        expect(document.querySelector(".modal")).not.toBeNull();
+        expect([...pick().options].map((o) => o.value)).toEqual(["s1", "s2", ""]);
+        expect(button().textContent).toBe("Send");
+        expect(button().disabled).toBe(false);
+      });
+
+      it("New session gives back today's form", async () => {
+        invoke.mockImplementation(answer);
+        await openNewSession(preset());
+        await settle();
+        choose("");
+        await settle();
+        expect(document.querySelector("select[name=machine]")).not.toBeNull();
+        expect(value("dir")).toBe("maya");
+        expect(document.querySelector("input[name=name]")).not.toBeNull();
+        expect(value("prompt")).toBe("Rotate the token");
+        expect(button().textContent).toBe("Start");
+        button().click();
+        await settle();
+        expect(invoke).toHaveBeenCalledWith("start_session", expect.objectContaining({ prompt: "Rotate the token", dir: "maya" }));
+        expect(invoke).not.toHaveBeenCalledWith("send_reply", expect.anything());
+      });
+
+      it("New review session calls onNew and closes", async () => {
+        invoke.mockImplementation(answer);
+        const onNew = vi.fn();
+        await openNewSession(preset({ newLabel: "New review session", onNew }));
+        await settle();
+        expect([...pick().options].map((o) => o.textContent).pop()).toBe("New review session");
+        choose("");
+        await settle();
+        button().click();
+        await settle();
+        expect(onNew).toHaveBeenCalledTimes(1);
+        expect(document.querySelector(".modal")).toBeNull();
+        expect(invoke).not.toHaveBeenCalledWith("start_session", expect.anything());
+      });
+
+      it("Maya is checking holds Send until the check lands, then picks its answer", async () => {
+        invoke.mockImplementation(answer);
+        let land: (v: { session: string; why: string } | null) => void = () => undefined;
+        const check = new Promise<{ session: string; why: string } | null>((r) => (land = r));
+        await openNewSession(preset({ picked: null, check }));
+        await settle();
+        expect(pick().value).toBe("");
+        expect(document.querySelector(".modal__status")?.textContent).toBe("Maya is checking…");
+        expect(button().disabled).toBe(true);
+        land({ session: "s1", why: "It is on PR #110" });
+        await settle();
+        expect(pick().value).toBe("s1");
+        expect(document.querySelector(".newsession__hint")?.textContent).toBe("It is on PR #110");
+        expect(document.querySelector(".modal__status")).toBeNull();
+        expect(button().textContent).toBe("Send");
+        expect(button().disabled).toBe(false);
+      });
+
+      it("a check that names an awaiting or unlisted session changes nothing", async () => {
+        invoke.mockImplementation(answer);
+        await openNewSession(preset({ picked: null, check: Promise.resolve({ session: "s2", why: "no" }) }));
+        await settle();
+        expect(pick().value).toBe("");
+        await openNewSession(preset({ picked: null, check: Promise.resolve({ session: "gone", why: "no" }) }));
+        await settle();
+        expect(pick().value).toBe("");
+        await openNewSession(preset({ picked: null, check: Promise.reject(new Error("brain down")) }));
+        await settle();
+        expect(pick().value).toBe("");
+        expect(button().disabled).toBe(false);
+      });
+
+      it("a late check does not override the user's choice", async () => {
+        invoke.mockImplementation(answer);
+        let land: (v: { session: string; why: string } | null) => void = () => undefined;
+        const check = new Promise<{ session: string; why: string } | null>((r) => (land = r));
+        await openNewSession(preset({ picked: "s1", check }));
+        await settle();
+        choose("");
+        await settle();
+        land({ session: "s1", why: "It is on PR #110" });
+        await settle();
+        expect(pick().value).toBe("");
+        expect(document.querySelector("select[name=dir]")).not.toBeNull();
+        expect(document.querySelector(".newsession__hint")?.textContent ?? "").not.toContain("PR #110");
+      });
+
+      it("keeps the chosen session when the item's machine list lands late", async () => {
+        let land: (v: unknown) => void = () => undefined;
+        invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "list_machines" ? new Promise((r) => (land = r)) : answer(cmd, args)));
+        void openNewSession({ ...preset(), machine: "Laptop" });
+        await settle();
+        // Sending needs no machine: Send is free while the machine list is pending.
+        expect(button().disabled).toBe(false);
+        land([{ name: "Laptop", hostname: "laptop", platform: "macos", connected: true }]);
+        await settle();
+        expect(pick().value).toBe("s1");
+        expect(document.querySelector("select[name=machine]")).toBeNull();
+        choose("");
+        await settle();
+        expect(value("machine")).toBe("Laptop");
+        expect(value("dir")).toBe("maya");
+      });
     });
   });
 });
