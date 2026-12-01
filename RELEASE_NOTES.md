@@ -1,3 +1,9 @@
+# 0.65.1
+
+## Fixed
+
+- My Work shows your sessions the way it was meant to: To do on the left, and beside it two tabs. One shows the Working and Awaiting decision columns, the other the Idle and Completed columns, and each tab says how many sessions are behind it. The phone's column strip gains Idle.
+
 # 0.65.0
 
 ## New
