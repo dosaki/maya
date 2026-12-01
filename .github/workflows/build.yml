@@ -135,6 +135,30 @@ jobs:
           pnpm test
           sh scripts/test-ear.sh
           cargo test --workspace
+      # The bundler downloads AppRun (the AppImage's launcher) only when its
+      # cache lacks it, and packs whatever came back: on the arm64 runners
+      # GitHub sometimes answers with an XML error page, and the AppImage
+      # then cannot start. Fetch it here, retrying until it is a Linux
+      # program (ELF), so the bundler finds it and skips its own download.
+      - name: Fetch AppRun
+        run: |
+          set -euo pipefail
+          arch="$(uname -m)"
+          dir="${XDG_CACHE_HOME:-$HOME/.cache}/tauri"
+          mkdir -p "$dir"
+          for attempt in 1 2 3 4 5; do
+            curl --proto '=https' --tlsv1.2 --location --silent --show-error --fail --retry 3 \
+              -o "$dir/AppRun-$arch.part" "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-$arch" || true
+            if [ "$(head -c 4 "$dir/AppRun-$arch.part" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+              mv "$dir/AppRun-$arch.part" "$dir/AppRun-$arch"
+              chmod +x "$dir/AppRun-$arch"
+              exit 0
+            fi
+            echo "AppRun-$arch attempt $attempt was not a program:"; head -c 200 "$dir/AppRun-$arch.part" 2>/dev/null || true; echo
+            sleep $((attempt * 5))
+          done
+          echo "::error::Could not download AppRun-$arch"
+          exit 1
       # A release also writes the AppImage's updater signature (the .deb
       # cannot update itself, so it has none); a pull request does not.
       - name: Build the bundles
