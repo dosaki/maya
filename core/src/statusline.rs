@@ -24,15 +24,16 @@ pub const WRAPPER_SCRIPT: &str = r#"#!/bin/sh
 # then runs your own status line command, kept in statusline-inner, and
 # prints what it printed. Always exits 0.
 dir="$HOME/.claude/maya"
-in="$dir/statusline-in.$$"
-trap 'rm -f "$in"; exit 0' HUP INT TERM
-cat > "$in" 2>/dev/null
+trap 'exit 0' HUP INT TERM
+# Kept in memory, not in a file: Claude Code may kill the script, which
+# then cannot clean up after itself.
+payload=$(cat 2>/dev/null)
 nl='
 '
 out=""
 if [ -s "$dir/statusline-inner" ]; then
   # The x keeps the trailing newlines that $(...) would strip.
-  out=$(sh "$dir/statusline-inner" < "$in"; printf x)
+  out=$(printf '%s\n' "$payload" | sh "$dir/statusline-inner"; printf x)
   out=${out%x}
 fi
 line=$out
@@ -40,7 +41,7 @@ while [ "${line%"$nl"}" != "$line" ]; do line=${line%"$nl"}; done
 t=$(date +%s000)
 # One jq call: the session id on the first line, the record on the second,
 # or nothing when the id is not 36 hex digits and dashes.
-rec=$(jq -rc --arg line "$line" --arg t "$t" '
+rec=$(printf '%s\n' "$payload" | jq -rc --arg line "$line" --arg t "$t" '
   def str: if type == "string" then . else null end;
   def num: if type == "number" then . else null end;
   select(.session_id | type == "string" and length == 36 and (explode | all(
@@ -57,7 +58,7 @@ rec=$(jq -rc --arg line "$line" --arg t "$t" '
       rateLimits: .rate_limits,
       totalCostUsd: (.cost.total_cost_usd? // null | num),
       line: $line
-    }' < "$in" 2>/dev/null)
+    }' 2>/dev/null)
 if [ -n "$rec" ]; then
   id=${rec%%"$nl"*}
   case $id in
@@ -70,7 +71,6 @@ if [ -n "$rec" ]; then
       ;;
   esac
 fi 2>/dev/null
-rm -f "$in"
 printf '%s' "$out"
 exit 0
 "#;
@@ -218,6 +218,32 @@ fn write_script(maya_dir: &Path) -> Result<(), String> {
     std::fs::write(&fresh, WRAPPER_SCRIPT).map_err(|e| format!("cannot write {SCRIPT_FILE}: {e}"))?;
     std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o755)).map_err(|e| format!("cannot make {SCRIPT_FILE} executable: {e}"))?;
     std::fs::rename(&fresh, maya_dir.join(SCRIPT_FILE)).map_err(|e| format!("cannot replace {SCRIPT_FILE}: {e}"))
+}
+
+/// Run at start. Rewrites the script when Maya's status line is in effect
+/// and the script is an older Maya's, so an update's fixes reach it, and
+/// removes the files a killed older script left behind (`statusline-in.*`,
+/// `usage-*.json.<pid>`). Best effort: what fails stays as it was.
+pub fn refresh(claude_dir: &Path) {
+    refresh_in(claude_dir, &managed_settings_path());
+}
+
+pub(crate) fn refresh_in(claude_dir: &Path, managed: &Path) {
+    let maya_dir = claude_dir.join("maya");
+    #[cfg(unix)]
+    if status_in(claude_dir, managed).is_ok_and(|s| s.installed) && std::fs::read_to_string(maya_dir.join(SCRIPT_FILE)).ok().as_deref() != Some(WRAPPER_SCRIPT) {
+        let _ = write_script(&maya_dir);
+    }
+    #[cfg(not(unix))]
+    let _ = managed;
+    let leftover = |name: &str| name.starts_with("statusline-in.") || name.starts_with("usage-") && name.rsplit_once(".json.").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+    if let Ok(entries) = std::fs::read_dir(&maya_dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(leftover) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Restores the inner command (or removes `statusLine` when the inner file
@@ -962,6 +988,76 @@ mod tests {
         assert!(r.at > 1_700_000_000_000);
         assert_eq!(r, recorded_from(&fixture(), "LINE claude-opus-5-5", r.at).unwrap(), "the script and recorded_from agree");
         assert_eq!(usage_files(&maya), [format!("usage-{SID}.json")], "no temp files left behind");
+    }
+
+    /// Claude Code kills a status line that runs too long, with no chance
+    /// to clean up: the script must not leave the payload behind in Maya's
+    /// folder, where each leftover file was also a change Maya woke for.
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_script_leaves_no_files_behind() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+        let home = tempfile::tempdir().unwrap();
+        let maya = home.path().join(".claude").join("maya");
+        std::fs::create_dir_all(&maya).unwrap();
+        let script = maya.join(SCRIPT_FILE);
+        std::fs::write(&script, WRAPPER_SCRIPT).unwrap();
+        std::fs::write(maya.join(INNER_FILE), "sleep 30").unwrap();
+        let mut child = std::process::Command::new("sh")
+            .arg(&script)
+            .env("HOME", home.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(fixture().to_string().as_bytes()).unwrap();
+        // The inner command is running: the payload has been read by now.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        let left: Vec<String> = std::fs::read_dir(&maya).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != SCRIPT_FILE && n != INNER_FILE).collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_rewrites_an_old_script_and_clears_the_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = no_managed(dir.path());
+        std::fs::write(dir.path().join("settings.json"), "{}").unwrap();
+        install_in(dir.path(), &managed).unwrap();
+        let maya = dir.path().join("maya");
+        std::fs::write(maya.join(SCRIPT_FILE), "#!/bin/sh\n# an older Maya's script\n").unwrap();
+        std::fs::write(maya.join("statusline-in.123"), "{}").unwrap();
+        std::fs::write(maya.join(format!("usage-{SID}.json.456")), "{}").unwrap();
+        std::fs::write(maya.join(format!("usage-{SID}.json")), "{}").unwrap();
+        std::fs::write(maya.join("statusline-inner.txt"), "not ours to remove").unwrap();
+
+        refresh_in(dir.path(), &managed);
+
+        assert_eq!(std::fs::read_to_string(maya.join(SCRIPT_FILE)).unwrap(), WRAPPER_SCRIPT);
+        assert!(!maya.join("statusline-in.123").exists());
+        assert!(!maya.join(format!("usage-{SID}.json.456")).exists());
+        assert!(maya.join(format!("usage-{SID}.json")).exists(), "the usage record stays");
+        assert!(maya.join("statusline-inner.txt").exists());
+        assert!(maya.join(INNER_FILE).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_leaves_the_script_alone_when_the_status_line_is_not_maya_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let managed = no_managed(dir.path());
+        let maya = dir.path().join("maya");
+        std::fs::create_dir_all(&maya).unwrap();
+        std::fs::write(dir.path().join("settings.json"), r#"{"statusLine":{"type":"command","command":"sh ~/sl.sh"}}"#).unwrap();
+        std::fs::write(maya.join("statusline-in.123"), "{}").unwrap();
+
+        refresh_in(dir.path(), &managed);
+
+        assert!(!maya.join(SCRIPT_FILE).exists());
+        assert!(!maya.join("statusline-in.123").exists(), "a leftover is cleared either way");
     }
 
     #[cfg(unix)]

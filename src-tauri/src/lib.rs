@@ -2373,7 +2373,11 @@ pub fn run() {
             std::thread::spawn(move || work_app::poll(&work_handle));
             // An update's fixes to maya-hook reach the agents' MCP servers.
             let mcp_claude_dir = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
-            std::thread::spawn(move || refresh_mcp_hook(&mcp_claude_dir));
+            std::thread::spawn(move || {
+                refresh_mcp_hook(&mcp_claude_dir);
+                // And to the status line script; a killed older one's files are cleared.
+                maya_core::statusline::refresh(&mcp_claude_dir);
+            });
             // Its own thread: a slow `gh` or Keychain prompt must not hold up the polls.
             let import_handle = app.handle().clone();
             std::thread::spawn(move || {
