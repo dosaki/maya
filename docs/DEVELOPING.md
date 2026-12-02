@@ -151,7 +151,9 @@ status line, and Settings names the blocked file. Project-level
 `.claude/settings.json` status lines are not checked: a session under
 such a project records nothing and shows "limits not read yet". The
 previous command is saved in `~/.claude/maya/statusline-inner` and runs
-unchanged. Each render writes `~/.claude/maya/usage-<session_id>.json`
+unchanged. At start Maya rewrites the script when an update changed it.
+The script keeps the payload in memory, never in a file, as Claude Code
+may kill it mid-run. Each render writes `~/.claude/maya/usage-<session_id>.json`
 with the limits, cost, context, model and the rendered line. Maya scans
 that folder once per refresh and parses only the files that changed.
 Once an hour the scan deletes the usage files not written for 8 days.
