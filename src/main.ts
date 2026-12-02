@@ -14,6 +14,7 @@ import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
 import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
+import { makePanes } from "./panes";
 import { makeTabs, type Tab } from "./tabs";
 import { renderMyWork, type MyWorkDeps } from "./mywork";
 import type { OpenTarget } from "./mywork-model";
@@ -56,20 +57,37 @@ const workGuard = makeClickGuard();
 let workPointer: { x: number; y: number } | null = null;
 let workRetry: ReturnType<typeof setTimeout> | undefined;
 
+/** Each pane is drawn only while its tab is on screen; the tab counts always update. */
+const panes = makePanes<Tab>(() => tabs?.current() ?? null, {
+  sessions: drawBoard,
+  mywork: drawMyWork,
+  reviews: drawReviews,
+  issues: drawWorkItems,
+  deployments: drawDeployments,
+});
+
 function paintReviews(): void {
+  tabs?.setCount(waitingCount(reviews.prs));
+  panes.paint("reviews");
+}
+
+function drawReviews(): void {
   const host = document.getElementById("reviews");
   if (!host) return;
   reviewsView ??= makeReviewsView(host, reviewUi);
   reviewsView.update(reviews, Date.now(), { cards, clonesDir });
-  tabs?.setCount(waitingCount(reviews.prs));
 }
 
 function paintWorkItems(): void {
+  tabs?.setIssueCount(areas(workItems, cards).toPick.length);
+  panes.paint("issues");
+}
+
+function drawWorkItems(): void {
   const host = document.getElementById("issues");
   if (!host) return;
   workItemsView ??= makeWorkItemsView(host);
   workItemsView.update(workItems, cards, Date.now(), startingItems);
-  tabs?.setIssueCount(areas(workItems, cards).toPick.length);
 }
 
 const startingItems = new Set<string>();
@@ -105,10 +123,14 @@ async function workItemAction(target: Element): Promise<void> {
 }
 
 function paintDeployments(): void {
+  tabs?.setDeploymentCount(approvalCount(deployments.runs));
+  panes.paint("deployments");
+}
+
+function drawDeployments(): void {
   const host = document.getElementById("deployments");
   if (!host) return;
   host.replaceChildren(renderDeployments(deployments, Date.now(), deployUi));
-  tabs?.setDeploymentCount(approvalCount(deployments.runs));
 }
 
 async function deploymentAction(target: Element): Promise<void> {
@@ -221,19 +243,8 @@ function paint(): void {
 }
 
 function paintBoard(): void {
-  if (!guard.canPaint(Date.now())) {
-    // The pointer is busy over the board; try again shortly rather than
-    // moving cards under it.
-    if (!retry) retry = setTimeout(() => { retry = undefined; paint(); }, 200);
-    return;
-  }
-  const host = document.getElementById("board");
-  if (!host) return;
-  const query = search?.query() ?? "";
-  const shown = filterCards(boardCards(cards, debugMode), query);
-  paintUnder(guard, pointer, () => swapBoard(host, renderBoard(shown, Date.now(), (c) => progress.next(c), query.trim() ? "No matches" : undefined)));
   const counted = countable(cards);
-  search?.setCount(countable(shown).length, counted.length);
+  search?.setCount(countable(filterCards(boardCards(cards, debugMode), search?.query() ?? "")).length, counted.length);
   // Option buttons rendered inside the open delay: repaint once it has elapsed.
   const delay = nextEnableDelay(cards, Date.now());
   if (enableTimer) clearTimeout(enableTimer);
@@ -241,6 +252,21 @@ function paintBoard(): void {
   const counts = { idle: 0, working: 0, awaiting: 0, completed: 0 };
   for (const c of counted) counts[c.state] += 1;
   tabs?.setSessionCounts(counts);
+  panes.paint("sessions");
+}
+
+function drawBoard(): void {
+  if (!guard.canPaint(Date.now())) {
+    // The pointer is busy over the board; try again shortly rather than
+    // moving cards under it.
+    if (!retry) retry = setTimeout(() => { retry = undefined; panes.paint("sessions"); }, 200);
+    return;
+  }
+  const host = document.getElementById("board");
+  if (!host) return;
+  const query = search?.query() ?? "";
+  const shown = filterCards(boardCards(cards, debugMode), query);
+  paintUnder(guard, pointer, () => swapBoard(host, renderBoard(shown, Date.now(), (c) => progress.next(c), query.trim() ? "No matches" : undefined)));
 }
 
 /** The card handling both panes of cards share; each pane brings its own click guard. */
@@ -296,10 +322,14 @@ const myWorkDeps: MyWorkDeps = {
 };
 
 function paintMyWork(): void {
+  panes.paint("mywork");
+}
+
+function drawMyWork(): void {
   const host = document.getElementById("mywork");
   if (!host) return;
   if (!workGuard.canPaint(Date.now())) {
-    if (!workRetry) workRetry = setTimeout(() => { workRetry = undefined; paintMyWork(); }, 200);
+    if (!workRetry) workRetry = setTimeout(() => { workRetry = undefined; panes.paint("mywork"); }, 200);
     return;
   }
   paintUnder(workGuard, workPointer, () => renderMyWork(host, work, boardCards(cards, debugMode), Date.now(), myWorkDeps));
@@ -450,6 +480,7 @@ async function start(): Promise<void> {
   tabs = makeTabs((tab) => {
     if (searchHost) searchHost.hidden = tab !== "sessions";
     if (rememberedHost) rememberedHost.hidden = tab !== "sessions";
+    panes.shown(tab);
   });
   void loadDebugMode();
   window.addEventListener("maya:config-changed", () => void loadDebugMode());
