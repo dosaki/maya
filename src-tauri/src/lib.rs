@@ -30,6 +30,7 @@ mod work_items_app;
 mod work_app;
 pub mod git;
 pub mod keystore;
+mod last_sent;
 pub mod voice;
 
 /// This platform's terminal: `TERMINAL`, `open_terminal_with` and `focus_pid`.
@@ -189,6 +190,8 @@ pub struct AppState {
     /// with another lock, nor across a network call, a banner or speech
     /// (see `work_app`).
     pub work: Mutex<work_app::WorkService>,
+    /// The session list the window was last sent. Lock rule: never held with another lock.
+    pub sessions_sent: Mutex<last_sent::LastSent>,
     /// This Maya's network key pair, read from the key store at first use.
     pub identity: Mutex<Option<std::sync::Arc<maya_core::net::identity::Keypair>>>,
     /// The assistant's requests to the main (Remove a device); the client
@@ -982,7 +985,12 @@ pub(crate) fn refresh_and_emit(app: &AppHandle) {
     }
     let mut shown = cards.clone();
     shown.extend(brain_app::card(&app.state::<AppState>()));
-    let _ = app.emit("sessions", &shown);
+    // The window repaints on every list it is sent. Most refreshes change
+    // nothing it shows (a status line rewrote its file): those send nothing.
+    let changed = app.state::<AppState>().sessions_sent.lock().unwrap().changed(&shown);
+    if changed {
+        let _ = app.emit("sessions", &shown);
+    }
     // Mirroring Mayas see what this page shows, and answer to the same word.
     let server = app.state::<AppState>().network.lock().unwrap().server.clone();
     if let Some(s) = server {
@@ -2146,7 +2154,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
+        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), sessions_sent: Mutex::new(last_sent::LastSent::default()), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
         .manage(updater::Pending::default())
         // Closing the window quits Maya, so it asks first too; "Quit
         // anyway" then exits the app.
@@ -2365,7 +2373,11 @@ pub fn run() {
             std::thread::spawn(move || work_app::poll(&work_handle));
             // An update's fixes to maya-hook reach the agents' MCP servers.
             let mcp_claude_dir = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
-            std::thread::spawn(move || refresh_mcp_hook(&mcp_claude_dir));
+            std::thread::spawn(move || {
+                refresh_mcp_hook(&mcp_claude_dir);
+                // And to the status line script; a killed older one's files are cleared.
+                maya_core::statusline::refresh(&mcp_claude_dir);
+            });
             // Its own thread: a slow `gh` or Keychain prompt must not hold up the polls.
             let import_handle = app.handle().clone();
             std::thread::spawn(move || {

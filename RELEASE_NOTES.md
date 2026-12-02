@@ -1,3 +1,10 @@
+# 0.66.1
+
+## Fixed
+
+- Maya stays quick with many sessions and to-dos. The window now redraws only the tab you are looking at, and only when something on it changed. Before, every running session's status line made Maya rebuild every tab about once a second.
+- Maya's status line no longer leaves a temporary file behind each time Claude Code stops it early. The files it left before are removed when Maya starts.
+
 # 0.66.0
 
 ## New
