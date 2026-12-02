@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// The wrapper (POSIX sh + jq). Reads stdin into a temp file, runs the
+/// The wrapper (POSIX sh + jq). Keeps stdin in memory (Claude Code may
+/// kill the script, which then cannot clean up a file), runs the
 /// inner command from `$HOME/.claude/maya/statusline-inner` (if the file is
 /// non-empty) with the payload on stdin capturing stdout, writes
 /// `$HOME/.claude/maya/usage-<session_id>.json` atomically (tmp + mv) when
@@ -224,9 +225,13 @@ fn write_script(maya_dir: &Path) -> Result<(), String> {
 /// and the script is an older Maya's, so an update's fixes reach it, and
 /// removes the files a killed older script left behind (`statusline-in.*`,
 /// `usage-*.json.<pid>`). Best effort: what fails stays as it was.
+/// A leftover is a file last written over a minute ago: a newer one may
+/// belong to a status line that is running now, about to rename it.
 pub fn refresh(claude_dir: &Path) {
     refresh_in(claude_dir, &managed_settings_path());
 }
+
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub(crate) fn refresh_in(claude_dir: &Path, managed: &Path) {
     let maya_dir = claude_dir.join("maya");
@@ -239,7 +244,8 @@ pub(crate) fn refresh_in(claude_dir: &Path, managed: &Path) {
     let leftover = |name: &str| name.starts_with("statusline-in.") || name.starts_with("usage-") && name.rsplit_once(".json.").is_some_and(|(_, pid)| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
     if let Ok(entries) = std::fs::read_dir(&maya_dir) {
         for entry in entries.flatten() {
-            if entry.file_name().to_str().is_some_and(leftover) {
+            let old = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > LEFTOVER_AGE);
+            if old && entry.file_name().to_str().is_some_and(leftover) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -1029,10 +1035,12 @@ mod tests {
         install_in(dir.path(), &managed).unwrap();
         let maya = dir.path().join("maya");
         std::fs::write(maya.join(SCRIPT_FILE), "#!/bin/sh\n# an older Maya's script\n").unwrap();
-        std::fs::write(maya.join("statusline-in.123"), "{}").unwrap();
-        std::fs::write(maya.join(format!("usage-{SID}.json.456")), "{}").unwrap();
-        std::fs::write(maya.join(format!("usage-{SID}.json")), "{}").unwrap();
-        std::fs::write(maya.join("statusline-inner.txt"), "not ours to remove").unwrap();
+        for name in ["statusline-in.123".to_string(), format!("usage-{SID}.json.456"), format!("usage-{SID}.json"), "statusline-inner.txt".to_string()] {
+            std::fs::write(maya.join(&name), "{}").unwrap();
+            aged(&maya.join(&name));
+        }
+        // A status line running now: its file is about to be renamed.
+        std::fs::write(maya.join(format!("usage-{SID}.json.789")), "{}").unwrap();
 
         refresh_in(dir.path(), &managed);
 
@@ -1042,6 +1050,13 @@ mod tests {
         assert!(maya.join(format!("usage-{SID}.json")).exists(), "the usage record stays");
         assert!(maya.join("statusline-inner.txt").exists());
         assert!(maya.join(INNER_FILE).exists());
+        assert!(maya.join(format!("usage-{SID}.json.789")).exists(), "a file written just now may be in use");
+    }
+
+    /// Dates `path` two minutes back, past `LEFTOVER_AGE`.
+    fn aged(path: &Path) {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(then).unwrap();
     }
 
     #[cfg(unix)]
@@ -1053,6 +1068,7 @@ mod tests {
         std::fs::create_dir_all(&maya).unwrap();
         std::fs::write(dir.path().join("settings.json"), r#"{"statusLine":{"type":"command","command":"sh ~/sl.sh"}}"#).unwrap();
         std::fs::write(maya.join("statusline-in.123"), "{}").unwrap();
+        aged(&maya.join("statusline-in.123"));
 
         refresh_in(dir.path(), &managed);
 
