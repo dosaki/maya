@@ -27,7 +27,7 @@ import { chatTabShown } from "./chat-tab";
 import { initVoice } from "./voice";
 import { keepFocusedAboveKeyboard } from "./keyboard";
 import { closeOverlays, closeOverlaysOnTabTaps } from "./overlays";
-import { MY_WORK_TAP, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
+import { homeTab, MY_WORK_TAP, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
 import { initNetwork } from "./network";
 import { watchTaps } from "./notify-tap";
 import { initSetup } from "./setup";
@@ -59,6 +59,8 @@ setOnDismiss(() => cardHistory.dismissed());
 let work: WorkView | null = null;
 /** The My Work column its strip shows. */
 let workColumn: WorkColumn = "todo";
+/** The tab that shows the sessions: My Work while joined to a main, Sessions (with its Join card) before. */
+let home: "mywork" | "sessions" = "sessions";
 const workGuard = makeClickGuard();
 let workPointer: { x: number; y: number } | null = null;
 let workRetry: ReturnType<typeof setTimeout> | undefined;
@@ -242,7 +244,7 @@ function openFromTap(sessionId: string): void {
     // The card first: it takes over an open Settings group's history entry,
     // so leaving Settings goes back over nothing and cannot close the card.
     open(card);
-    tabs?.show("sessions");
+    tabs?.show(home);
   } else {
     pendingTap = sessionId;
   }
@@ -252,14 +254,16 @@ async function start(): Promise<void> {
   void updates.init();
   void initDebug();
   // The column strip sits above the panes but belongs to the board: it goes when another pane shows.
+  // The voice button and the remembered banner go with the sessions: on Sessions, or My Work in its place.
   const rememberedHost = document.getElementById("remembered");
   if (rememberedHost) initRemembered(rememberedHost);
   tabs = makeTabs((tab) => {
     const strip = document.getElementById("strip-host");
     if (strip) strip.hidden = tab !== "sessions";
+    const withSessions = tab === "sessions" || tab === "mywork";
     const voice = document.getElementById("voice-host");
-    if (voice) voice.hidden = tab !== "sessions";
-    if (rememberedHost) rememberedHost.hidden = tab !== "sessions";
+    if (voice) voice.hidden = !withSessions;
+    if (rememberedHost) rememberedHost.hidden = !withSessions;
   });
   // A session or dialog is a pane under the top bar: tapping a tab leaves none of them over the pane it shows.
   closeOverlaysOnTabTaps();
@@ -269,11 +273,16 @@ async function start(): Promise<void> {
     // Chat is the main's: it hides when the phone is not joined or the main stops sharing.
     const chat = document.querySelector<HTMLElement>("[data-tab=chat]");
     if (chat) chat.hidden = !chatTabShown(s);
-    if (!chatTabShown(s) && tabs?.current() === "chat") tabs.show("sessions");
-    // My Work is the main's list: it hides while the phone is not joined to one.
+    home = homeTab(s);
+    if (!chatTabShown(s) && tabs?.current() === "chat") tabs.show(home);
+    // My Work is the main's list: it shows while the phone is joined to one,
+    // in place of Sessions, whose columns it holds too.
     const mywork = document.querySelector<HTMLElement>("[data-tab=mywork]");
     if (mywork) mywork.hidden = !myWorkTabShown(s);
-    if (!myWorkTabShown(s) && tabs?.current() === "mywork") tabs.show("sessions");
+    const sessions = document.querySelector<HTMLElement>("[data-tab=sessions]");
+    if (sessions) sessions.hidden = home === "mywork";
+    const current = tabs?.current();
+    if ((current === "mywork" || current === "sessions") && current !== home) tabs?.show(home);
     paint();
   });
   initSetup({
