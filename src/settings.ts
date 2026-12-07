@@ -2741,7 +2741,12 @@ export async function initSettings(): Promise<void> {
     onAgent: (agent) => void run(() => saveConfig({ agent, agentModel: "" })),
     onAgentModel: (agent, id) => void run(() => saveConfig({ agent, agentModel: id })),
     onReviewPrompt: (text) => void run(() => saveConfig({ reviewPrompt: text })),
-    onActionPrompt: (text) => void run(() => saveConfig({ actionPrompt: text })),
+    // My Work's Start reads the prompt main.ts keeps: tell it, as Debug mode does.
+    onActionPrompt: (text) =>
+      void run(async () => {
+        await saveConfig({ actionPrompt: text });
+        window.dispatchEvent(new CustomEvent("maya:config-changed"));
+      }),
     onRecognizer: (r) => void run(() => saveConfig({ recognizer: r })),
     onViewerTheme: (t) => void run(() => saveConfig({ viewerTheme: t })),
     onColorTheme: (t) => {
