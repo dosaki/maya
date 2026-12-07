@@ -1,3 +1,13 @@
+# 0.67.0
+
+## New
+
+- On a wide window, My Work shows all four session columns next to To do: Idle, Working, Awaiting decision and Completed, in the same order as on Sessions. The two tabs show only when the window is too narrow for all four.
+
+## Fixed
+
+- An action item you add now shows at once, at the top of the To do list. Before, it went to the bottom of the list while your pointer was over it, and moved to the top only after the pointer left.
+
 # 0.66.1
 
 ## Fixed

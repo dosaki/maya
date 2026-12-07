@@ -919,8 +919,8 @@ body { margin: 0; background: var(--bg); }
 .chat__dormant { margin: 0; padding: 8px 12px; color: var(--muted); border: 1px dashed var(--border); border-radius: 8px; text-align: center; }
 
 /* My Work: the To do list beside a pair of the board's columns, picked by
-   two tabs (Working and Awaiting decision, or Idle and Completed); three
-   equal widths, each column scrolling on its own. */
+   two tabs (Working and Awaiting decision, or Idle and Completed), or all
+   four on a wide window; equal widths, each column scrolling on its own. */
 #mywork { flex: 1; min-height: 0; display: flex; }
 .mywork { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px; padding: 12px 16px; flex: 1; min-height: 0; overflow: hidden; }
 .mywork__pair { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
@@ -930,6 +930,16 @@ body { margin: 0; background: var(--bg); }
 .mywork__tab[aria-pressed="true"] { color: var(--text); background: var(--panel); border-color: var(--gold); }
 .mywork__tab-count { font-variant-numeric: tabular-nums; color: var(--muted); }
 .mywork__cols { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.mywork__pair[data-pair=active] :is(.column--idle, .column--completed),
+.mywork__pair[data-pair=rest] :is(.column--working, .column--awaiting) { display: none; }
+/* Room for To do and the board's four columns at the board's width: all
+   four show, in the board's order, and the tabs go. */
+@media (min-width: 1400px) {
+  .mywork:not(.mywork--phone) { grid-template-columns: minmax(0, 1fr) minmax(0, 4fr); }
+  .mywork__tabs { display: none; }
+  .mywork__cols { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .mywork__pair[data-pair] .column { display: flex; }
+}
 .column--todo { border-top-color: var(--gold); }
 .todo__sessions { display: flex; align-items: center; gap: 4px; padding: 0 8px 8px; }
 .todo__label { margin-right: auto; font-size: 12px; color: var(--muted); }

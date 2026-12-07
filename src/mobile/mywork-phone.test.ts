@@ -182,7 +182,7 @@ describe("My Work on the phone", () => {
     await flush();
     expect(d.listDirs).toHaveBeenCalled();
     expect(root.querySelector("[name=dir]")).not.toBeNull();
-    expect(root.querySelectorAll(".mywork .column").length).toBe(3);
+    expect(root.querySelectorAll(".mywork .column").length).toBe(5);
   });
 });
 

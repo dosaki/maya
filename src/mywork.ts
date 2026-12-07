@@ -59,7 +59,7 @@ export type MyWorkColumn = "todo" | "working" | "awaiting" | "idle" | "completed
 /**
  * How the page is laid out: the desktop's To do beside a pair of the
  * board's columns (Working and Awaiting decision, or Idle and Completed,
- * picked by two tabs), or
+ * picked by two tabs; all four on a wide window), or
  * the phone's one column at a time (chosen by its strip), with each row's
  * buttons under its text and no folder in the add row's More.
  */
@@ -94,6 +94,11 @@ interface Ui {
   busy: Set<string>;
   /** The desktop's pair of card columns: Working and Awaiting decision, or Idle and Completed. */
   pair: Pair;
+  /**
+   * Rows the user just added, until the list has them: each goes to its
+   * place at once even while the list is held, since the add box is in it.
+   */
+  placed: Set<string>;
 }
 
 type Pair = "active" | "rest";
@@ -101,6 +106,8 @@ const PAIRS: Record<Pair, { name: string; columns: [CardState, string][] }> = {
   active: { name: "Working · Awaiting decision", columns: [["working", "Working"], ["awaiting", "Awaiting decision"]] },
   rest: { name: "Idle · Completed", columns: [["idle", "Idle"], ["completed", "Completed"]] },
 };
+/** The four columns in the Sessions board's order; each pair keeps its own order within it. */
+const LANES: [CardState, string][] = [["idle", "Idle"], ["working", "Working"], ["awaiting", "Awaiting decision"], ["completed", "Completed"]];
 
 /**
  * The To do list held still while the pointer is over it: the rows keep
@@ -170,7 +177,7 @@ function given(v: string | undefined): string | null {
 export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
   let page = pages.get(root);
   if (!page) {
-    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active" } };
+    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active", placed: new Set() } };
     pages.set(root, page);
     wire(root, page);
   }
@@ -202,12 +209,18 @@ function paint(root: HTMLElement, page: Page): void {
   else root.append(fresh);
 }
 
-/** The rows in the held order: kept rows first (a vanished one greyed), then new ones. */
+/**
+ * The rows in the held order: kept rows first (a vanished one greyed), then
+ * new ones; but a row the user just added goes to its own place.
+ */
 function held(page: Page): Shown[] {
   const { hold, rows } = page;
-  if (!hold) return rows.map((row) => ({ row, gone: false }));
   const live = new Map(rows.map((r) => [r.key, r]));
+  const arrived = [...page.ui.placed].filter((k) => live.has(k));
+  for (const k of arrived) page.ui.placed.delete(k);
+  if (!hold) return rows.map((row) => ({ row, gone: false }));
   for (const r of rows) if (!hold.last.has(r.key)) hold.order.push(r.key);
+  for (const key of arrived) place(hold, rows, key);
   const shown: Shown[] = [];
   for (const key of hold.order) {
     const r = live.get(key);
@@ -216,6 +229,14 @@ function held(page: Page): Shown[] {
     if (row) shown.push({ row, gone: !r });
   }
   return shown;
+}
+
+/** Moves `key` in the held order to just before the next row the live order puts after it. */
+function place(hold: Hold, rows: TodoRow[], key: string): void {
+  hold.order.splice(hold.order.indexOf(key), 1);
+  const after = rows.slice(rows.findIndex((r) => r.key === key) + 1).find((r) => hold.order.includes(r.key));
+  if (after) hold.order.splice(hold.order.indexOf(after.key), 0, key);
+  else hold.order.push(key);
 }
 
 /** The pointer is over the To do list (or a finger on it): hold it, or keep holding it. */
@@ -264,9 +285,14 @@ function cardColumn(page: Page, state: CardState, title: string): HTMLElement {
   return col;
 }
 
-/** The two tabs and the pair of card columns the chosen one shows. */
+/**
+ * The two tabs and the board's four columns, in the board's order. A
+ * narrow window shows the chosen tab's pair (styles.css hides the other by
+ * `data-pair`); a wide one shows all four and no tabs.
+ */
 function pairColumns(page: Page): HTMLElement {
   const box = el("section", "mywork__pair");
+  box.dataset.pair = page.ui.pair;
   const tabs = el("div", "mywork__tabs");
   tabs.setAttribute("role", "group");
   tabs.setAttribute("aria-label", "Sessions");
@@ -282,9 +308,9 @@ function pairColumns(page: Page): HTMLElement {
     tabs.append(b);
   }
   const cols = el("div", "mywork__cols");
-  // Keyed by state, so a tab switch never turns one tab's column (and its scroll) into the other's.
+  // Keyed by state, so a repaint keeps each column's own node (and its scroll).
   cols.append(
-    ...PAIRS[page.ui.pair].columns.map(([state, title]) => {
+    ...LANES.map(([state, title]) => {
       const col = cardColumn(page, state, title);
       col.dataset.key = `column:${state}`;
       return col;
@@ -571,7 +597,7 @@ function goneRow(r: TodoRow, now: number): HTMLElement {
  * refusal is shown, and so is a change a desktop assistant queued (it
  * answers no item) until its main is back.
  */
-async function run(root: HTMLElement, page: Page, key: string, cmd: string, args: Record<string, unknown>): Promise<boolean> {
+async function run(root: HTMLElement, page: Page, key: string, cmd: string, args: Record<string, unknown>, onDone?: (item: unknown) => void): Promise<boolean> {
   if (page.ui.busy.has(key)) return false;
   page.ui.busy.add(key);
   paint(root, page);
@@ -579,6 +605,7 @@ async function run(root: HTMLElement, page: Page, key: string, cmd: string, args
     const item = await page.deps.invoke(cmd, args);
     // The phone's commands answer nothing either way; the main shows its change.
     if (item == null && cmd !== "work_deployment" && page.view?.role === "assistant" && !phone(page)) page.deps.toast(QUEUED);
+    onDone?.(item);
     return true;
   } catch (e) {
     page.deps.toast(String(e));
@@ -600,7 +627,11 @@ async function addItem(root: HTMLElement, page: Page): Promise<void> {
   const more = page.ui.more ? root.querySelector(".todo__more") : null;
   const fields = { title, detail: given(field(more, "detail")), link: given(field(more, "link")) };
   const args = phone(page) ? fields : { ...fields, dir: given(field(more, "dir")) };
-  if (!(await run(root, page, "add", "work_add", args))) return;
+  const added = (item: unknown) => {
+    const id = (item as { id?: unknown } | null)?.id;
+    if (typeof id === "string") page.ui.placed.add(`action:${id}`);
+  };
+  if (!(await run(root, page, "add", "work_add", args, added))) return;
   input.value = "";
   for (const f of more?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea") ?? []) f.value = "";
   page.ui.more = false;
