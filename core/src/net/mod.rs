@@ -52,6 +52,33 @@ pub struct NetworkStatus {
     /// Every device of the group: this one first, then the others.
     #[serde(default)]
     pub devices: Vec<group::DeviceRow>,
+    /// A main's link to its group's relay; `None` without a relay.
+    pub relay: Option<RelayStatus>,
+}
+
+/// How a main's link to its group's relay stands, for the Relay row.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayStatus {
+    pub address: String,
+    pub account: String,
+    pub state: RelayState,
+    /// What went wrong, while `Unreachable` or `LoginInvalid`.
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayState {
+    /// The first try is under way.
+    Connecting,
+    /// The control socket is open: devices can reach this main.
+    Connected,
+    /// The relay cannot be reached; retrying.
+    Unreachable,
+    /// The relay no longer lets this main in (its account or group is
+    /// gone, or this main left the group): join again.
+    LoginInvalid,
 }
 
 pub const CODE_USED_UP: &str = "Code used up after 3 wrong tries — Regenerate.";
@@ -389,6 +416,16 @@ mod tests {
         assert_eq!(twins.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["laptop (10.0.0.5)", "laptop (10.0.0.6)"]);
         assert_eq!(json["assistants"][1]["connected"], false);
         assert_eq!(serde_json::to_value(NetworkStatus::default()).unwrap()["mainError"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn the_relay_status_is_camel_cased() {
+        let status = NetworkStatus { relay: Some(RelayStatus { address: "relay.example.com".into(), account: "t".into(), state: RelayState::LoginInvalid, error: Some("x".into()) }), ..Default::default() };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["relay"], serde_json::json!({"address": "relay.example.com", "account": "t", "state": "loginInvalid", "error": "x"}));
+        let states: Vec<_> = [RelayState::Connecting, RelayState::Connected, RelayState::Unreachable].iter().map(|s| serde_json::to_value(s).unwrap()).collect();
+        assert_eq!(states, ["connecting", "connected", "unreachable"]);
+        assert_eq!(serde_json::to_value(NetworkStatus::default()).unwrap()["relay"], serde_json::Value::Null);
     }
 
     #[test]
