@@ -1,3 +1,15 @@
+# 0.68.0
+
+## New
+
+- My Work has a search box. It is the same box as on Sessions, and what you type there searches both tabs. On My Work it searches the To do list (titles, who or where an item came from, an item's details and link, and its type) and the session columns. Cmd+F (Ctrl+F) opens it on either tab.
+- "Start a session for this" on an action item now gives the agent a prompt that asks it to do the task, check that it works, and tick the item off in My Work when it is done. Before, the prompt was only the item's own text. You can change the prompt in Settings → Sessions → My Work → Start prompt.
+- On the phone, My Work takes the place of Sessions once the phone is joined to a main, since My Work already shows every session column. The voice button and the banner for sessions to resume move to My Work. Sessions still shows before the phone joins, and when the main does not share its sessions.
+
+## Fixed
+
+- The phone's My Work columns are in the same order as on the desktop: To do, Idle, Working, Awaiting, Completed.
+
 # 0.67.0
 
 ## New

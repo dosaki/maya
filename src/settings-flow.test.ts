@@ -94,6 +94,38 @@ describe("settings flow", () => {
     expect(document.documentElement.dataset.theme).toBe("dark");
   });
 
+  it("saves the Start prompt and tells the page, so My Work's Start uses it at once", async () => {
+    const config = { completedTimeoutMinutes: 30, projectsDir: null, clonesDir: null, notifyOnAwaiting: true, speakNotifications: true, voiceProvider: "builtin", elevenlabsVoiceId: null, listen: false, microphone: null, agent: "claude-code", agentModel: "", reviewPrompt: "", actionPrompt: "" };
+    let saved: { actionPrompt?: string } | undefined;
+    invoke.mockImplementation((cmd: string, args?: { config?: { actionPrompt?: string } }) => {
+      if (cmd === "codex_hook_status") return Promise.resolve(false);
+      if (cmd === "hook_status") return Promise.resolve(true);
+      if (cmd === "get_config") return Promise.resolve({ ...config });
+      if (cmd === "set_config") {
+        saved = args?.config;
+        return Promise.resolve({ ...config, ...args?.config });
+      }
+      if (cmd === "voice_selftest") return Promise.resolve(JSON.stringify({ devices: [] }));
+      if (cmd === "list_whisper_models") return Promise.resolve([]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [], names: true });
+      return Promise.resolve(null);
+    });
+    const changed = vi.fn();
+    window.addEventListener("maya:config-changed", changed);
+    try {
+      await initSettings();
+      await flush();
+      const ta = document.querySelector<HTMLTextAreaElement>("textarea[name=actionPrompt]")!;
+      ta.value = "/fix {title}";
+      ta.dispatchEvent(new Event("change"));
+      await flush();
+      expect(saved?.actionPrompt).toBe("/fix {title}");
+      expect(changed).toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("maya:config-changed", changed);
+    }
+  });
+
   it("sizes the cards from the saved choice, and applies and saves a new one", async () => {
     localStorage.clear();
     delete document.documentElement.dataset.cards;

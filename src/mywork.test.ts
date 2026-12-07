@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
-import { TICK_HINT } from "./mywork-model";
-import { HOLD_MS, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
+import { actionPrompt, TICK_HINT } from "./mywork-model";
+import { HOLD_MS, myWorkCount, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { NewSessionPreset } from "./newsession";
 import { candidateOf } from "./session-fit";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
@@ -367,7 +367,15 @@ describe("renderMyWork", () => {
     renderMyWork(root, view({ actions: [a] }), [], NOW, d);
     row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
     expect(d.startFor).toHaveBeenCalledTimes(1);
-    expect(d.startFor).toHaveBeenCalledWith({ prompt: "Rotate the token\n\nhttps://x/1", machine: "Laptop", path: "/d/maya", sendTo: { sessions: [], picked: null, newLabel: "New session" } });
+    // A prompt for an agent to do the item, not the item's own words.
+    expect(d.startFor).toHaveBeenCalledWith({ prompt: actionPrompt(a, ""), machine: "Laptop", path: "/d/maya", sendTo: { sessions: [], picked: null, newLabel: "New session" } });
+  });
+
+  it("Start uses the Start prompt from Settings", () => {
+    const d = { ...deps(), actionPrompt: () => "/fix {title} ({link})" };
+    renderMyWork(root, view({ actions: [item("a", { title: "Rotate the token", link: "https://x/1" })] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
+    expect(d.startFor).toHaveBeenCalledWith(expect.objectContaining({ prompt: "/fix Rotate the token (https://x/1)" }));
   });
 
   it("done items and other rows have no Start", () => {
@@ -484,7 +492,7 @@ describe("My Work's buttons offer the running session that fits", () => {
     renderMyWork(root, view({ actions: [a] }), [card("s2", { cwd: "/elsewhere" }), card("s1", { cwd: "/w" })], NOW, d);
     start("action:a");
     const p = presetOf(d);
-    expect(p.prompt).toBe("Rotate the token");
+    expect(p.prompt).toBe(actionPrompt(a, ""));
     expect(p.machine).toBe("mac");
     expect(p.path).toBe("/w");
     expect(p.sendTo?.picked).toBe("s1");
@@ -606,6 +614,50 @@ describe("My Work's buttons offer the running session that fits", () => {
     expect(p.prompt).toBe("Address the review on https://github.com/acme/web/pull/3.");
     expect(p.sendTo?.picked).toBe("on-it");
     expect(p.sendTo?.newLabel).toBe("New session");
+  });
+});
+
+describe("a search on My Work", () => {
+  const titles = () => [...root.querySelectorAll<HTMLElement>(".todo__row")].map((r) => r.dataset.row);
+  const cardsIn = (state: string) => [...root.querySelectorAll<HTMLElement>(`.column--${state} .card`)].map((c) => c.dataset.sessionId);
+
+  it("narrows To do and the session columns, and the tabs count what is left", () => {
+    const v = view({ actions: [item("a", { title: "Rotate the token" }), item("b", { title: "Write the notes", detail: "for maya 0.68" })], prs: [pr(1, { repo: "acme/maya" })] });
+    const board = [card("i1", { cwd: "/Users/x/dev/maya" }), card("i2", { cwd: "/Users/x/dev/coral" }), card("w1", { state: "working", cwd: "/Users/x/dev/coral" })];
+    renderMyWork(root, v, board, NOW, deps(), { query: "maya" });
+    // "maya" is in b's detail and the PR's repository, not in a.
+    expect(titles()).toEqual(["action:b", "https://github.com/acme/web/pull/1"]);
+    expect(cardsIn("idle")).toEqual(["i1"]);
+    expect(cardsIn("working")).toEqual([]);
+    expect(root.querySelector(".column--working .column__empty")?.textContent).toBe("No matches");
+    expect([...root.querySelectorAll(".mywork__tab-count")].map((t) => t.textContent)).toEqual(["0", "1"]);
+    expect(root.querySelector(".column--todo .column__count")?.textContent).toBe("2");
+    expect(myWorkCount(root)).toEqual({ shown: 3, total: 6 });
+  });
+
+  it("says No matches in To do when nothing there matches, and a blank search shows everything", () => {
+    const v = view({ actions: [item("a", { title: "Rotate the token" })] });
+    renderMyWork(root, v, [card("i1")], NOW, deps(), { query: "zzz" });
+    expect(titles()).toEqual([]);
+    expect(root.querySelector(".column--todo .column__empty")?.textContent).toBe("No matches");
+    renderMyWork(root, v, [card("i1")], NOW, deps(), { query: "  " });
+    expect(titles()).toEqual(["action:a"]);
+    expect(root.querySelector(".column--todo .column__empty")).toBeNull();
+  });
+
+  it("a held row the search hides is not drawn as gone", () => {
+    vi.useFakeTimers();
+    try {
+      const d = deps();
+      const v = view({ actions: [item("a", { title: "Rotate the token" }), item("b", { title: "Write the notes" })] });
+      renderMyWork(root, v, [], NOW, d);
+      root.querySelector(".column--todo")!.dispatchEvent(new (typeof PointerEvent === "function" ? PointerEvent : Event)("pointerenter"));
+      renderMyWork(root, v, [], NOW, d, { query: "notes" });
+      expect(titles()).toEqual(["action:b"]);
+      expect(root.querySelector(".todo__row--gone")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

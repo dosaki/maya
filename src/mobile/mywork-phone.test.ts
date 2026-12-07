@@ -4,7 +4,7 @@ import { makeClickGuard } from "../clickguard";
 import { renderMyWork, type MyWorkDeps } from "../mywork";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "../types";
 import type { NetworkStatus } from "./network";
-import { MY_WORK_TAP, RESUME_FROM_SESSIONS, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
+import { homeTab, MY_WORK_TAP, RESUME_FROM_SESSIONS, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
 import { renderWorkStrip, wireWorkStrip } from "./strip";
 
 const H = 3_600_000;
@@ -77,10 +77,11 @@ describe("My Work on the phone", () => {
     wireWorkStrip(host, picked);
     host.append(renderWorkStrip(counts, "todo"));
     const tabs = [...host.querySelectorAll<HTMLButtonElement>(".strip__tab")];
-    expect(tabs.map((t) => t.dataset.workColumn)).toEqual(["todo", "working", "awaiting", "idle", "completed"]);
-    expect(tabs.map((t) => t.querySelector(".strip__name")?.textContent)).toEqual(["To do", "Working", "Awaiting", "Idle", "Completed"]);
+    // The desktop's order: To do, then the board's columns as Sessions has them.
+    expect(tabs.map((t) => t.dataset.workColumn)).toEqual(["todo", "idle", "working", "awaiting", "completed"]);
+    expect(tabs.map((t) => t.querySelector(".strip__name")?.textContent)).toEqual(["To do", "Idle", "Working", "Awaiting", "Completed"]);
     expect(tabs.map((t) => t.querySelector(".strip__count")?.textContent)).toEqual(["2", "1", "1", "1", "2"]);
-    expect(tabs.map((t) => t.className)).toEqual(["strip__tab strip__tab--todo", "strip__tab strip__tab--working", "strip__tab strip__tab--awaiting", "strip__tab strip__tab--idle", "strip__tab strip__tab--completed"]);
+    expect(tabs.map((t) => t.className)).toEqual(["strip__tab strip__tab--todo", "strip__tab strip__tab--idle", "strip__tab strip__tab--working", "strip__tab strip__tab--awaiting", "strip__tab strip__tab--completed"]);
     expect(tabs.map((t) => t.getAttribute("aria-pressed"))).toEqual(["true", "false", "false", "false", "false"]);
     tabs[4].click();
     expect(picked).toHaveBeenCalledWith("completed");
@@ -187,7 +188,7 @@ describe("My Work on the phone", () => {
 });
 
 describe("the phone's My Work glue", () => {
-  it("opens a running session's card, and sends a closed one to Sessions", () => {
+  it("opens a running session's card, and points a closed one to Resume", () => {
     const open = vi.fn();
     const toast = vi.fn();
     const live = card("s1", "working");
@@ -195,7 +196,8 @@ describe("the phone's My Work glue", () => {
     expect(open).toHaveBeenCalledWith(live);
     openWorkTarget({ kind: "history", machine: "mac", dir: "/w", harness: "claude-code", session: "old" }, [live], open, toast);
     expect(toast).toHaveBeenCalledWith(RESUME_FROM_SESSIONS);
-    expect(RESUME_FROM_SESSIONS).toBe("Resume it from Sessions");
+    // The phone has no Sessions tab beside My Work: Resume sits under To do.
+    expect(RESUME_FROM_SESSIONS).toBe("Resume it with Resume, under To do");
     expect(open).toHaveBeenCalledTimes(1);
   });
 
@@ -203,10 +205,17 @@ describe("the phone's My Work glue", () => {
     expect(MY_WORK_TAP).toBe("maya:my-work");
   });
 
-  it("shows the tab only while the phone is joined to a main", () => {
+  it("shows My Work in place of Sessions while the phone is joined to a main", () => {
     const status = (role: NetworkStatus["role"]): NetworkStatus => ({ role, code: null, assistants: [], assistant: { connected: false, mainName: "desk", error: null, mirror: null }, mainError: null });
     expect(myWorkTabShown(status("assistant"))).toBe(true);
+    expect(homeTab(status("assistant"))).toBe("mywork");
+    // Not joined: Sessions holds the Join card.
     expect(myWorkTabShown(status("off"))).toBe(false);
+    expect(homeTab(status("off"))).toBe("sessions");
+    // Joined to a main that shares no sessions: Sessions says why.
+    for (const mirror of ["refused", "unsupported"] as const) {
+      expect(homeTab({ ...status("assistant"), assistant: { ...status("assistant").assistant, mirror } })).toBe("sessions");
+    }
   });
 
   it("counts nothing to do before the list comes, or from a main too old for it", () => {

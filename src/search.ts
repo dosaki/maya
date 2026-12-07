@@ -1,6 +1,7 @@
 import { projectName } from "./format";
 import { harnessLabel } from "./harness";
 import { iconElement } from "./icons";
+import { TODO_TYPE, type TodoRow } from "./mywork-model";
 import { thisComputer } from "./platform";
 import type { Card } from "./types";
 
@@ -19,9 +20,21 @@ function fields(card: Card): string[] {
  * query matches every card.
  */
 export function matchesSearch(card: Card, query: string): boolean {
+  return matchesWords(fields(card), query);
+}
+
+/**
+ * The same for a My Work To do row: its title, who or where it is from,
+ * its detail, its link and its type ("Action item", "Review"…).
+ */
+export function matchesTodo(row: TodoRow, query: string): boolean {
+  const haystack = [row.title, ...row.line, row.detail ?? "", row.link ?? "", TODO_TYPE[row.kind]].map((f) => f.toLowerCase());
+  return matchesWords(haystack, query);
+}
+
+/** Every word of `query` in one of `haystack` (already lower case); a blank query matches. */
+function matchesWords(haystack: string[], query: string): boolean {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return true;
-  const haystack = fields(card);
   return words.every((w) => haystack.some((f) => f.includes(w)));
 }
 
@@ -29,9 +42,16 @@ export function filterCards(cards: Card[], query: string): Card[] {
   return query.trim() ? cards.filter((c) => matchesSearch(c, query)) : cards;
 }
 
+/** What the box offers to search on each tab it shows on. */
+export const SEARCH_PLACEHOLDER = {
+  sessions: { text: "Search repository, session, agent or machine", label: "Search sessions" },
+  mywork: { text: "Search to-dos and sessions", label: "Search My Work" },
+} as const;
+
 /**
- * The search box over the Sessions board, built once so typing survives the
- * board's repaints. `onChange` hears each edit; Escape clears the box.
+ * The search box over the Sessions board and My Work, one query for both,
+ * built once so typing survives the repaints. `onChange` hears each edit;
+ * Escape clears the box.
  */
 export function makeSessionSearch(host: HTMLElement, onChange: (query: string) => void) {
   const field = document.createElement("label");
@@ -39,8 +59,8 @@ export function makeSessionSearch(host: HTMLElement, onChange: (query: string) =
   const input = document.createElement("input");
   input.type = "search";
   input.className = "session-search__input";
-  input.placeholder = "Search repository, session, agent or machine";
-  input.setAttribute("aria-label", "Search sessions");
+  input.placeholder = SEARCH_PLACEHOLDER.sessions.text;
+  input.setAttribute("aria-label", SEARCH_PLACEHOLDER.sessions.label);
   input.spellcheck = false;
   input.autocomplete = "off";
   field.append(iconElement("search", 13), input);
@@ -61,6 +81,11 @@ export function makeSessionSearch(host: HTMLElement, onChange: (query: string) =
     focus: () => {
       input.focus();
       input.select();
+    },
+    /** Says what the tab on screen searches through. */
+    setTab: (tab: keyof typeof SEARCH_PLACEHOLDER) => {
+      input.placeholder = SEARCH_PLACEHOLDER[tab].text;
+      input.setAttribute("aria-label", SEARCH_PLACEHOLDER[tab].label);
     },
     /** "3 of 12" while a search narrows the board; nothing otherwise. */
     setCount: (shown: number, total: number) => {

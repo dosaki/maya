@@ -12,8 +12,9 @@ import { renderCard } from "./card";
 import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
-import { addressPrompt, buildTodo, startPreset, taskText, type OpenTarget, type TodoRow } from "./mywork-model";
+import { addressPrompt, buildTodo, startPreset, taskText, TODO_TYPE, type OpenTarget, type TodoRow } from "./mywork-model";
 import type { NewSessionPreset, SendTo } from "./newsession";
+import { matchesSearch, matchesTodo } from "./search";
 import { candidateOf, fitSessions, needsCheck, sendable, type Candidate, type FitTask } from "./session-fit";
 import type { ActionItem, Card, CardState, ReviewPr, WorkView } from "./types";
 
@@ -30,6 +31,8 @@ export interface MyWorkDeps {
   canReview?(pr: ReviewPr): boolean;
   /** Open the new-session form filled in from an action item. */
   startFor(preset: NewSessionPreset): void;
+  /** The Start prompt from Settings ("" for the built-in one). The built-in one, when not given (the phone). */
+  actionPrompt?(): string;
   /** Open a row's session: its card's window, or a closed session's way back. */
   openSession(target: OpenTarget): void;
   /** The folders the add row's More offers (the New session dialog's). */
@@ -65,6 +68,8 @@ export type MyWorkColumn = "todo" | "working" | "awaiting" | "idle" | "completed
  */
 export interface MyWorkOptions {
   layout?: "desktop" | "phone";
+  /** The search box's words: To do and the session columns show only what matches. */
+  query?: string;
   /** The phone's shown column; To do when not said. */
   column?: MyWorkColumn;
 }
@@ -143,7 +148,6 @@ interface Page {
 
 const pages = new WeakMap<HTMLElement, Page>();
 
-const TYPE_LABEL: Record<TodoRow["kind"], string> = { action: "Action item", review: "Review", myPr: "Your PR", deployment: "Deployment" };
 const FORGE_LABEL = { github: "GitHub", gitlab: "GitLab" } as const;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
@@ -273,13 +277,40 @@ function head(title: string, count: string): HTMLElement {
   return h;
 }
 
+function query(page: Page): string {
+  return page.opts.query?.trim() ?? "";
+}
+
+/** The board's cards the search leaves. */
+function searched(page: Page): Card[] {
+  const q = query(page);
+  return q ? page.board.filter((c) => matchesSearch(c, q)) : page.board;
+}
+
+/**
+ * The To do rows to draw: the held order, less what the search hides. The
+ * hold keeps every row, so clearing the search puts each back in place.
+ */
+function visible(page: Page): Shown[] {
+  const q = query(page);
+  return q ? page.shown.filter((s) => matchesTodo(s.row, q)) : page.shown;
+}
+
+/** For the search box's "3 of 12": the rows and cards shown, of all of them. */
+export function myWorkCount(root: HTMLElement): { shown: number; total: number } | null {
+  const page = pages.get(root);
+  if (!page) return null;
+  const rows = visible(page).filter((s) => !s.gone).length;
+  return { shown: rows + searched(page).length, total: page.rows.length + page.board.length };
+}
+
 /** The board's cards in one state, in the board's order, drawn as the board draws them. */
 function cardColumn(page: Page, state: CardState, title: string): HTMLElement {
-  const cards = page.board.filter((c) => c.state === state).sort((a, b) => b.stateSince - a.stateSince);
+  const cards = searched(page).filter((c) => c.state === state).sort((a, b) => b.stateSince - a.stateSince);
   const col = el("section", `column column--${state}`);
   col.dataset.state = state;
   const list = el("div", "column__cards");
-  if (cards.length === 0) list.append(el("div", "column__empty", "Nothing here"));
+  if (cards.length === 0) list.append(el("div", "column__empty", query(page) ? "No matches" : "Nothing here"));
   for (const c of cards) list.append(renderCard(c, page.now, page.deps.nextFor?.(c) ?? 0));
   col.append(head(title, String(cards.length)), list);
   return col;
@@ -303,7 +334,7 @@ function pairColumns(page: Page): HTMLElement {
     b.dataset.action = "work-pair";
     b.dataset.pair = pair;
     b.setAttribute("aria-pressed", String(page.ui.pair === pair));
-    const count = page.board.filter((c) => columns.some(([state]) => state === c.state)).length;
+    const count = searched(page).filter((c) => columns.some(([state]) => state === c.state)).length;
     b.append(el("span", "mywork__tab-name", name), el("span", "mywork__tab-count", String(count)));
     tabs.append(b);
   }
@@ -338,7 +369,9 @@ function renderTodo(page: Page): HTMLElement {
   const { view, rows, ui } = page;
   const col = el("section", "column column--todo");
   const listed = view && !view.mainTooOld;
-  col.append(head("To do", listed ? String(rows.filter((r) => !r.done).length) : ""), sessionsRow());
+  const shown = visible(page);
+  const open = query(page) ? shown.filter((s) => !s.gone && !s.row.done).length : rows.filter((r) => !r.done).length;
+  col.append(head("To do", listed ? String(open) : ""), sessionsRow());
   const scroll = el("div", "todo__scroll");
   col.append(scroll);
   if (!view) {
@@ -354,8 +387,9 @@ function renderTodo(page: Page): HTMLElement {
   const list = el("div", "todo");
   list.append(addRow(ui, phone(page)));
   if (ui.more) list.append(moreFields(ui, phone(page)));
-  for (const { row, gone } of page.shown) list.append(gone ? goneRow(row, page.now) : renderRow(row, page));
+  for (const { row, gone } of shown) list.append(gone ? goneRow(row, page.now) : renderRow(row, page));
   scroll.append(list);
+  if (query(page) && shown.length === 0) scroll.append(el("div", "column__empty", "No matches"));
   return col;
 }
 
@@ -454,9 +488,9 @@ function typeLabel(r: TodoRow): HTMLElement {
   if (r.kind === "myPr" && r.review) {
     const pip = el("span", `todo__pip todo__pip--${r.review}`);
     pip.setAttribute("aria-hidden", "true");
-    t.append(pip, `${TYPE_LABEL.myPr} · ${r.review === "approved" ? "approved" : "changes requested"}`);
+    t.append(pip, `${TODO_TYPE.myPr} · ${r.review === "approved" ? "approved" : "changes requested"}`);
   } else {
-    t.textContent = TYPE_LABEL[r.kind];
+    t.textContent = TODO_TYPE[r.kind];
   }
   return t;
 }
@@ -697,7 +731,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (!item) return;
       const task: FitTask = { kind: "action", source: item.source ?? null, link: item.link ?? null, here: page.view?.machine ?? null };
       const sendTo = sendToFor(page, task, taskText({ kind: "action", item }), "New session");
-      deps.startFor({ ...startPreset(item), sendTo });
+      deps.startFor({ ...startPreset(item, deps.actionPrompt?.() ?? ""), sendTo });
       return;
     }
     case "todo-address":

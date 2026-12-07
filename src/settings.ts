@@ -15,6 +15,7 @@ import { morph } from "./morph";
 import { renderDevices, type DeviceRow, type DevicesHandlers, type DevicesModel } from "./devices";
 import { terminalLabel } from "./terminalpick";
 import { RUNNING_VERSION, renderReleaseNotes } from "./release-notes";
+import { DEFAULT_ACTION_PROMPT } from "./mywork-model";
 import { DEFAULT_REVIEW_PROMPT } from "./reviewprompt";
 import { updates } from "./update";
 import { addButton, btn as settingsBtn, card, cardHead, choice, footRow, group, notice, row, screenHead, source, state, toggle } from "./settings-ui";
@@ -169,6 +170,8 @@ export interface SettingsModel {
   agents: AgentInfo[];
   /** The review prompt; "" means the built-in one. */
   reviewPrompt: string;
+  /** My Work's Start prompt; "" (or absent) means the built-in one. */
+  actionPrompt?: string;
   /** Why the listener stopped (Dictation off, no microphone…), shown under the toggle. */
   listenError: string | null;
   recognizer: Recognizer;
@@ -312,6 +315,7 @@ export interface SettingsHandlers {
   /** Saves the model paired with the agent the Agent select shows. */
   onAgentModel(agent: Harness, id: string): void;
   onReviewPrompt(text: string): void;
+  onActionPrompt?(text: string): void;
   onRecognizer(r: Recognizer): void;
   onWhisperModel(id: string): void;
   onDownloadModel(id: string): void;
@@ -485,6 +489,7 @@ interface ConfigJson {
   agent?: Harness | null;
   agentModel?: string;
   reviewPrompt?: string;
+  actionPrompt?: string;
   recognizer: Recognizer;
   whisperModel: string;
   network?: NetworkConfigJson;
@@ -1437,6 +1442,13 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
   terminalSel.value = choices.some(([value]) => value === saved) ? saved : "terminal";
   terminalSel.addEventListener("change", () => h.onNewSessionTerminal?.(terminalSel.value as NewSessionTerminal));
 
+  const actionInput = document.createElement("textarea");
+  actionInput.name = "actionPrompt";
+  actionInput.rows = 6;
+  actionInput.placeholder = DEFAULT_ACTION_PROMPT;
+  actionInput.value = model.actionPrompt ?? "";
+  actionInput.addEventListener("change", () => h.onActionPrompt?.(actionInput.value.trim()));
+
   sessions.append(
     group(
       { title: "Session tracking", note: "Hooks let the agents tell Maya what they are doing, rather than her guessing from transcripts." },
@@ -1460,6 +1472,12 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       row({ label: "Projects directory", control: dirInput }),
       row({ label: "Open in", control: terminalSel }),
     )),
+    group({ title: "My Work" }, card(row({
+      label: "Start prompt",
+      help: "What an action item's Start tells the agent. Blank uses the built-in prompt. {title}, {detail}, {link} and {id} are filled in, and a line whose placeholders are all blank is left out.",
+      control: actionInput,
+      stack: true,
+    }))),
   );
 
   const clonesInput = document.createElement("input");
@@ -2554,6 +2572,7 @@ export async function initSettings(): Promise<void> {
     model.agent = c.agent ?? null;
     model.agentModel = c.agentModel ?? "";
     model.reviewPrompt = c.reviewPrompt ?? "";
+    model.actionPrompt = c.actionPrompt ?? "";
     model.recognizer = c.recognizer;
     model.whisperModel = c.whisperModel;
     model.git = gitConnections(c.git);
@@ -2722,6 +2741,12 @@ export async function initSettings(): Promise<void> {
     onAgent: (agent) => void run(() => saveConfig({ agent, agentModel: "" })),
     onAgentModel: (agent, id) => void run(() => saveConfig({ agent, agentModel: id })),
     onReviewPrompt: (text) => void run(() => saveConfig({ reviewPrompt: text })),
+    // My Work's Start reads the prompt main.ts keeps: tell it, as Debug mode does.
+    onActionPrompt: (text) =>
+      void run(async () => {
+        await saveConfig({ actionPrompt: text });
+        window.dispatchEvent(new CustomEvent("maya:config-changed"));
+      }),
     onRecognizer: (r) => void run(() => saveConfig({ recognizer: r })),
     onViewerTheme: (t) => void run(() => saveConfig({ viewerTheme: t })),
     onColorTheme: (t) => {

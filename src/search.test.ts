@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { renderBoard } from "./board";
-import { filterCards, makeSessionSearch, matchesSearch } from "./search";
+import type { TodoRow } from "./mywork-model";
+import { filterCards, makeSessionSearch, matchesSearch, matchesTodo } from "./search";
 import type { Card } from "./types";
 
 function card(over: Partial<Card>): Card {
@@ -56,6 +57,20 @@ describe("matchesSearch", () => {
 });
 
 describe("makeSessionSearch", () => {
+  it("says what the tab on screen searches, keeping what was typed", () => {
+    const host = document.createElement("div");
+    const search = makeSessionSearch(host, vi.fn());
+    const input = host.querySelector<HTMLInputElement>("input")!;
+    input.value = "maya";
+    search.setTab("mywork");
+    expect(input.placeholder).toBe("Search to-dos and sessions");
+    expect(input.getAttribute("aria-label")).toBe("Search My Work");
+    expect(search.query()).toBe("maya");
+    search.setTab("sessions");
+    expect(input.placeholder).toBe("Search repository, session, agent or machine");
+    expect(input.getAttribute("aria-label")).toBe("Search sessions");
+  });
+
   it("reports each edit, clears on Escape, and counts only while searching", () => {
     const host = document.createElement("div");
     const onChange = vi.fn();
@@ -83,5 +98,23 @@ describe("renderBoard empty text", () => {
   it("says Nothing here by default and the given text while searching", () => {
     expect(renderBoard([], 0).querySelector(".column__empty")!.textContent).toBe("Nothing here");
     expect(renderBoard([], 0, undefined, "No matches").querySelector(".column__empty")!.textContent).toBe("No matches");
+  });
+});
+
+describe("matchesTodo", () => {
+  const base: TodoRow = { key: "action:a", kind: "action", title: "Rotate the staging token", line: ["Codex in maya", "github.com"], age: 0, done: null, tickable: true, detail: "It leaks in CI logs", link: "https://github.com/acme/web/issues/12" };
+
+  it("finds the title, who or where it is from, its detail, its link and its type", () => {
+    for (const q of ["staging", "CODEX", "maya", "leaks", "issues/12", "action item", "rotate codex"]) expect(matchesTodo(base, q)).toBe(true);
+    expect(matchesTodo(base, "rotate billing")).toBe(false);
+    expect(matchesTodo(base, "  ")).toBe(true);
+  });
+
+  it("finds a PR row by repository and number, and a deployment by repository and branch", () => {
+    const pr = { ...base, kind: "review" as const, title: "Fix login", line: ["acme/web #3 · from omar"], detail: undefined, link: "https://github.com/acme/web/pull/3" };
+    expect(matchesTodo(pr, "acme/web #3")).toBe(true);
+    expect(matchesTodo(pr, "review omar")).toBe(true);
+    const dep = { ...base, kind: "deployment" as const, title: "Release 2.14.0 to production", line: ["acme/billing-api · main · from jane"], detail: undefined };
+    expect(matchesTodo(dep, "billing deployment")).toBe(true);
   });
 });
