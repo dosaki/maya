@@ -255,10 +255,11 @@ fn with_socket<T>(info: &RelayInfo, deadline: Instant, stop: &AtomicBool, f: imp
 }
 
 /// What a person typed as the relay's address, as the relay is dialled:
-/// trimmed, without a leading `https://` or `wss://` and without a trailing `/`.
+/// trimmed, without a leading `https://`, `wss://`, `http://` or `ws://`
+/// (the relay is always dialled over TLS) and without a trailing `/`.
 pub fn normalise_address(typed: &str) -> String {
     let t = typed.trim();
-    let t = ["https://", "wss://"].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
+    let t = ["https://", "wss://", "http://", "ws://"].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
     t.trim_end_matches('/').trim().to_string()
 }
 
@@ -325,6 +326,8 @@ mod tests {
     fn a_typed_relay_address_is_tidied() {
         assert_eq!(normalise_address("  https://relay.example.com/ "), "relay.example.com");
         assert_eq!(normalise_address("wss://relay.example.com:7443//"), "relay.example.com:7443");
+        assert_eq!(normalise_address("http://relay.example.com/"), "relay.example.com");
+        assert_eq!(normalise_address("ws://relay.example.com:7443"), "relay.example.com:7443");
         assert_eq!(normalise_address("relay.example.com"), "relay.example.com");
         assert_eq!(normalise_address("  "), "");
     }

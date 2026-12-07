@@ -107,6 +107,9 @@ function relayInput(name: string, label: string, type: string, value: string): H
   return i;
 }
 
+/** The chip of an unreachable relay: "Can't reach …" for a failure to reach it, else the error itself (update the relay or Maya, too many connections). */
+const unreachableChip = (address: string, error: string) => (!error || error.startsWith("Can't reach") ? `Can't reach ${address}` : error);
+
 const relayFilled = (d: { address: string; account: string; hasPassword: boolean }) => !!(d.address.trim() && d.account.trim() && d.hasPassword);
 
 /** The group's relay: a form to join one (main, none yet), what the main joined, or where a device goes when away. Null when there is nothing to show. */
@@ -139,8 +142,10 @@ function relayRow(net: NetworkStatus, m: DevicesModel, h: DevicesHandlers): HTML
   } else {
     text.append(div("settings__device-meta", `${info.address} · ${info.account}`));
     const st = net.relay?.state ?? "connecting";
-    state = st === "connected" ? stateEl("Connected", "on") : stateEl(st === "unreachable" ? `Can't reach ${info.address}` : RELAY_STATE[st] ?? "Connecting…", "off");
-    if (net.relay?.error && st !== "connected" && st !== "connecting") extra.push(div("settings__hint", net.relay.error));
+    const error = net.relay?.error ?? "";
+    const chip = st === "unreachable" ? unreachableChip(info.address, error) : RELAY_STATE[st] ?? "Connecting…";
+    state = st === "connected" ? stateEl("Connected", "on") : stateEl(chip, "off");
+    if (error && error !== chip && st !== "connected" && st !== "connecting") extra.push(div("settings__hint", error));
     actions.append(button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger"));
   }
   if (m.relayError) {

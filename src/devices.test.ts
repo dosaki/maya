@@ -332,6 +332,22 @@ describe("the Relay row", () => {
     expect(h.onRelayForget).toHaveBeenCalled();
   });
 
+  it("says Can't reach on the chip only for a reach failure, else the error itself", () => {
+    const info = { address: "relay.example.com", account: "team" };
+    const chip = (error: string) => {
+      const el = renderDevices(mainStatus({ relayInfo: info, relay: { ...info, state: "unreachable", error } }), model(), handlers(), 1000);
+      return el.querySelector("[data-row=relay]")!;
+    };
+    const reach = chip("Can't reach relay.example.com");
+    expect(reach.querySelector(".settings__state--off")!.textContent).toBe("Can't reach relay.example.com");
+    expect(reach.querySelector(".settings__hint"), "the chip already says it").toBeNull();
+    for (const error of ["Update the relay", "Update Maya", "The relay has too many connections for this account."]) {
+      const row = chip(error);
+      expect(row.querySelector(".settings__state--off")!.textContent).toBe(error);
+      expect(row.textContent).not.toContain("Can't reach");
+    }
+  });
+
   it("shows Through … when away on a device that is not the main, with no buttons", () => {
     const net = { ...status(true, [desk, me]), relayInfo: { address: "relay.example.com", account: "team" } };
     const row = renderDevices(net, model(), handlers(), 1000).querySelector("[data-row=relay]")!;

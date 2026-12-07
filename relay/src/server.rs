@@ -19,7 +19,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::{Role, WebSocketConfig};
@@ -35,6 +35,9 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PRE_AUTH: usize = 64;
 /// How long a closing socket waits for its peer's close.
 const CLOSE_GRACE: Duration = Duration::from_millis(500);
+/// Argon2 checks at once. Each takes about 19 MiB, and as many sockets as
+/// `MAX_PRE_AUTH` may log in together on an instance with 512 MB.
+const ARGON2_AT_ONCE: usize = 2;
 
 /// The password or the account name is wrong.
 const WRONG_LOGIN: &str = "wrong login";
@@ -147,6 +150,64 @@ struct Ctx {
     stop: AtomicBool,
     /// Sockets accepted that have not yet been admitted or ended.
     pre_auth: AtomicUsize,
+    /// Lets `ARGON2_AT_ONCE` logins check their password at a time.
+    argon2: Gate,
+}
+
+/// A counting semaphore: at most `room` holders of a `Permit` at once.
+struct Gate {
+    room: usize,
+    /// Permits held now.
+    held: Mutex<usize>,
+    /// Signalled whenever a permit is given back.
+    freed: Condvar,
+    /// The most permits ever held at once (for tests).
+    #[cfg(test)]
+    most: AtomicUsize,
+}
+
+impl Gate {
+    fn new(room: usize) -> Gate {
+        Gate {
+            room,
+            held: Mutex::new(0),
+            freed: Condvar::new(),
+            #[cfg(test)]
+            most: AtomicUsize::new(0),
+        }
+    }
+
+    /// A permit, waiting for one until `deadline`; `None` once the deadline
+    /// passes or `stopped` says so first.
+    fn enter(&self, deadline: Instant, stopped: impl Fn() -> bool) -> Option<Permit<'_>> {
+        let mut held = lock(&self.held);
+        loop {
+            if stopped() {
+                return None;
+            }
+            if *held < self.room {
+                *held += 1;
+                #[cfg(test)]
+                self.most.fetch_max(*held, Ordering::SeqCst);
+                return Some(Permit(self));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            held = self.freed.wait_timeout(held, (deadline - now).min(TICK)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+/// One place in a `Gate`, given back when dropped.
+struct Permit<'a>(&'a Gate);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.held) -= 1;
+        self.0.freed.notify_one();
+    }
 }
 
 impl Ctx {
@@ -408,6 +469,7 @@ pub fn start_with(listen: SocketAddr, accounts: Accounts, limits: Limits) -> Res
         limits,
         stop: AtomicBool::new(false),
         pre_auth: AtomicUsize::new(0),
+        argon2: Gate::new(ARGON2_AT_ONCE),
     });
     let c = ctx.clone();
     std::thread::Builder::new().name("relay-accept".into()).spawn(move || accept_loop(listener, c)).map_err(|e| e.to_string())?;
@@ -567,6 +629,11 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
         Err(reason) => return refuse(&mut ws, &who(account, ""), reason),
     };
     let who = who(account, &key);
+    // Two Argon2 checks at a time, waited for within the socket's deadline;
+    // the attempt is not counted against the account until it gets one.
+    let Some(permit) = ctx.argon2.enter(deadline, || ctx.stopped()) else {
+        return refuse(&mut ws, &who, TIMED_OUT);
+    };
     // The Argon2 check runs outside the lock, so logins do not queue behind it.
     // A file that cannot be read again is logged; the login goes on with
     // the accounts in memory and is refused only when it comes to saving.
@@ -578,6 +645,7 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
         let ok = c.verify(password);
         with_store(ctx, |s| s.accounts.finish_login(account, ok, Instant::now()))
     });
+    drop(permit);
     match done {
         Ok(()) => {}
         Err(LoginError::Locked) => return refuse(&mut ws, &who, LOCKED),
@@ -1232,6 +1300,37 @@ mod tests {
         assert_eq!(login(r.addr(), &main, ACCOUNT, PW, copy(&[], &[], 1)), refused("locked"));
         assert_eq!(login(r.addr(), &main, "nobody", PW, copy(&[], &[], 1)), refused("wrong login"), "an unknown name");
         assert!(r.stored().group(ACCOUNT).is_none());
+    }
+
+    #[test]
+    fn logins_at_once_run_at_most_two_argon2_checks_together() {
+        let r = relay(None, Limits { pre_auth: Duration::from_secs(20), ..Limits::default() });
+        let addr = r.addr();
+        let logins: Vec<_> = (0..6)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let account = if i == 0 { ACCOUNT.to_string() } else { format!("nobody{i}") };
+                    login(addr, &Keypair::generate(), &account, PW, copy(&[], &[], 1))
+                })
+            })
+            .collect();
+        let answers: Vec<RelayMsg> = logins.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(answers[0], RelayMsg::Ok { version: 1 });
+        assert!(answers[1..].iter().all(|a| *a == refused("wrong login")), "{answers:?}");
+        let most = r.handle.ctx.argon2.most.load(Ordering::SeqCst);
+        assert!((1..=ARGON2_AT_ONCE).contains(&most), "{most} checks at once");
+    }
+
+    #[test]
+    fn a_login_with_no_argon2_turn_by_its_deadline_is_refused_with_timed_out() {
+        let r = relay(None, Limits { pre_auth: Duration::from_secs(1), ..Limits::default() });
+        let gate = &r.handle.ctx.argon2;
+        let far = Instant::now() + Duration::from_secs(60);
+        let held: Vec<_> = (0..ARGON2_AT_ONCE).map(|_| gate.enter(far, || false).unwrap()).collect();
+        assert_eq!(login(r.addr(), &Keypair::generate(), ACCOUNT, PW, copy(&[], &[], 1)), refused("timed out"));
+        drop(held);
+        assert!(r.stored().group(ACCOUNT).is_none());
+        assert_eq!(login(r.addr(), &Keypair::generate(), ACCOUNT, PW, copy(&[], &[], 1)), RelayMsg::Ok { version: 1 }, "not counted as a wrong password");
     }
 
     #[test]

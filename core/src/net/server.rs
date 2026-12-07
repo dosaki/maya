@@ -11,7 +11,8 @@
 //! and the stop flag ends every thread within a tick. Before `welcome` a
 //! connection has `PRE_AUTH_DEADLINE` in all, and at most `MAX_PRE_AUTH`
 //! such connections are open at once, `MAX_PRE_AUTH_PER_ADDRESS` of them
-//! from any one address. Dropping a
+//! from any one address and `MAX_PRE_AUTH_RELAYED` through the relay.
+//! Dropping a
 //! connection's sender (a newer connection for the same assistant, or its
 //! removal) ends that connection too; one that streams a live terminal,
 //! whose sinks hold a copy of the sender, ends once it is no longer current.
@@ -75,6 +76,9 @@ const MAX_CONNECTIONS: usize = 32;
 const MAX_PRE_AUTH: usize = 8;
 /// And beyond this from one address, so one stranger cannot take them all.
 const MAX_PRE_AUTH_PER_ADDRESS: usize = 2;
+/// And beyond this through the relay, all keys together, so a hostile
+/// relay cannot take the slots the LAN's handshakes need.
+const MAX_PRE_AUTH_RELAYED: usize = MAX_PRE_AUTH / 2;
 /// A connection must get through `welcome` within this, from accept.
 const PRE_AUTH_DEADLINE: Duration = Duration::from_secs(10);
 /// What `fail_pending` answers; `send_command_with` names the machine.
@@ -584,16 +588,22 @@ impl Source {
 #[derive(Default)]
 struct HandshakeSlots {
     total: usize,
+    /// Those through the relay, whatever their key.
+    relayed: usize,
     by_address: HashMap<Source, usize>,
 }
 
 impl HandshakeSlots {
     /// Takes a slot for a connection from `source`, or says why there is
     /// none. A device through the relay is capped per key as a LAN peer is
-    /// per address.
+    /// per address, and all of them together at `MAX_PRE_AUTH_RELAYED`.
     fn take(&mut self, source: &Source) -> Result<(), &'static str> {
         if self.total >= MAX_PRE_AUTH {
             return Err("too many connections still in their handshake");
+        }
+        let relayed = matches!(source, Source::Relayed(_));
+        if relayed && self.relayed >= MAX_PRE_AUTH_RELAYED {
+            return Err("too many connections through the relay still in their handshake");
         }
         let n = self.by_address.get(source).copied().unwrap_or(0);
         if n >= MAX_PRE_AUTH_PER_ADDRESS {
@@ -604,11 +614,18 @@ impl HandshakeSlots {
         }
         self.by_address.insert(source.clone(), n + 1);
         self.total += 1;
+        if relayed {
+            self.relayed += 1;
+        }
         Ok(())
     }
 
+    /// Gives back the slot `take` gave a connection from `source`.
     fn release(&mut self, source: &Source) {
         self.total = self.total.saturating_sub(1);
+        if matches!(source, Source::Relayed(_)) {
+            self.relayed = self.relayed.saturating_sub(1);
+        }
         if let Some(n) = self.by_address.get_mut(source) {
             *n -= 1;
             if *n == 0 {
@@ -1003,6 +1020,11 @@ const RELAY_DEADLINE: Duration = Duration::from_secs(10);
 /// A relay that says nothing this long is gone: three of its 30 s pings
 /// missed. The control socket is given up and opened again.
 const RELAY_SILENCE: Duration = Duration::from_secs(90);
+/// How often the main pings the relay on its control socket. After a sleep
+/// the clock behind `RELAY_SILENCE` has not moved, so the main's own ping
+/// is what finds a socket the relay dropped meanwhile: the write fails and
+/// the socket is opened again.
+const RELAY_PING_EVERY: Duration = Duration::from_secs(30);
 
 /// The main's side of the group's relay, on its own thread until the server
 /// stops: while the group has a relay it holds a control socket there,
@@ -1082,7 +1104,8 @@ fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), Strin
 /// version differs from the one the relay holds or was last sent, newer or
 /// not: the relay may have moved past it by taking a member's removals,
 /// and a member this main adds must still get in. A relay silent for
-/// `RELAY_SILENCE` (half-open, or gone without a word) ends it.
+/// `RELAY_SILENCE` (half-open, or gone without a word) ends it, and so does
+/// a WebSocket ping, sent every `RELAY_PING_EVERY`, that cannot be written.
 fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
     let mut sent = relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
     send_relay(ws, &RelayMsg::Reachable, info)?;
@@ -1091,9 +1114,14 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
     report_relay(ctx, Some(relay_status(info, RelayState::Connected, None)));
     let lost = || format!("Lost the connection to {}.", info.address);
     let mut heard = Instant::now();
+    let mut pinged = Instant::now();
     loop {
         if ctx.stopped() {
             return Ok(());
+        }
+        if pinged.elapsed() >= RELAY_PING_EVERY {
+            pinged = Instant::now();
+            ws.send(Message::Ping(Default::default())).map_err(|_| lost())?;
         }
         let changed = {
             let s = lock(&ctx.shared);
@@ -3763,6 +3791,22 @@ mod tests {
         assert_eq!(key("QUJDREVGR0hJSktM").who(), "relay:QUJDREVG");
         assert_eq!(key("QUJD\n").who(), "relay:QUJD", "no control characters reach the log");
         assert_eq!(key("QUJD").address(), None, "an entry keeps its LAN address");
+    }
+
+    #[test]
+    fn the_relay_cannot_take_the_slots_the_lan_needs() {
+        let key = |n: usize| Source::Relayed(format!("key{n}"));
+        let mut slots = HandshakeSlots::default();
+        for n in 0..MAX_PRE_AUTH_RELAYED {
+            assert!(slots.take(&key(n)).is_ok(), "relayed {n}");
+        }
+        assert_eq!(slots.take(&key(99)), Err("too many connections through the relay still in their handshake"));
+        let lan = Source::Address(IpAddr::from([10, 0, 0, 1]));
+        assert!(slots.take(&lan).is_ok(), "the LAN still gets a slot");
+        assert_eq!(slots.take(&key(99)), Err("too many connections through the relay still in their handshake"), "a further relayed one is still refused");
+        slots.release(&key(0));
+        assert!(slots.take(&key(99)).is_ok(), "a freed relayed slot is free again");
+        assert_eq!(slots.relayed, MAX_PRE_AUTH_RELAYED);
     }
 
     #[test]

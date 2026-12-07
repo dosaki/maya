@@ -42,29 +42,45 @@ fn new_password() -> Result<String, String> {
     Ok(first)
 }
 
-/// Runs one `account` subcommand against the accounts file in `data`.
+/// Whether the accounts file at `path` holds an account called `name`.
+fn has_account(path: &Path, name: &str) -> Result<bool, String> {
+    Ok(Accounts::load(path)?.list().iter().any(|n| n == name))
+}
+
+/// Runs one `account` subcommand against the accounts file in `data`. A
+/// password is asked for before the file is read for the change, and the
+/// change is saved at once, so a save the running relay makes while the
+/// prompt waits is not undone.
 fn account(args: &[String], data: PathBuf) -> Result<(), String> {
     let path = data.join("accounts.json");
-    let mut accounts = Accounts::load(&path)?;
     let name = args.get(1).map(String::as_str);
     match (args.first().map(String::as_str), name) {
         (Some("list"), None) => {
-            for n in accounts.list() {
+            for n in Accounts::load(&path)?.list() {
                 println!("{n}");
             }
             Ok(())
         }
         (Some("add"), Some(n)) => {
+            if has_account(&path, n)? {
+                return Err("That account already exists.".into());
+            }
             let pw = new_password()?;
+            let mut accounts = Accounts::load(&path)?;
             accounts.add(n, &pw)?;
             accounts.save()
         }
         (Some("password"), Some(n)) => {
+            if !has_account(&path, n)? {
+                return Err("There is no such account.".into());
+            }
             let pw = new_password()?;
+            let mut accounts = Accounts::load(&path)?;
             accounts.set_password(n, &pw)?;
             accounts.save()
         }
         (Some("remove"), Some(n)) => {
+            let mut accounts = Accounts::load(&path)?;
             accounts.remove(n)?;
             accounts.save()
         }

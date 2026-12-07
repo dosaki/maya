@@ -132,7 +132,9 @@ impl Accounts {
         self.lockouts.by_name.retain(|n, _| names.contains(n));
     }
 
-    /// Writes the accounts file, readable by its owner only.
+    /// Writes the accounts file, readable by its owner only: a temporary
+    /// file, on the disk before it replaces the old one, so a crash leaves
+    /// one whole file or the other.
     pub fn save(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&Stored { accounts: self.accounts.clone() })
             .map_err(|e| format!("Could not write the accounts: {e}"))?;
@@ -142,7 +144,10 @@ impl Accounts {
         };
         std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         let tmp = dir.join(format!(".accounts.json.{}.tmp", std::process::id()));
-        write_private(&tmp, text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+        write_private(&tmp, text.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Could not write {}: {e}", tmp.display())
+        })?;
         std::fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("Could not replace {}: {e}", self.path.display())
@@ -265,19 +270,23 @@ impl Accounts {
     }
 }
 
-/// Writes a file that only its owner can read.
+/// Writes a file that only its owner can read, and syncs it to the disk.
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-    f.write_all(bytes)
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
-/// Writes a file that only its owner can read.
+/// Writes a file that only its owner can read, and syncs it to the disk.
 #[cfg(not(unix))]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(path, bytes)
+    use std::io::Write;
+    let mut f = std::fs::File::create(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
 }
 
 #[cfg(test)]

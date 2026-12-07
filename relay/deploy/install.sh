@@ -97,14 +97,29 @@ fi
 install -d -m 700 -o maya-relay "$DATA"
 
 # Caddy, from Caddy's own apt repository (https://caddyserver.com/docs/install).
-if [ ! -f /etc/apt/sources.list.d/caddy-stable.list ]; then
+# The key and the list are downloaded to temporary files and put in place
+# only when both are whole, the list last: an empty or missing list means
+# the repository is not added yet, so a failed download is tried again on
+# the next run instead of leaving Ubuntu's older Caddy to be installed.
+caddy_list=/etc/apt/sources.list.d/caddy-stable.list
+caddy_key=/usr/share/keyrings/caddy-stable-archive-keyring.gpg
+if [ ! -s "$caddy_list" ]; then
   say "Adding Caddy's apt repository"
   mkdir -p /usr/share/keyrings
-  curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-  curl -fsSL https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
-  chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
-  apt-get update -qq
+  caddy_tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp" "$caddy_tmp"' EXIT
+  curl -fsSL -o "$caddy_tmp/gpg.key" https://dl.cloudsmith.io/public/caddy/stable/gpg.key \
+    || die "could not download Caddy's signing key."
+  gpg --batch --yes --dearmor -o "$caddy_tmp/keyring.gpg" "$caddy_tmp/gpg.key" \
+    || die "Caddy's signing key is not a key."
+  curl -fsSL -o "$caddy_tmp/caddy.list" https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt \
+    || die "could not download Caddy's apt list."
+  [ -s "$caddy_tmp/keyring.gpg" ] && [ -s "$caddy_tmp/caddy.list" ] || die "Caddy's key or apt list came down empty."
+  install -m 644 "$caddy_tmp/keyring.gpg" "$caddy_key"
+  install -m 644 "$caddy_tmp/caddy.list" "$caddy_list"
 fi
+# Every run, so a run whose update failed after the list went in is made good.
+apt-get update -qq
 apt-get install -y -qq caddy
 
 cat > /etc/caddy/Caddyfile <<CADDY
