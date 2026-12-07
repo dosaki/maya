@@ -455,6 +455,9 @@ quiet.
 - **Outside the LAN.** Maya does not open anything to the internet. Reach
   a main from outside through a VPN such as Tailscale or WireGuard and
   pair with its address there.
+  **Reach your Mayas away from home** without a VPN by running your own
+  small relay: [docs/relay.md](docs/relay.md) takes you from an AWS account
+  to a working one on Lightsail.
 - **Versions.** Both machines need 0.11.0 or later to show Kiro sessions:
   a main on an older release cannot read a card from an agent it does not
   know, and keeps that machine's last board with an unreadable-board note.

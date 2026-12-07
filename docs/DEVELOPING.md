@@ -686,6 +686,12 @@ Three workflows in `.github/workflows/`:
 - `cli/` — `maya_cli`, binary `maya-cli`: the headless assistant for
   SSH boxes and containers (`pair`, `run`, `status`, `hooks`, `config`, `start`);
   depends on `maya_core`, no Tauri.
+- `relay/` — `maya-relay`: the server that joins a main and its devices
+  when they are not on the same network (`accounts.rs`, `server.rs`; see
+  [docs/relay.md](relay.md)); depends on no other crate here. CI builds it
+  for musl beside the CLI and releases it as `maya-relay-linux-<arch>`.
+  `relay/deploy/` holds `install.sh` (also released, as
+  `maya-relay-install.sh`), the systemd unit and the Caddyfile it writes.
 - `mobile/` — `maya-mobile`, the Android app: `hub.rs`, `commands.rs`,
   `alerts.rs`, `android.rs`, `tests/round_trip.rs`, and `gen/android/`.
 - `core/src/` — `store.rs` (session cache), `state.rs` (card states),
