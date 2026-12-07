@@ -10,7 +10,7 @@ const DEFAULT_LISTEN: &str = "127.0.0.1:4128";
 
 /// The text shown for a wrong command line.
 fn usage() -> String {
-    "Usage:\n  maya-relay serve [--listen ADDR] [--data DIR]\n  maya-relay account add|password|remove <name> [--data DIR]\n  maya-relay account list [--data DIR]".into()
+    "Usage:\n  maya-relay --version\n  maya-relay serve [--listen ADDR] [--data DIR]\n  maya-relay account add|password|remove <name> [--data DIR]\n  maya-relay account list [--data DIR]".into()
 }
 
 /// Splits `--data` and `--listen` out of the arguments.
@@ -87,6 +87,10 @@ fn serve(data: &Path, listen: &str) -> Result<(), String> {
 /// Parses the command line and runs it.
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("maya-relay {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let (rest, data, listen) = options(&args)?;
     match rest.first().map(String::as_str) {
         Some("serve") if rest.len() == 1 => serve(&data, &listen),
