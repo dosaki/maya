@@ -13,7 +13,7 @@ use maya_core::net::identity::encode_key;
 use maya_core::net::protocol::{MAX_FRAME, PRE_AUTH_FRAME};
 use maya_core::net::relay_proto::{decode, encode, Decoded, RelayMsg, RELAY_VERSION};
 use maya_core::net::secure::{check_key, Fail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
@@ -54,8 +54,12 @@ const UPDATE_RELAY: &str = "update the relay";
 const TIMED_OUT: &str = "timed out";
 /// A message that is not one the relay expects here.
 const MALFORMED: &str = "malformed";
-/// The accounts file could not be written.
+/// The accounts file could not be read again or written.
 const NOT_SAVED: &str = "could not save";
+/// How far ahead of the relay's version a control socket's copy may be and
+/// still replace the group whole; a copy further ahead gives only its
+/// removals, so one member cannot freeze the version out of the main's reach.
+const MAX_STEP: u64 = 1024;
 
 /// The relay's limits. `Limits::default()` is what `start` uses; tests
 /// lower them.
@@ -156,6 +160,8 @@ struct Store {
     accounts: Accounts,
     /// The file's modification time and length when last read or written.
     seen: Option<(SystemTime, u64)>,
+    /// The accounts or a group changed: sockets may have lost their place.
+    dirty: bool,
 }
 
 /// The modification time and length of `path`, if it exists.
@@ -166,29 +172,70 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 
 impl Store {
     /// Reads the file again if it changed since it was last read or
-    /// written; the lockout counters stay.
-    fn refresh(&mut self) {
+    /// written; the lockout counters stay. An error when it changed but
+    /// cannot be read: nothing may be saved over it then, or an account
+    /// just added with the CLI would be lost.
+    fn refresh(&mut self) -> Result<(), String> {
         let path = self.accounts.path().to_path_buf();
         let now = stamp(&path);
         if now.is_none() || now == self.seen {
-            return;
+            return Ok(());
         }
         match Accounts::load(&path) {
             Ok(fresh) => {
                 self.accounts.reload_from(fresh);
                 self.seen = now;
+                self.dirty = true;
                 log("accounts reloaded");
+                Ok(())
             }
-            Err(e) => log(format!("accounts not reloaded: {e}")),
+            Err(e) => {
+                log(format!("accounts not reloaded: {e}"));
+                Err(e)
+            }
         }
     }
 
-    /// Writes the file, after `refresh` and the change.
-    fn save(&mut self) -> Result<(), String> {
-        self.accounts.save()?;
-        self.seen = stamp(self.accounts.path());
-        Ok(())
+    /// `refresh`, then `change`, then writes the file if `change` says it
+    /// changed something. Nothing is changed or written when the file could
+    /// not be read again.
+    fn change<R>(&mut self, change: impl FnOnce(&mut Accounts) -> (R, bool)) -> Result<R, String> {
+        self.refresh()?;
+        let (r, changed) = change(&mut self.accounts);
+        if changed {
+            self.dirty = true;
+            self.accounts.save()?;
+            self.seen = stamp(self.accounts.path());
+        }
+        Ok(r)
     }
+
+    /// Each account's live member keys.
+    fn members(&self) -> HashMap<String, HashSet<String>> {
+        let keys = |name: &str| self.accounts.group(name).map(|g| g.members.iter().map(|m| m.key.clone()).collect()).unwrap_or_default();
+        self.accounts.list().into_iter().map(|n| (n.clone(), keys(&n))).collect()
+    }
+}
+
+/// Runs `f` on the accounts. Then, if the file was read again or a group
+/// changed, closes every socket whose account is gone or whose key is no
+/// longer a live member; `live` is locked only once `store` is released.
+fn with_store<R>(ctx: &Ctx, f: impl FnOnce(&mut Store) -> R) -> R {
+    let (r, members) = {
+        let mut s = lock(&ctx.store);
+        let r = f(&mut s);
+        let members = std::mem::take(&mut s.dirty).then(|| s.members());
+        (r, members)
+    };
+    if let Some(members) = members {
+        let live = lock(&ctx.live);
+        for e in live.sockets.values() {
+            if !members.get(&e.account).is_some_and(|keys| keys.contains(&e.key)) {
+                e.kill.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    r
 }
 
 /// The relay's sockets, in memory only.
@@ -322,10 +369,11 @@ fn log(line: impl AsRef<str>) {
 /// cut short and stripped of control characters.
 fn who(account: &str, key: &str) -> String {
     let account: String = account.chars().filter(|c| !c.is_control()).take(64).collect();
+    let key = who_key(key);
     if key.is_empty() {
         account
     } else {
-        format!("{account} {}", who_key(key))
+        format!("{account} {key}")
     }
 }
 
@@ -354,7 +402,7 @@ pub fn start_with(listen: SocketAddr, accounts: Accounts, limits: Limits) -> Res
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let seen = stamp(accounts.path());
     let ctx = Arc::new(Ctx {
-        store: Mutex::new(Store { accounts, seen }),
+        store: Mutex::new(Store { accounts, seen, dirty: false }),
         live: Mutex::new(Live::default()),
         limits,
         stop: AtomicBool::new(false),
@@ -510,14 +558,6 @@ fn with_member(mut copy: GroupCopy, key: &str) -> GroupCopy {
     copy
 }
 
-/// Closes the account's sockets whose key is no longer a member.
-fn shut_out(ctx: &Ctx, account: &str, group: &GroupCopy) {
-    let live = lock(&ctx.live);
-    for e in live.sockets.values().filter(|e| e.account == account && !group.members.iter().any(|m| m.key == e.key)) {
-        e.kill.store(true, Ordering::SeqCst);
-    }
-}
-
 /// The join: the key by `deadline`, the password, then the group, stored
 /// whole with the joiner in it.
 fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: Instant) {
@@ -527,14 +567,15 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
     };
     let who = who(account, &key);
     // The Argon2 check runs outside the lock, so logins do not queue behind it.
-    let check = {
-        let mut s = lock(&ctx.store);
-        s.refresh();
+    // A file that cannot be read again is logged; the login goes on with
+    // the accounts in memory and is refused only when it comes to saving.
+    let check = with_store(ctx, |s| {
+        let _ = s.refresh();
         s.accounts.begin_login(account, Instant::now())
-    };
+    });
     let done = check.and_then(|c| {
         let ok = c.verify(password);
-        lock(&ctx.store).accounts.finish_login(account, ok, Instant::now())
+        with_store(ctx, |s| s.accounts.finish_login(account, ok, Instant::now()))
     });
     match done {
         Ok(()) => {}
@@ -557,17 +598,22 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
     };
     let copy = with_member(copy, &key);
     let version = copy.version;
-    let saved = {
-        let mut s = lock(&ctx.store);
-        s.refresh();
-        s.accounts.set_group(account, copy.clone());
-        s.save()
-    };
-    if let Err(e) = saved {
-        log(format!("{who}: {e}"));
-        return refuse(&mut ws, &who, NOT_SAVED);
+    let saved = with_store(ctx, |s| {
+        s.change(|a| {
+            a.set_group(account, copy);
+            let there = a.group(account).is_some();
+            (there, there)
+        })
+    });
+    match saved {
+        Ok(true) => {}
+        // The account went from the file while the login ran.
+        Ok(false) => return refuse(&mut ws, &who, WRONG_LOGIN),
+        Err(e) => {
+            log(format!("{who}: {e}"));
+            return refuse(&mut ws, &who, NOT_SAVED);
+        }
     }
-    shut_out(ctx, account, &copy);
     log(format!("{who}: joined, group version {version}"));
     let _ = say(&mut ws, &RelayMsg::Ok { version });
     finish(&mut ws);
@@ -607,11 +653,10 @@ fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreA
         Err(reason) => return refuse(&mut ws, &who(account, ""), reason),
     };
     let who = who(account, &key);
-    let version = {
-        let mut s = lock(&ctx.store);
-        s.refresh();
+    let version = with_store(ctx, |s| {
+        let _ = s.refresh();
         s.accounts.is_member(account, &key).then(|| s.accounts.group(account).map_or(0, |g| g.version))
-    };
+    });
     let Some(version) = version else { return refuse(&mut ws, &who, NOT_A_MEMBER) };
     let Some(slot) = take_slot(ctx, account, &key) else { return refuse(&mut ws, &who, TOO_MANY) };
     drop(pre);
@@ -659,7 +704,11 @@ fn admitted(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
             Next::Msg(m) => {
                 heard = Instant::now();
                 match m {
-                    RelayMsg::Group { copy } => take_group(ctx, &slot, who, copy, false),
+                    RelayMsg::Group { copy } => {
+                        if let Err(reason) = take_group(ctx, &slot, who, copy, false) {
+                            return refuse(&mut ws, who, reason);
+                        }
+                    }
                     RelayMsg::Ping => {}
                     RelayMsg::Reachable => return control(ctx, ws, slot, who),
                     RelayMsg::Connect { key } => return connect(ctx, ws, slot, who, &key),
@@ -672,40 +721,41 @@ fn admitted(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
     }
 }
 
-/// A member's group copy: whole from a control socket when newer, else
-/// only its removals. Sockets of members it removes are closed.
-fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool) {
+/// A member's group copy: whole from a control socket when newer by at
+/// most `MAX_STEP`, else only its removals. The sender must still be a live
+/// member once the file is read again: a removed Maya's copy, sent before it
+/// learned of its removal, must not bring it back. The refusal to send, if
+/// any.
+fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool) -> Result<(), &'static str> {
     let copy = with_member(copy, &slot.key);
-    let changed = {
-        let mut s = lock(&ctx.store);
-        s.refresh();
-        let changed = match s.accounts.group(&slot.account).map(|g| g.version) {
-            // Forgotten: there is nothing to keep in step.
-            None => false,
-            Some(held) if control => {
-                let newer = copy.version > held;
-                if newer {
-                    s.accounts.set_group(&slot.account, copy);
-                }
-                newer
+    let account = slot.account.as_str();
+    let taken = with_store(ctx, |s| {
+        s.change(|a| {
+            if !a.is_member(account, &slot.key) {
+                return (Err(NOT_A_MEMBER), false);
             }
-            Some(_) => s.accounts.merge_removals(&slot.account, &copy),
-        };
-        if changed {
-            if let Err(e) = s.save() {
-                log(format!("{who}: {e}"));
-            }
-        }
-        if changed {
-            s.accounts.group(&slot.account).cloned()
-        } else {
-            None
+            let held = a.group(account).map_or(0, |g| g.version);
+            let whole = control && copy.version > held && copy.version - held <= MAX_STEP;
+            let changed = if whole {
+                a.set_group(account, copy);
+                true
+            } else {
+                a.merge_removals(account, &copy)
+            };
+            (Ok(changed.then(|| a.group(account).map_or(0, |g| g.version))), changed)
+        })
+    });
+    let taken = match taken {
+        Ok(t) => t?,
+        Err(e) => {
+            log(format!("{who}: {e}"));
+            return Err(NOT_SAVED);
         }
     };
-    if let Some(g) = changed {
-        log(format!("{who}: group now version {}", g.version));
-        shut_out(ctx, &slot.account, &g);
+    if let Some(version) = taken {
+        log(format!("{who}: group now version {version}"));
     }
+    Ok(())
 }
 
 /// The main's control socket: `incoming`s go out on it, pings keep it,
@@ -756,7 +806,11 @@ fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
             Next::Msg(m) => {
                 heard = Instant::now();
                 match m {
-                    RelayMsg::Group { copy } => take_group(ctx, &slot, who, copy, true),
+                    RelayMsg::Group { copy } => {
+                        if let Err(reason) = take_group(ctx, &slot, who, copy, true) {
+                            return refuse(&mut ws, who, reason);
+                        }
+                    }
                     RelayMsg::Ping => {}
                     RelayMsg::Forget => return forget(ctx, ws, &slot, who),
                     _ => return refuse(&mut ws, who, MALFORMED),
@@ -812,7 +866,7 @@ fn connect(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str, main_key: &str) {
         finish(&mut main);
         return finish(&mut ws);
     }
-    let version = lock(&ctx.store).accounts.group(&slot.account).map_or(0, |g| g.version);
+    let version = with_store(ctx, |s| s.accounts.group(&slot.account).map_or(0, |g| g.version));
     if !say(&mut main, &RelayMsg::Ok { version }) || !say(&mut ws, &RelayMsg::Ok { version }) {
         finish(&mut main);
         return finish(&mut ws);
@@ -822,9 +876,10 @@ fn connect(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str, main_key: &str) {
     log(format!("{who}: splice to {} ended", who_key(main_key)));
 }
 
-/// A key's first 8 characters, for a log line.
-fn who_key(key: &str) -> &str {
-    key.get(..8).unwrap_or(key)
+/// A key's first 8 printable characters, for a log line: a `connect`'s
+/// key is whatever the member sent.
+fn who_key(key: &str) -> String {
+    key.chars().filter(|c| !c.is_control()).take(8).collect()
 }
 
 /// The main's data socket for incoming `id`: handed to the waiting device.
@@ -847,26 +902,15 @@ fn accept(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str, id: &str) {
     }
 }
 
-/// Drops the account's group and closes every socket of the account.
+/// Drops the account's group; `with_store` then closes every socket of
+/// the account, this one once its answer is sent.
 fn forget(ctx: &Arc<Ctx>, mut ws: Ws, slot: &Slot, who: &str) {
-    let saved = {
-        let mut s = lock(&ctx.store);
-        s.refresh();
-        s.accounts.forget_group(&slot.account);
-        s.save()
-    };
-    if let Err(e) = saved {
+    if let Err(e) = with_store(ctx, |s| s.change(|a| (a.forget_group(&slot.account), true))) {
         log(format!("{who}: {e}"));
         return refuse(&mut ws, who, NOT_SAVED);
     }
     log(format!("{who}: forgot the group"));
     let _ = say(&mut ws, &RelayMsg::Ok { version: 0 });
-    {
-        let live = lock(&ctx.live);
-        for e in live.sockets.values().filter(|e| e.account == slot.account) {
-            e.kill.store(true, Ordering::SeqCst);
-        }
-    }
     finish(&mut ws);
 }
 
@@ -1292,11 +1336,11 @@ mod tests {
         let stored = r.stored();
         assert!(stored.is_member(ACCOUNT, &k[0]), "the sender stays a member");
         assert_eq!(stored.group(ACCOUNT).unwrap().version, 9);
-        // An older copy is ignored; the newer one after it is a marker.
-        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[2]], &[&k[1]], 5) });
+        // An older copy does not replace; the newer one after it is a marker.
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[2]], &[], 5) });
         send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1], &k[2], &k[3]], &[], 10) });
         wait_until("the newer copy is taken", || r.stored().is_member(ACCOUNT, &k[3]));
-        assert!(r.stored().is_member(ACCOUNT, &k[1]), "the older copy removed no one");
+        assert!(r.stored().is_member(ACCOUNT, &k[1]), "the older copy did not replace the group");
     }
 
     #[test]
@@ -1390,5 +1434,125 @@ mod tests {
         assert_eq!(binary(&mut dev), vec![9, 8], "the last byte's low bit");
         dev.send(Message::binary(vec![5])).unwrap();
         assert_eq!(binary(&mut data), vec![5], "only once");
+    }
+
+    #[test]
+    fn a_removed_member_cannot_bring_itself_back() {
+        let (main, gone) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &gone], quick());
+        let mut control = reachable(&r, &gone);
+        let k = keys(&[&main, &gone]);
+        // Another Maya removes it; the relay learns of it only on its next refresh.
+        let mut on_disk = r.stored();
+        on_disk.set_group(ACCOUNT, copy(&[&k[0]], &[&k[1]], 4));
+        on_disk.save().unwrap();
+        // Its copy, newer and leaving itself out, arrives after the removal.
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[0]], &[], 5) });
+        assert_eq!(recv_skipping_pings(&mut control), refused("not a member"));
+        let stored = r.stored();
+        assert!(!stored.is_member(ACCOUNT, &k[1]), "it stays removed");
+        assert_eq!(stored.group(ACCOUNT).unwrap().version, 4);
+        assert_eq!(hello(r.addr(), &gone).1, refused("not a member"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_again_is_never_saved_over() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        let k = keys(&[&main, &device]);
+        std::fs::write(&r.path, "{ half written").unwrap();
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1]], &[], 4) });
+        assert_eq!(recv_skipping_pings(&mut control), refused("could not save"), "a group");
+        send(&mut dev, &RelayMsg::Forget);
+        assert_eq!(recv(&mut dev), refused("could not save"), "a forget");
+        assert_eq!(login(r.addr(), &main, ACCOUNT, PW, copy(&[], &[], 9)), refused("could not save"), "a login");
+        assert_eq!(std::fs::read_to_string(&r.path).unwrap(), "{ half written", "the file is untouched");
+    }
+
+    #[test]
+    fn a_control_copy_far_ahead_only_removes() {
+        let (main, device, gone, stranger, later) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device, &gone], quick());
+        let mut control = reachable(&r, &main);
+        let k = keys(&[&main, &device, &gone, &stranger, &later]);
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1], &k[3]], &[&k[2]], 3 + 5000) });
+        wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &k[2]));
+        let stored = r.stored();
+        assert!(!stored.is_member(ACCOUNT, &k[3]), "nobody is added");
+        assert_eq!(stored.group(ACCOUNT).unwrap().version, 4, "the version is not frozen high");
+        // The main's next copy still replaces.
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1], &k[4]], &[], 5) });
+        wait_until("the next copy is taken", || r.stored().is_member(ACCOUNT, &k[4]));
+    }
+
+    #[test]
+    fn a_control_copy_at_an_older_version_still_removes() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut control = reachable(&r, &main);
+        let k = keys(&[&main, &device]);
+        send(&mut control, &RelayMsg::Group { copy: copy(&[], &[&k[1]], 2) });
+        wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &k[1]));
+        assert!(r.stored().is_member(ACCOUNT, &k[0]));
+    }
+
+    #[test]
+    fn removing_the_account_closes_its_sockets() {
+        let (main, device, stranger) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let (mut control, mut data, mut dev) = spliced(&r, &main, &device);
+        let mut cli = r.stored();
+        cli.remove(ACCOUNT).unwrap();
+        cli.save().unwrap();
+        // Any login or hello makes the relay read the file again.
+        assert_eq!(hello(r.addr(), &stranger).1, refused("not a member"));
+        assert!(ends(&mut control), "the control socket");
+        assert!(ends(&mut data) && ends(&mut dev), "the spliced pair");
+        wait_until("every slot is free", || r.handle.total() == 0);
+        assert_eq!(hello(r.addr(), &main).1, refused("not a member"), "the main coming back");
+    }
+
+    #[test]
+    fn a_key_in_a_log_line_is_short_and_printable() {
+        assert_eq!(who_key("ab\ncd\u{1b}éfghijk"), "abcdéfgh");
+        assert_eq!(who_key("abc"), "abc");
+        assert_eq!(who("t\nfake line", "\n\nkey"), "tfake line key");
+    }
+
+    #[test]
+    fn a_member_of_another_account_cannot_reach_this_main() {
+        let (main, other) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main], quick());
+        let mut cli = r.stored();
+        cli.add("b", PW).unwrap();
+        cli.set_group("b", copy(&[&other.public_b64()], &[], 1));
+        cli.save().unwrap();
+        let _control = reachable(&r, &main);
+        let mut c = open(r.addr());
+        send(&mut c, &RelayMsg::Hello { account: "b".into(), version: 0 });
+        prove(&mut c, &other, "b");
+        assert!(matches!(recv(&mut c), RelayMsg::Ok { .. }));
+        send(&mut c, &RelayMsg::Connect { key: main.public_b64() });
+        assert_eq!(recv(&mut c), refused("not reachable"));
+    }
+
+    #[test]
+    fn an_accept_from_another_member_is_refused() {
+        let (main, device, other) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device, &other], quick());
+        let mut control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Connect { key: main.public_b64() });
+        let RelayMsg::Incoming { id, .. } = recv_skipping_pings(&mut control) else { panic!("no incoming") };
+        let mut thief = admitted(r.addr(), &other);
+        send(&mut thief, &RelayMsg::Accept { id: id.clone() });
+        assert_eq!(recv(&mut thief), refused("timed out"));
+        // The main the incoming was for can still take it.
+        let mut data = admitted(r.addr(), &main);
+        send(&mut data, &RelayMsg::Accept { id });
+        assert_eq!(recv(&mut data), RelayMsg::Ok { version: 3 });
+        assert_eq!(recv(&mut dev), RelayMsg::Ok { version: 3 });
     }
 }
