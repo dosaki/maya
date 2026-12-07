@@ -32,6 +32,7 @@
 //! is called only once the mutex is let go.
 
 use super::group::{self, GroupCopy};
+use super::{tcp_of, Stream};
 use super::merge::{display_names, RemoteBoard};
 use super::identity::{encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
@@ -928,8 +929,8 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
     }
 }
 
-type Ws = WebSocket<TcpStream>;
-type Chan = Channel<TcpStream>;
+type Ws = WebSocket<Stream>;
+type Chan = Channel<Stream>;
 
 /// A connection that got through its handshake and `hello`.
 struct Link {
@@ -1108,11 +1109,11 @@ fn serve(ctx: &Ctx, stream: TcpStream, addr: SocketAddr) {
 fn upgrade(ctx: &Ctx, stream: TcpStream, deadline: Instant) -> Result<Ws, String> {
     stream.set_nonblocking(true).map_err(|e| e.to_string())?;
     let config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
-    let mut attempt = tungstenite::accept_with_config(stream, Some(config));
+    let mut attempt = tungstenite::accept_with_config(Stream::Plain(stream), Some(config));
     loop {
         match attempt {
             Ok(ws) => {
-                ws.get_ref().set_nonblocking(false).map_err(|e| e.to_string())?;
+                tcp_of(ws.get_ref()).set_nonblocking(false).map_err(|e| e.to_string())?;
                 return Ok(ws);
             }
             Err(HandshakeError::Interrupted(mid)) => {
@@ -1533,7 +1534,7 @@ fn pump(ctx: &Ctx, ch: &mut Chan, link: &Link) -> String {
         }
         // A live terminal on the link, viewed or relayed, has its frames go out within `LIVE_TICK`.
         let want = live::tick_for(!link.terms.borrow().is_empty() || link.relaying(), TICK);
-        if want != tick && ch.ws.get_ref().set_read_timeout(Some(want)).is_ok() {
+        if want != tick && tcp_of(ch.ws.get_ref()).set_read_timeout(Some(want)).is_ok() {
             tick = want;
         }
         match ch.read() {

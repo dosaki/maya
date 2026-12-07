@@ -16,6 +16,8 @@ notify.workspace = true
 libc.workspace = true
 dirs.workspace = true
 tungstenite.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
 rand.workspace = true
 base64.workspace = true
 snow.workspace = true
@@ -37,5 +39,9 @@ objc2-foundation = "0.3"
 objc2-user-notifications = "0.3"
 block2 = "0.6"
 
+[dev-dependencies]
+rcgen.workspace = true
+
 [features]
 test-support = []
+test-hooks = []

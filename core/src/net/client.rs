@@ -17,6 +17,7 @@
 //! `store` one at a time, never one while holding the other.
 
 use super::group::{self, GroupCopy};
+use super::{tcp_of, Stream};
 use super::identity::{decode_key, encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
 use super::protocol::{decode_down, encode, Attachment, CommandKind, Down, Request, Up, CAP_PICK_TERMINAL, DEFAULT_PORT, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
@@ -468,8 +469,8 @@ fn fail_message(f: &Fail, pairing: bool) -> String {
     }
 }
 
-type Ws = WebSocket<TcpStream>;
-type Chan = Channel<TcpStream>;
+type Ws = WebSocket<Stream>;
+type Chan = Channel<Stream>;
 
 fn stopped(stop: &AtomicBool) -> bool {
     stop.load(Ordering::SeqCst)
@@ -541,11 +542,11 @@ fn connect(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant) -> Resu
     let url = if host.contains(':') && !host.starts_with('[') { format!("ws://[{host}]:{port}/") } else { format!("ws://{host}:{port}/") };
     // Small until `welcome`, so whatever answers cannot make this Maya buffer more.
     let ws_config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
-    let mut attempt = tungstenite::client::client_with_config(url, stream, Some(ws_config));
+    let mut attempt = tungstenite::client::client_with_config(url, Stream::Plain(stream), Some(ws_config));
     loop {
         match attempt {
             Ok((ws, _)) => {
-                ws.get_ref().set_nonblocking(false).map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                tcp_of(ws.get_ref()).set_nonblocking(false).map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
                 return Ok(ws);
             }
             Err(HandshakeError::Interrupted(mid)) => {
@@ -754,7 +755,7 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
         }
         // A live terminal on the link, either way, has its frames go out within `LIVE_TICK`.
         let want = live::tick_for(!streams.subs.is_empty() || notify.live(), TICK);
-        if want != tick && ch.ws.get_ref().set_read_timeout(Some(want)).is_ok() {
+        if want != tick && tcp_of(ch.ws.get_ref()).set_read_timeout(Some(want)).is_ok() {
             tick = want;
         }
         match ch.read() {
@@ -1318,11 +1319,11 @@ mod tests {
         let joiner = std::thread::spawn(move || {
             let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(TICK)).unwrap();
-            tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), stream).unwrap().0
+            tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(stream)).unwrap().0
         });
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(TICK)).unwrap();
-        let main = tungstenite::accept(stream).unwrap();
+        let main = tungstenite::accept(Stream::Plain(stream)).unwrap();
         let (a, m) = secure::transport_pair();
         (Channel::new(joiner.join().unwrap(), a), Channel::new(main, m))
     }

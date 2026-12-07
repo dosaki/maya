@@ -10,9 +10,24 @@ pub mod secure;
 pub mod live;
 pub mod group;
 pub mod relay_proto;
+pub mod relay_link;
 
 use crate::config::{Config, NetworkConfig, NetworkRole, PairedAssistant};
 use serde::Serialize;
+use std::net::TcpStream;
+
+/// What Maya's WebSockets run over: a plain socket on the LAN, TLS to the relay.
+pub type Stream = tungstenite::stream::MaybeTlsStream<TcpStream>;
+
+/// The TCP socket under `s`, whichever variant it is: for timeouts and the like.
+pub fn tcp_of(s: &Stream) -> &TcpStream {
+    use tungstenite::stream::MaybeTlsStream as M;
+    match s {
+        M::Plain(t) => t,
+        M::Rustls(t) => t.get_ref(),
+        _ => unreachable!("only plain and rustls streams are built"),
+    }
+}
 
 /// What the Network section of Settings shows, sent as the `network` event.
 #[derive(Serialize, Clone, Default, Debug, PartialEq)]
