@@ -1,0 +1,24 @@
+[package]
+name = "maya-relay"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Maya's relay: reaches your Mayas from outside the LAN"
+
+[[bin]]
+name = "maya-relay"
+path = "src/main.rs"
+
+[lib]
+name = "maya_relay"
+path = "src/lib.rs"
+
+[dependencies]
+maya-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+argon2.workspace = true
+rpassword.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

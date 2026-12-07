@@ -1,5 +1,5 @@
 [workspace]
-members = ["cli", "core", "ear-rs", "hook", "mobile", "src-tauri"]
+members = ["cli", "core", "ear-rs", "hook", "mobile", "relay", "src-tauri"]
 resolver = "2"
 
 [workspace.package]
@@ -23,6 +23,8 @@ ureq = { version = "3", features = ["json", "platform-verifier"] }
 if-addrs = "0.15"
 pulldown-cmark = { version = "0.13", default-features = false }
 tempfile = "3"
+argon2 = "0.5"
+rpassword = "7"
 windows-sys = { version = "0.60", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_Networking_WinSock", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_IO", "Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Security_Credentials", "Win32_Media_Multimedia", "Win32_System_Diagnostics_ToolHelp", "Win32_System_RestartManager"] }
 
 [profile.release]

@@ -1,0 +1,324 @@
+//! The relay's accounts: a name, an Argon2id hash and the group copy the
+//! account's Mayas share. Lockout counters live in memory only, apart from
+//! the stored data, so a reload of the file does not reset them.
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use maya_core::net::group::{merge_copy, GroupCopy};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MAX_WRONG: u32 = 5;
+const LOCK_FOR: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Account {
+    pub hash: String,
+    #[serde(default)]
+    pub group: Option<GroupCopy>,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account").field("group", &self.group).finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginError {
+    Wrong,
+    Locked,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Stored {
+    #[serde(default)]
+    accounts: BTreeMap<String, Account>,
+}
+
+/// Wrong-password counts, by account name. Never persisted.
+#[derive(Default)]
+struct Lockouts {
+    by_name: BTreeMap<String, (u32, Option<Instant>)>,
+}
+
+#[derive(Default)]
+pub struct Accounts {
+    path: PathBuf,
+    accounts: BTreeMap<String, Account>,
+    lockouts: Lockouts,
+}
+
+impl std::fmt::Debug for Accounts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Accounts").field("names", &self.list()).finish_non_exhaustive()
+    }
+}
+
+fn hash_password(password: &str) -> Result<String, String> {
+    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .map_err(|e| format!("Could not hash the password: {e}"))
+}
+
+impl Accounts {
+    /// Reads the accounts file; a missing file is no accounts.
+    pub fn load(path: &Path) -> Result<Accounts, String> {
+        let accounts = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<Stored>(&text)
+                .map_err(|e| format!("{} is not valid: {e}", path.display()))?
+                .accounts,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+        };
+        Ok(Accounts { path: path.to_path_buf(), accounts, lockouts: Lockouts::default() })
+    }
+
+    /// Takes the stored data of a freshly loaded copy, keeping the lockout
+    /// counters of this one (the server calls this when the file changes).
+    pub fn reload_from(&mut self, fresh: Accounts) {
+        self.accounts = fresh.accounts;
+        let names: Vec<String> = self.accounts.keys().cloned().collect();
+        self.lockouts.by_name.retain(|n, _| names.contains(n));
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let text = serde_json::to_string_pretty(&Stored { accounts: self.accounts.clone() })
+            .map_err(|e| format!("Could not write the accounts: {e}"))?;
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        let tmp = dir.join(format!(".accounts.json.{}.tmp", std::process::id()));
+        write_private(&tmp, text.as_bytes()).map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &self.path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("Could not replace {}: {e}", self.path.display())
+        })
+    }
+
+    pub fn add(&mut self, name: &str, password: &str) -> Result<(), String> {
+        if self.accounts.contains_key(name) {
+            return Err("That account already exists.".into());
+        }
+        let hash = hash_password(password)?;
+        self.accounts.insert(name.to_string(), Account { hash, group: None });
+        Ok(())
+    }
+
+    pub fn set_password(&mut self, name: &str, password: &str) -> Result<(), String> {
+        let hash = hash_password(password)?;
+        let a = self.accounts.get_mut(name).ok_or("There is no such account.")?;
+        a.hash = hash;
+        self.lockouts.by_name.remove(name);
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Result<(), String> {
+        self.lockouts.by_name.remove(name);
+        self.accounts.remove(name).map(|_| ()).ok_or_else(|| "There is no such account.".to_string())
+    }
+
+    pub fn list(&self) -> Vec<String> {
+        self.accounts.keys().cloned().collect()
+    }
+
+    pub fn login(&mut self, name: &str, password: &str, now: Instant) -> Result<(), LoginError> {
+        let Some(account) = self.accounts.get(name) else { return Err(LoginError::Wrong) };
+        let entry = self.lockouts.by_name.entry(name.to_string()).or_default();
+        if let Some(until) = entry.1 {
+            if now < until {
+                return Err(LoginError::Locked);
+            }
+            *entry = (0, None);
+        }
+        let ok = PasswordHash::new(&account.hash)
+            .map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+            .unwrap_or(false);
+        if ok {
+            *entry = (0, None);
+            return Ok(());
+        }
+        entry.0 += 1;
+        if entry.0 >= MAX_WRONG {
+            entry.1 = Some(now + LOCK_FOR);
+        }
+        Err(LoginError::Wrong)
+    }
+
+    pub fn group(&self, name: &str) -> Option<&GroupCopy> {
+        self.accounts.get(name).and_then(|a| a.group.as_ref())
+    }
+
+    pub fn set_group(&mut self, name: &str, copy: GroupCopy) {
+        if let Some(a) = self.accounts.get_mut(name) {
+            a.group = Some(copy);
+        }
+    }
+
+    /// Takes only the removals of `copy`; never adds a member.
+    pub fn merge_removals(&mut self, name: &str, copy: &GroupCopy) -> bool {
+        match self.accounts.get_mut(name).and_then(|a| a.group.as_mut()) {
+            Some(g) => merge_copy(g, copy),
+            None => false,
+        }
+    }
+
+    pub fn forget_group(&mut self, name: &str) {
+        if let Some(a) = self.accounts.get_mut(name) {
+            a.group = None;
+        }
+    }
+
+    /// Whether `key` is a live member of the account's group.
+    pub fn is_member(&self, name: &str, key: &str) -> bool {
+        self.group(name).is_some_and(|g| g.members.iter().any(|m| m.key == key))
+    }
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.write_all(bytes)
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maya_core::config::PairedAssistant;
+
+    const PW: &str = "correct horse battery";
+
+    fn member(key: &str) -> PairedAssistant {
+        PairedAssistant {
+            id: format!("id-{key}"),
+            name: key.into(),
+            hostname: String::new(),
+            platform: "macos".into(),
+            key: key.into(),
+            address: String::new(),
+            last_seen: None,
+            mirror: true,
+            generation: 1,
+        }
+    }
+
+    fn copy(members: &[&str], removed: &[&str], version: u64) -> GroupCopy {
+        GroupCopy {
+            version,
+            members: members.iter().map(|k| member(k)).collect(),
+            removed: removed.iter().map(|k| member(k)).collect(),
+            relay: None,
+        }
+    }
+
+    #[test]
+    fn a_saved_account_loads_with_its_hash_not_its_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add("tiago", PW).unwrap();
+        a.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(PW));
+        assert!(text.contains("$argon2id$"));
+        let mut b = Accounts::load(&path).unwrap();
+        assert_eq!(b.list(), vec!["tiago".to_string()]);
+        assert_eq!(b.login("tiago", PW, Instant::now()), Ok(()));
+        assert_eq!(b.login("tiago", "nope nope nope", Instant::now()), Err(LoginError::Wrong));
+        assert_eq!(a.add("tiago", PW), Err("That account already exists.".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add("tiago", PW).unwrap();
+        a.save().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    fn one() -> Accounts {
+        let mut a = Accounts::default();
+        a.add("t", PW).unwrap();
+        a
+    }
+
+    #[test]
+    fn five_wrong_passwords_lock_the_login_for_fifteen_minutes() {
+        let mut a = one();
+        let now = Instant::now();
+        for _ in 0..5 {
+            assert_eq!(a.login("t", "wrong wrong wrong", now), Err(LoginError::Wrong));
+        }
+        assert_eq!(a.login("t", PW, now), Err(LoginError::Locked));
+        assert_eq!(a.login("t", PW, now + Duration::from_secs(15 * 60 + 1)), Ok(()));
+    }
+
+    #[test]
+    fn a_right_password_resets_the_count() {
+        let mut a = one();
+        let now = Instant::now();
+        for _ in 0..4 {
+            assert_eq!(a.login("t", "wrong wrong wrong", now), Err(LoginError::Wrong));
+        }
+        assert_eq!(a.login("t", PW, now), Ok(()));
+        for _ in 0..4 {
+            assert_eq!(a.login("t", "wrong wrong wrong", now), Err(LoginError::Wrong));
+        }
+        assert_eq!(a.login("t", PW, now), Ok(()));
+    }
+
+    #[test]
+    fn a_reload_keeps_the_lockout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add("t", PW).unwrap();
+        a.save().unwrap();
+        let now = Instant::now();
+        for _ in 0..5 {
+            let _ = a.login("t", "wrong wrong wrong", now);
+        }
+        a.reload_from(Accounts::load(&path).unwrap());
+        assert_eq!(a.login("t", PW, now), Err(LoginError::Locked));
+    }
+
+    #[test]
+    fn a_tombstoned_key_is_not_a_member() {
+        let mut a = one();
+        a.set_group("t", copy(&["A"], &["B"], 3));
+        assert!(a.is_member("t", "A"));
+        assert!(!a.is_member("t", "B"));
+        assert!(!a.is_member("t", "C"));
+        assert!(!a.is_member("nobody", "A"));
+    }
+
+    #[test]
+    fn merge_removals_never_adds() {
+        let mut a = one();
+        a.set_group("t", copy(&["A", "B"], &[], 2));
+        let theirs = copy(&["A", "B", "C"], &["B"], 9);
+        assert!(a.merge_removals("t", &theirs));
+        let g = a.group("t").unwrap();
+        assert!(g.members.iter().all(|m| m.key != "C"));
+        assert!(!a.is_member("t", "B"));
+        assert!(a.is_member("t", "A"));
+        assert!(!a.merge_removals("t", &copy(&["D"], &[], 9)));
+    }
+}
