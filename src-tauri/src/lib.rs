@@ -273,7 +273,7 @@ impl Notify for TauriNetNotify {
 
     fn status_changed(&self, status: NetworkStatus) {
         let mut status = status;
-        status.pair_again = self.app.state::<AppState>().store.lock().unwrap().config.network.pair_again;
+        status.with_config(&self.app.state::<AppState>().store.lock().unwrap().config.network);
         let _ = self.app.emit("network", &status);
     }
 
@@ -1043,8 +1043,7 @@ pub(crate) fn network_status_of(state: &AppState) -> NetworkStatus {
     };
     let network = {
         let store = state.store.lock().unwrap();
-        status.pair_again = store.config.network.pair_again;
-        status.relay_info = store.config.network.relay.clone();
+        status.with_config(&store.config.network);
         store.config.network.clone()
     };
     // Empty when the role is Off (status never makes a key) or the key
@@ -1133,7 +1132,6 @@ fn network_relay_join(state: TauriState<AppState>, address: String, account: Str
     }
     let me = net_app::identity_of(&state)?;
     net::relay_link::join(&info, &password, &me, &server.wire_group())?;
-    drop(password);
     log::line("network", format!("joined the relay at {}", info.address));
     server.set_relay(Some(info))?;
     Ok(network_status_of(&state))

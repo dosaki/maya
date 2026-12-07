@@ -59,6 +59,15 @@ pub struct NetworkStatus {
     pub relay_info: Option<relay_proto::RelayInfo>,
 }
 
+impl NetworkStatus {
+    /// The fields the core never fills because they are the config's:
+    /// every status that leaves Rust for a page goes through here.
+    pub fn with_config(&mut self, network: &crate::config::NetworkConfig) {
+        self.pair_again = network.pair_again;
+        self.relay_info = network.relay.clone();
+    }
+}
+
 /// How a main's link to its group's relay stands, for the Relay row.
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -421,6 +430,15 @@ mod tests {
         assert_eq!(twins.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["laptop (10.0.0.5)", "laptop (10.0.0.6)"]);
         assert_eq!(json["assistants"][1]["connected"], false);
         assert_eq!(serde_json::to_value(NetworkStatus::default()).unwrap()["mainError"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn config_fields_reach_a_status_on_any_role() {
+        let network = crate::config::NetworkConfig { pair_again: true, relay: Some(relay_proto::RelayInfo { address: "r.example".into(), account: "t".into() }), ..Default::default() };
+        let mut status = NetworkStatus { role: NetworkRole::Assistant, ..Default::default() };
+        status.with_config(&network);
+        assert!(status.pair_again);
+        assert_eq!(status.relay_info, network.relay);
     }
 
     #[test]

@@ -856,9 +856,8 @@ impl Hub {
     /// The core never fills `pair_again`; it is the config's, so every
     /// status that reaches the page goes through here.
     fn with_pair_again(&self, mut status: NetworkStatus) -> NetworkStatus {
-        status.pair_again = self.settings.lock().unwrap().config.network.pair_again;
+        status.with_config(&self.settings.lock().unwrap().config.network);
         status.devices = self.devices();
-        status.relay_info = self.settings.lock().unwrap().config.network.relay.clone();
         status
     }
 
@@ -1389,6 +1388,15 @@ mod tests {
         fn chat_reset(&self, turns: &[Value]) {
             self.0.lock().unwrap().push(turns.to_vec());
         }
+    }
+
+    #[test]
+    fn a_phone_status_carries_the_groups_relay() {
+        let hub = test_hub();
+        hub.update_config(|c| c.network.relay = Some(maya_core::net::relay_proto::RelayInfo { address: "r.example".into(), account: "t".into() })).unwrap();
+        hub.set_link_for_test(AssistantLink { connected: true, main_name: Some("Yhi".into()), ..Default::default() }, true);
+        let status = hub.status();
+        assert_eq!(status.relay_info.map(|r| r.address), Some("r.example".into()));
     }
 
     #[test]

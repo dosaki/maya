@@ -366,6 +366,30 @@ describe("the Relay row", () => {
     expect(old.querySelector<HTMLInputElement>("input[name=relay-address]")!.value).toBe("relay.example.com");
   });
 
+  it("never keeps the password in the model, before or after a failed Join", async () => {
+    const m = model();
+    const h = handlers();
+    h.onRelayJoin = vi.fn(() => Promise.resolve(false));
+    const old = renderDevices(mainStatus(), m, h, 1000);
+    type(old, "address", "relay.example.com");
+    type(old, "account", "team");
+    type(old, "password", "s3cret");
+    expect(JSON.stringify(m)).not.toContain("s3cret");
+    old.querySelector<HTMLButtonElement>("[data-action=relay-join]")!.click();
+    await Promise.resolve();
+    await Promise.resolve();
+    morph(old, renderDevices(mainStatus(), m, h, 2000));
+    expect(JSON.stringify(m)).not.toContain("s3cret");
+    expect(m.relayDraft).toEqual({ address: "relay.example.com", account: "team", hasPassword: true });
+    expect(old.querySelector<HTMLInputElement>("input[name=relay-password]")!.value).toBe("s3cret");
+  });
+
+  it("draws no join form without an onRelayJoin handler (the phone)", () => {
+    const h = handlers();
+    delete h.onRelayJoin;
+    expect(renderDevices(mainStatus(), model(), h, 1000).querySelector("[data-row=relay]")).toBeNull();
+  });
+
   it("shows why a Join or Stop failed in the row", () => {
     const el = renderDevices(mainStatus(), model({ relayError: "Could not reach relay.example.com" }), handlers(), 1000);
     expect(el.querySelector("[data-row=relay] [data-for=relay-error]")!.textContent).toBe("Could not reach relay.example.com");

@@ -26,7 +26,7 @@ const joinedStatus: NetworkStatus = { ...off, role: "assistant", assistant: { co
 const base: NetworkModel = { mainHost: "", mainPort: 0, status: joinedStatus, name: "Pixel 8", notifyAwaiting: true, notifyCompleted: false, speak: true, wakeWord: false, notificationsAllowed: true, busy: false, error: null };
 // The Network page, where most of these tests look.
 const net: NetworkModel = { ...base, group: "network" };
-const handlers = () => ({ onSave: vi.fn(), onSwitch: vi.fn(), onBattery: vi.fn(), onNewKeyAsk: vi.fn(), onNewKey: vi.fn(), onNewKeyCancel: vi.fn(), onStopListening: vi.fn(), onJoin: vi.fn(), onOpenGroup: vi.fn(), onBack: vi.fn(), devices: { onRemoveMember: vi.fn(), onJoinAsk: vi.fn(), onJoin: vi.fn(), onJoinCancel: vi.fn(), onRemoveAssistant: vi.fn(), onMakeMain: vi.fn(), onMirror: vi.fn(), onPromote: vi.fn(), onPromoteCancel: vi.fn(), onRelayJoin: vi.fn(), onRelayForget: vi.fn() } });
+const handlers = () => ({ onSave: vi.fn(), onSwitch: vi.fn(), onBattery: vi.fn(), onNewKeyAsk: vi.fn(), onNewKey: vi.fn(), onNewKeyCancel: vi.fn(), onStopListening: vi.fn(), onJoin: vi.fn(), onOpenGroup: vi.fn(), onBack: vi.fn(), devices: { onRemoveMember: vi.fn(), onJoinAsk: vi.fn(), onJoin: vi.fn(), onJoinCancel: vi.fn(), onRemoveAssistant: vi.fn(), onMakeMain: vi.fn(), onMirror: vi.fn(), onPromote: vi.fn(), onPromoteCancel: vi.fn(), onRelayForget: vi.fn() } });
 
 describe("renderNetwork", () => {
   it("shows Connected to with the main's address and Leave while the phone has joined a main", () => {

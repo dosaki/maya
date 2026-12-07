@@ -219,7 +219,7 @@ export interface SettingsModel {
   /** The device whose Join form is open, and what was typed in it. */
   devicesJoining?: string | null;
   /** What is typed in the Relay form, why the last Join or Stop failed, and whether one is running. */
-  devicesRelayDraft?: { address: string; account: string; password: string };
+  devicesRelayDraft?: { address: string; account: string; hasPassword: boolean };
   devicesRelayError?: string | null;
   devicesRelayBusy?: boolean;
   /** This Maya's listening port as a main. */
@@ -2852,7 +2852,7 @@ export async function initSettings(): Promise<void> {
       let ok = false;
       try {
         model.network = await invoke<NetworkStatus>("network_relay_join", { address, account, password });
-        model.devicesRelayDraft = { address: "", account: "", password: "" };
+        model.devicesRelayDraft = { address: "", account: "", hasPassword: false };
         ok = true;
       } catch (e) {
         model.devicesRelayError = String(e);

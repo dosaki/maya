@@ -475,7 +475,6 @@ export function initNetwork(onStatus: (s: NetworkStatus) => void): () => void {
     onMirror: () => undefined,
     onPromote: () => undefined,
     onPromoteCancel: () => undefined,
-    onRelayJoin: () => undefined,
     onRelayForget: () => undefined,
   };
   const handlers: NetworkHandlers = {

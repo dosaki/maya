@@ -28,8 +28,8 @@ export interface DevicesModel {
   /** The assistant id awaiting a Make main confirmation. */
   promote: string | null;
   promoting: boolean;
-  /** What is typed in the Relay form; kept here so a repaint (which keeps the typed inputs) and Join's enabled state agree. */
-  relayDraft?: { address: string; account: string; password: string };
+  /** What is typed in the Relay form, so a repaint and Join's enabled state agree. The password itself is never kept here, only whether the field has one: it is read from the input when Join is pressed. */
+  relayDraft?: { address: string; account: string; hasPassword: boolean };
   /** Why the last Join or Stop using the relay failed; shown in the Relay row. */
   relayError?: string | null;
   /** A Join or Stop is running: the buttons wait. */
@@ -47,7 +47,7 @@ export interface DevicesHandlers {
   onPromote(id: string): void;
   onPromoteCancel(): void;
   /** Resolves true once the relay is joined (the password field is then cleared). */
-  onRelayJoin(address: string, account: string, password: string): Promise<boolean> | void;
+  onRelayJoin?(address: string, account: string, password: string): Promise<boolean> | void;
   onRelayForget(): void;
 }
 
@@ -107,10 +107,10 @@ function relayInput(name: string, label: string, type: string, value: string): H
   return i;
 }
 
-const relayFilled = (d: { address: string; account: string; password: string }) => !!(d.address.trim() && d.account.trim() && d.password);
+const relayFilled = (d: { address: string; account: string; hasPassword: boolean }) => !!(d.address.trim() && d.account.trim() && d.hasPassword);
 
 /** The group's relay: a form to join one (main, none yet), what the main joined, or where a device goes when away. Null when there is nothing to show. */
-function relayRow(net: NetworkStatus, m: DevicesModel): HTMLElement | null {
+function relayRow(net: NetworkStatus, m: DevicesModel, h: DevicesHandlers): HTMLElement | null {
   const isMain = net.role === "main";
   const info = net.relayInfo ?? (net.relay ? { address: net.relay.address, account: net.relay.account } : null);
   if (!info && !isMain) return null;
@@ -126,11 +126,12 @@ function relayRow(net: NetworkStatus, m: DevicesModel): HTMLElement | null {
   let state: HTMLElement | undefined;
   const actions = div("settings__assistant-actions");
   if (!info) {
-    const draft = (m.relayDraft ??= { address: "", account: "", password: "" });
+    if (!h.onRelayJoin) return null;
+    const draft = (m.relayDraft ??= { address: "", account: "", hasPassword: false });
     text.append(div("settings__device-meta", "Reach the main when you are away from this network."));
     const form = div("settings__relay-form");
     form.dataset.for = "relay-form";
-    form.append(relayInput("address", "Address", "text", draft.address), relayInput("account", "Account", "text", draft.account), relayInput("password", "Password", "password", draft.password));
+    form.append(relayInput("address", "Address", "text", draft.address), relayInput("account", "Account", "text", draft.account), relayInput("password", "Password", "password", ""));
     extra.push(form);
     actions.append(button("relay-join", m.relayBusy ? "Joining…" : "Join", {}, !relayFilled(draft) || !!m.relayBusy));
   } else if (!isMain) {
@@ -308,7 +309,7 @@ function assistantRows(net: NetworkStatus, m: DevicesModel, nowMs: number, thisD
  * its rows keep :hover), so nothing here depends on a render: `h` must stay
  * the same object, and everything else is read from the DOM at event time.
  */
-const drafts = new WeakMap<HTMLElement, (d: { address: string; account: string; password: string }) => void>();
+const drafts = new WeakMap<HTMLElement, (d: { address: string; account: string; hasPassword: boolean }) => void>();
 
 function delegate(list: HTMLElement, h: DevicesHandlers): void {
   list.addEventListener("click", (e) => {
@@ -333,7 +334,7 @@ function delegate(list: HTMLElement, h: DevicesHandlers): void {
       case "relay-join": {
         const form = b.closest(".settings__relay");
         const field = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`);
-        const done = h.onRelayJoin(field("address")?.value.trim() ?? "", field("account")?.value.trim() ?? "", field("password")?.value ?? "");
+        const done = h.onRelayJoin?.(field("address")?.value.trim() ?? "", field("account")?.value.trim() ?? "", field("password")?.value ?? "");
         if (done) void done.then((ok) => {
           const pw = field("password");
           if (ok && pw) {
@@ -351,7 +352,7 @@ function delegate(list: HTMLElement, h: DevicesHandlers): void {
     if (!(i instanceof HTMLInputElement) || !i.name.startsWith("relay-")) return;
     const form = i.closest(".settings__relay");
     const val = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)?.value ?? "";
-    const draft = { address: val("address"), account: val("account"), password: val("password") };
+    const draft = { address: val("address"), account: val("account"), hasPassword: val("password") !== "" };
     const join = form?.querySelector<HTMLButtonElement>("button[data-action=relay-join]");
     if (join) join.disabled = !relayFilled(draft);
     drafts.get(list)?.(draft);
@@ -384,7 +385,7 @@ export function renderDevices(net: NetworkStatus, m: DevicesModel, h: DevicesHan
     seen.add(name);
   }
   if (self) list.append(selfRow(self, clash, thisDevice, under));
-  const relay = relayRow(net, m);
+  const relay = relayRow(net, m, h);
   if (relay) list.append(relay);
   // The first render's listener writes into the model it was given; a repaint that keeps this list keeps that one.
   drafts.set(list, (d) => { m.relayDraft = d; });
