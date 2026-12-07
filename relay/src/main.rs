@@ -1,5 +1,7 @@
 use maya_relay::accounts::Accounts;
-use std::path::PathBuf;
+use maya_relay::server;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 
 /// Where the relay keeps its data when `--data` is not given.
 const DEFAULT_DATA: &str = "/var/lib/maya-relay";
@@ -70,12 +72,24 @@ fn account(args: &[String], data: PathBuf) -> Result<(), String> {
     }
 }
 
+/// Runs the relay on `listen` with the accounts in `data` until killed.
+fn serve(data: &Path, listen: &str) -> Result<(), String> {
+    let addr: SocketAddr = listen.parse().map_err(|_| format!("{listen} is not an address like {DEFAULT_LISTEN}."))?;
+    let accounts = Accounts::load(&data.join("accounts.json"))?;
+    let relay = server::start(addr, accounts)?;
+    println!("listening on {}", relay.addr);
+    // The relay runs on its own threads; dropping `relay` would stop it.
+    loop {
+        std::thread::park();
+    }
+}
+
 /// Parses the command line and runs it.
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (rest, data, _listen) = options(&args)?;
+    let (rest, data, listen) = options(&args)?;
     match rest.first().map(String::as_str) {
-        Some("serve") => Err("maya-relay serve is not built yet.".into()),
+        Some("serve") if rest.len() == 1 => serve(&data, &listen),
         Some("account") => account(&rest[1..], data),
         _ => Err(usage()),
     }

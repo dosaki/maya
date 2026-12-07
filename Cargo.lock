@@ -2750,10 +2750,12 @@ version = "0.68.0"
 dependencies = [
  "argon2",
  "maya-core",
+ "rand 0.10.3",
  "rpassword",
  "serde",
  "serde_json",
  "tempfile",
+ "tungstenite",
 ]
 
 [[package]]

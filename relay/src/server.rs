@@ -1,0 +1,1394 @@
+//! The relay server: plain WebSocket behind Caddy, one blocking thread per
+//! socket, as in `core/src/net`. A socket logs in (the join) or says hello
+//! and proves its key; a member's socket then becomes a control socket, a
+//! device asking for its main, a main's data socket for one such request,
+//! or a request to forget the group. A device's socket and the data socket
+//! that answers it are spliced: every WebSocket message is copied
+//! unchanged until either side closes.
+
+use crate::accounts::{Accounts, LoginError};
+use maya_core::config::PairedAssistant;
+use maya_core::net::group::GroupCopy;
+use maya_core::net::identity::encode_key;
+use maya_core::net::protocol::{MAX_FRAME, PRE_AUTH_FRAME};
+use maya_core::net::relay_proto::{decode, encode, Decoded, RelayMsg, RELAY_VERSION};
+use maya_core::net::secure::{check_key, Fail};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
+use tungstenite::handshake::HandshakeError;
+use tungstenite::protocol::{Role, WebSocketConfig};
+use tungstenite::{Message, WebSocket};
+
+/// How long a blocking read waits before the thread looks at its flags.
+const TICK: Duration = Duration::from_millis(50);
+/// How often a WebSocket upgrade still waiting on its peer looks again.
+const HANDSHAKE_POLL: Duration = Duration::from_millis(10);
+/// How long a write may make no progress before the socket is given up.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Sockets that have not yet proven a member's key, at once.
+const MAX_PRE_AUTH: usize = 64;
+/// How long a closing socket waits for its peer's close.
+const CLOSE_GRACE: Duration = Duration::from_millis(500);
+
+/// The password or the account name is wrong.
+const WRONG_LOGIN: &str = "wrong login";
+/// Too many wrong passwords: the account's login is locked for a while.
+const LOCKED: &str = "locked";
+/// The key is not a live member of the account's group.
+const NOT_A_MEMBER: &str = "not a member";
+/// No main holds a control socket for that key, or it did not answer.
+const NOT_REACHABLE: &str = "not reachable";
+/// The account, or the relay, holds as many sockets as it allows.
+const TOO_MANY: &str = "too many sockets";
+/// The Maya speaks an older relay protocol.
+const UPDATE_MAYA: &str = "update maya";
+/// The Maya speaks a newer relay protocol.
+const UPDATE_RELAY: &str = "update the relay";
+/// A step did not finish in time, or an accept came for nothing waiting.
+const TIMED_OUT: &str = "timed out";
+/// A message that is not one the relay expects here.
+const MALFORMED: &str = "malformed";
+/// The accounts file could not be written.
+const NOT_SAVED: &str = "could not save";
+
+/// The relay's limits. `Limits::default()` is what `start` uses; tests
+/// lower them.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Sockets one account may hold once admitted.
+    pub per_account: usize,
+    /// Admitted sockets the relay holds in all.
+    pub total: usize,
+    /// Time to finish the WebSocket upgrade, `login`/`hello` and the key proof.
+    pub pre_auth: Duration,
+    /// How long a `connect` waits for the main's `accept`.
+    pub incoming_wait: Duration,
+    /// How often a control socket is pinged.
+    pub ping_every: Duration,
+    /// How long an admitted socket may say nothing before it is dropped.
+    pub silent_after: Duration,
+    /// Tests only: flips one bit of the first binary message after this
+    /// many spliced messages, as a tampering relay would.
+    #[doc(hidden)]
+    pub flip_byte_after: Option<usize>,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            per_account: 32,
+            total: 256,
+            pre_auth: Duration::from_secs(10),
+            incoming_wait: Duration::from_secs(10),
+            ping_every: Duration::from_secs(30),
+            silent_after: Duration::from_secs(90),
+            flip_byte_after: None,
+        }
+    }
+}
+
+/// A running relay. Dropping it stops it.
+pub struct RelayHandle {
+    /// The address it listens on (the real port when started on port 0).
+    pub addr: SocketAddr,
+    /// What its threads share.
+    ctx: Arc<Ctx>,
+}
+
+impl RelayHandle {
+    /// Stops accepting and closes every socket within a tick; does not wait.
+    pub fn stop(&self) {
+        self.ctx.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The admitted sockets `account` holds (for tests).
+    pub fn sockets(&self, account: &str) -> usize {
+        lock(&self.ctx.live).sockets.values().filter(|e| e.account == account).count()
+    }
+
+    /// The admitted sockets the relay holds (for tests).
+    pub fn total(&self) -> usize {
+        lock(&self.ctx.live).sockets.len()
+    }
+
+    /// Whether a control socket holds `key` in `account` (for tests).
+    pub fn reachable(&self, account: &str, key: &str) -> bool {
+        lock(&self.ctx.live).control.contains_key(&(account.to_string(), key.to_string()))
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// What every thread of one relay shares.
+struct Ctx {
+    /// The accounts and when their file was last read or written. Never
+    /// held during socket I/O or an Argon2 check, and never together with
+    /// `live`.
+    store: Mutex<Store>,
+    /// The admitted sockets, control sockets and waiting `connect`s.
+    live: Mutex<Live>,
+    limits: Limits,
+    /// Set by `stop`.
+    stop: AtomicBool,
+    /// Sockets accepted that have not yet been admitted or ended.
+    pre_auth: AtomicUsize,
+}
+
+impl Ctx {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+}
+
+/// The accounts, kept in step with their file: `maya-relay account add`
+/// writes it while the relay runs.
+struct Store {
+    accounts: Accounts,
+    /// The file's modification time and length when last read or written.
+    seen: Option<(SystemTime, u64)>,
+}
+
+/// The modification time and length of `path`, if it exists.
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+impl Store {
+    /// Reads the file again if it changed since it was last read or
+    /// written; the lockout counters stay.
+    fn refresh(&mut self) {
+        let path = self.accounts.path().to_path_buf();
+        let now = stamp(&path);
+        if now.is_none() || now == self.seen {
+            return;
+        }
+        match Accounts::load(&path) {
+            Ok(fresh) => {
+                self.accounts.reload_from(fresh);
+                self.seen = now;
+                log("accounts reloaded");
+            }
+            Err(e) => log(format!("accounts not reloaded: {e}")),
+        }
+    }
+
+    /// Writes the file, after `refresh` and the change.
+    fn save(&mut self) -> Result<(), String> {
+        self.accounts.save()?;
+        self.seen = stamp(self.accounts.path());
+        Ok(())
+    }
+}
+
+/// The relay's sockets, in memory only.
+#[derive(Default)]
+struct Live {
+    /// The next socket id.
+    next: u64,
+    /// Every admitted socket, by id.
+    sockets: HashMap<u64, Entry>,
+    /// The control socket for each (account, key).
+    control: HashMap<(String, String), u64>,
+    /// The `connect`s waiting for an `accept`, by incoming id.
+    pending: HashMap<String, Pending>,
+}
+
+/// One admitted socket.
+struct Entry {
+    account: String,
+    /// The key it proved (base64).
+    key: String,
+    /// Set to close it: a newer control socket, `forget`, a removal.
+    kill: Arc<AtomicBool>,
+    /// For a control socket: the messages to send on it.
+    to: Option<mpsc::Sender<RelayMsg>>,
+}
+
+/// A device's `connect`, waiting for the main's data socket.
+struct Pending {
+    account: String,
+    /// The main's key the device asked for: only it may accept.
+    main: String,
+    /// Where the data socket goes.
+    hand: mpsc::SyncSender<(Ws, Slot)>,
+}
+
+/// An admitted socket's place in `Live`, freed when dropped, on every path.
+struct Slot {
+    ctx: Arc<Ctx>,
+    id: u64,
+    account: String,
+    key: String,
+    kill: Arc<AtomicBool>,
+}
+
+impl Slot {
+    /// It should close now.
+    fn ended(&self) -> bool {
+        self.kill.load(Ordering::SeqCst) || self.ctx.stopped()
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut live = lock(&self.ctx.live);
+        live.sockets.remove(&self.id);
+        let at = (self.account.clone(), self.key.clone());
+        if live.control.get(&at) == Some(&self.id) {
+            live.control.remove(&at);
+        }
+    }
+}
+
+/// Counts a socket as not yet admitted until dropped.
+struct PreAuth(Arc<Ctx>);
+
+impl PreAuth {
+    fn new(ctx: &Arc<Ctx>) -> PreAuth {
+        ctx.pre_auth.fetch_add(1, Ordering::SeqCst);
+        PreAuth(ctx.clone())
+    }
+}
+
+impl Drop for PreAuth {
+    fn drop(&mut self) {
+        self.0.pre_auth.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A TCP stream whose writes go out whole at each flush, under a lock the
+/// two halves of a spliced socket share, so a frame from one half never
+/// lands inside a frame from the other.
+struct Wire {
+    stream: TcpStream,
+    out: Vec<u8>,
+    lock: Arc<Mutex<()>>,
+}
+
+impl Read for Wire {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Wire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.out.is_empty() {
+            let _turn = lock(&self.lock);
+            while !self.out.is_empty() {
+                match self.stream.write(&self.out) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(n) => {
+                        self.out.drain(..n);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        self.stream.flush()
+    }
+}
+
+type Ws = WebSocket<Wire>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One log line on stdout (journald). Never a message's contents.
+fn log(line: impl AsRef<str>) {
+    println!("{}", line.as_ref());
+}
+
+/// How a log line names a socket: the account and the key's first 8
+/// characters. The name is the Maya's, unchecked until the proof, so it is
+/// cut short and stripped of control characters.
+fn who(account: &str, key: &str) -> String {
+    let account: String = account.chars().filter(|c| !c.is_control()).take(64).collect();
+    if key.is_empty() {
+        account
+    } else {
+        format!("{account} {}", who_key(key))
+    }
+}
+
+fn is_timeout(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(io) if matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+}
+
+/// The refusal for a message of another protocol version.
+fn version_reason(v: u32) -> &'static str {
+    if v < RELAY_VERSION {
+        UPDATE_MAYA
+    } else {
+        UPDATE_RELAY
+    }
+}
+
+/// Starts a relay on `listen` with the default limits.
+pub fn start(listen: SocketAddr, accounts: Accounts) -> Result<RelayHandle, String> {
+    start_with(listen, accounts, Limits::default())
+}
+
+/// Starts a relay on `listen` with `limits`.
+pub fn start_with(listen: SocketAddr, accounts: Accounts, limits: Limits) -> Result<RelayHandle, String> {
+    let listener = TcpListener::bind(listen).map_err(|e| format!("Could not listen on {listen}: {e}"))?;
+    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let seen = stamp(accounts.path());
+    let ctx = Arc::new(Ctx {
+        store: Mutex::new(Store { accounts, seen }),
+        live: Mutex::new(Live::default()),
+        limits,
+        stop: AtomicBool::new(false),
+        pre_auth: AtomicUsize::new(0),
+    });
+    let c = ctx.clone();
+    std::thread::Builder::new().name("relay-accept".into()).spawn(move || accept_loop(listener, c)).map_err(|e| e.to_string())?;
+    Ok(RelayHandle { addr, ctx })
+}
+
+fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
+    while !ctx.stopped() {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if ctx.pre_auth.load(Ordering::SeqCst) >= MAX_PRE_AUTH {
+                    log("refused a connection: too many logging in at once");
+                    continue;
+                }
+                let pre = PreAuth::new(&ctx);
+                let c = ctx.clone();
+                if let Err(e) = std::thread::Builder::new().name("relay-conn".into()).spawn(move || serve(&c, stream, pre)) {
+                    log(format!("no thread for a connection: {e}"));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(TICK),
+            Err(e) => {
+                log(format!("accept failed: {e}"));
+                std::thread::sleep(TICK);
+            }
+        }
+    }
+}
+
+/// One socket, from the upgrade to its end.
+fn serve(ctx: &Arc<Ctx>, stream: TcpStream, pre: PreAuth) {
+    let deadline = Instant::now() + ctx.limits.pre_auth;
+    let _ = stream.set_read_timeout(Some(TICK));
+    let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    let mut ws = match upgrade(ctx, stream, deadline) {
+        Ok(ws) => ws,
+        Err(e) => {
+            log(format!("no WebSocket upgrade: {e}"));
+            return;
+        }
+    };
+    let text = match first_text(ctx, &mut ws, deadline) {
+        Ok(t) => t,
+        Err(Some(reason)) => return refuse(&mut ws, "-", reason),
+        Err(None) => return log("closed before its first message"),
+    };
+    match decode(&text) {
+        Ok(RelayMsg::Login { account, password }) => login(ctx, ws, &account, &password, deadline),
+        Ok(RelayMsg::Hello { account, .. }) => hello(ctx, ws, &account, deadline, pre),
+        Ok(_) | Err(Decoded::Malformed) => refuse(&mut ws, "-", MALFORMED),
+        Err(Decoded::OtherVersion(v)) => refuse(&mut ws, "-", version_reason(v)),
+    }
+}
+
+/// The WebSocket upgrade, on a non-blocking socket as in core's server.
+fn upgrade(ctx: &Ctx, stream: TcpStream, deadline: Instant) -> Result<Ws, String> {
+    stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
+    let wire = Wire { stream, out: Vec::new(), lock: Arc::new(Mutex::new(())) };
+    let mut attempt = tungstenite::accept_with_config(wire, Some(config));
+    loop {
+        match attempt {
+            Ok(ws) => {
+                ws.get_ref().stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                return Ok(ws);
+            }
+            Err(HandshakeError::Interrupted(mid)) => {
+                if ctx.stopped() || Instant::now() > deadline {
+                    return Err(TIMED_OUT.into());
+                }
+                std::thread::sleep(HANDSHAKE_POLL);
+                attempt = mid.handshake();
+            }
+            Err(HandshakeError::Failure(e)) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// The first text message, by `deadline`: else the refusal to send, or
+/// `None` when the socket is gone.
+fn first_text(ctx: &Ctx, ws: &mut Ws, deadline: Instant) -> Result<String, Option<&'static str>> {
+    loop {
+        if ctx.stopped() || Instant::now() > deadline {
+            return Err(Some(TIMED_OUT));
+        }
+        match ws.read() {
+            Ok(Message::Text(t)) => return Ok(t.to_string()),
+            Ok(Message::Binary(_)) => return Err(Some(MALFORMED)),
+            Ok(Message::Close(_)) => return Err(None),
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => return Err(None),
+        }
+    }
+}
+
+/// Sends `msg`; false when the socket is gone.
+fn say(ws: &mut Ws, msg: &RelayMsg) -> bool {
+    ws.send(Message::text(encode(msg))).is_ok()
+}
+
+/// Closes the WebSocket, waiting a moment for the peer's close.
+fn finish(ws: &mut Ws) {
+    let _ = ws.close(None);
+    let end = Instant::now() + CLOSE_GRACE;
+    while Instant::now() < end {
+        match ws.read() {
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Logs a refusal, sends it and closes.
+fn refuse(ws: &mut Ws, who: &str, reason: &str) {
+    log(format!("{who}: refused, {reason}"));
+    let _ = say(ws, &RelayMsg::Refused { reason: reason.into() });
+    finish(ws);
+}
+
+/// The key the socket proves for `account`, or the refusal to send: a
+/// timeout, else `otherwise`. Any failed proof is a refusal.
+fn prove(ctx: &Ctx, ws: &mut Ws, account: &str, deadline: Instant, otherwise: &'static str) -> Result<String, &'static str> {
+    match check_key(ws, account, deadline, &|| ctx.stopped()) {
+        Ok(key) => Ok(encode_key(&key)),
+        Err(Fail::Io(e)) if e == TIMED_OUT => Err(TIMED_OUT),
+        Err(_) => Err(otherwise),
+    }
+}
+
+/// `copy` with `key` as a live member: a Maya's copy leaves itself out.
+fn with_member(mut copy: GroupCopy, key: &str) -> GroupCopy {
+    if !copy.members.iter().any(|m| m.key == key) {
+        copy.removed.retain(|r| r.key != key);
+        copy.members.push(PairedAssistant {
+            id: key.to_string(),
+            name: String::new(),
+            hostname: String::new(),
+            platform: String::new(),
+            key: key.to_string(),
+            address: String::new(),
+            last_seen: None,
+            mirror: false,
+            generation: copy.version,
+        });
+    }
+    copy
+}
+
+/// Closes the account's sockets whose key is no longer a member.
+fn shut_out(ctx: &Ctx, account: &str, group: &GroupCopy) {
+    let live = lock(&ctx.live);
+    for e in live.sockets.values().filter(|e| e.account == account && !group.members.iter().any(|m| m.key == e.key)) {
+        e.kill.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The join: the key by `deadline`, the password, then the group, stored
+/// whole with the joiner in it.
+fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: Instant) {
+    let key = match prove(ctx, &mut ws, account, deadline, WRONG_LOGIN) {
+        Ok(k) => k,
+        Err(reason) => return refuse(&mut ws, &who(account, ""), reason),
+    };
+    let who = who(account, &key);
+    // The Argon2 check runs outside the lock, so logins do not queue behind it.
+    let check = {
+        let mut s = lock(&ctx.store);
+        s.refresh();
+        s.accounts.begin_login(account, Instant::now())
+    };
+    let done = check.and_then(|c| {
+        let ok = c.verify(password);
+        lock(&ctx.store).accounts.finish_login(account, ok, Instant::now())
+    });
+    match done {
+        Ok(()) => {}
+        Err(LoginError::Locked) => return refuse(&mut ws, &who, LOCKED),
+        Err(LoginError::Wrong) => return refuse(&mut ws, &who, WRONG_LOGIN),
+    }
+    // The group follows the password check, which took its own time.
+    let deadline = Instant::now() + ctx.limits.pre_auth;
+    let copy = loop {
+        if ctx.stopped() || Instant::now() > deadline {
+            return refuse(&mut ws, &who, TIMED_OUT);
+        }
+        match next(&mut ws) {
+            Next::Msg(RelayMsg::Group { copy }) => break copy,
+            Next::Msg(_) => return refuse(&mut ws, &who, MALFORMED),
+            Next::Bad(reason) => return refuse(&mut ws, &who, reason),
+            Next::Idle | Next::Heard => {}
+            Next::Gone => return log(format!("{who}: left before its group")),
+        }
+    };
+    let copy = with_member(copy, &key);
+    let version = copy.version;
+    let saved = {
+        let mut s = lock(&ctx.store);
+        s.refresh();
+        s.accounts.set_group(account, copy.clone());
+        s.save()
+    };
+    if let Err(e) = saved {
+        log(format!("{who}: {e}"));
+        return refuse(&mut ws, &who, NOT_SAVED);
+    }
+    shut_out(ctx, account, &copy);
+    log(format!("{who}: joined, group version {version}"));
+    let _ = say(&mut ws, &RelayMsg::Ok { version });
+    finish(&mut ws);
+}
+
+/// What one read of an admitted socket gave.
+enum Next {
+    Msg(RelayMsg),
+    /// A message to refuse with this reason.
+    Bad(&'static str),
+    /// The read timed out.
+    Idle,
+    /// A ping or pong: the peer is alive.
+    Heard,
+    Gone,
+}
+
+fn next(ws: &mut Ws) -> Next {
+    match ws.read() {
+        Ok(Message::Text(t)) => match decode(&t) {
+            Ok(m) => Next::Msg(m),
+            Err(Decoded::OtherVersion(v)) => Next::Bad(version_reason(v)),
+            Err(Decoded::Malformed) => Next::Bad(MALFORMED),
+        },
+        Ok(Message::Binary(_)) => Next::Bad(MALFORMED),
+        Ok(Message::Close(_)) => Next::Gone,
+        Ok(_) => Next::Heard,
+        Err(e) if is_timeout(&e) => Next::Idle,
+        Err(_) => Next::Gone,
+    }
+}
+
+/// Every other connection: the key, membership, a slot, then its role.
+fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreAuth) {
+    let key = match prove(ctx, &mut ws, account, deadline, NOT_A_MEMBER) {
+        Ok(k) => k,
+        Err(reason) => return refuse(&mut ws, &who(account, ""), reason),
+    };
+    let who = who(account, &key);
+    let version = {
+        let mut s = lock(&ctx.store);
+        s.refresh();
+        s.accounts.is_member(account, &key).then(|| s.accounts.group(account).map_or(0, |g| g.version))
+    };
+    let Some(version) = version else { return refuse(&mut ws, &who, NOT_A_MEMBER) };
+    let Some(slot) = take_slot(ctx, account, &key) else { return refuse(&mut ws, &who, TOO_MANY) };
+    drop(pre);
+    if !say(&mut ws, &RelayMsg::Ok { version }) {
+        return;
+    }
+    ws.set_config(|c| {
+        c.max_message_size = Some(MAX_FRAME + MAX_FRAME / 1024);
+        c.max_frame_size = Some(MAX_FRAME + MAX_FRAME / 1024);
+    });
+    log(format!("{who}: admitted"));
+    admitted(ctx, ws, slot, &who);
+}
+
+/// A slot for an admitted socket, if the account and the relay have room.
+fn take_slot(ctx: &Arc<Ctx>, account: &str, key: &str) -> Option<Slot> {
+    let mut live = lock(&ctx.live);
+    let held = live.sockets.values().filter(|e| e.account == account).count();
+    if held >= ctx.limits.per_account || live.sockets.len() >= ctx.limits.total {
+        return None;
+    }
+    let id = live.next;
+    live.next += 1;
+    let kill = Arc::new(AtomicBool::new(false));
+    live.sockets.insert(id, Entry { account: account.into(), key: key.into(), kill: kill.clone(), to: None });
+    Some(Slot { ctx: ctx.clone(), id, account: account.into(), key: key.into(), kill })
+}
+
+/// An admitted socket until it says what it is for.
+fn admitted(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
+    let mut heard = Instant::now();
+    loop {
+        if slot.ended() {
+            return finish(&mut ws);
+        }
+        if heard.elapsed() > ctx.limits.silent_after {
+            log(format!("{who}: silent, dropped"));
+            return finish(&mut ws);
+        }
+        match next(&mut ws) {
+            Next::Idle => {}
+            Next::Heard => heard = Instant::now(),
+            Next::Gone => return,
+            Next::Bad(reason) => return refuse(&mut ws, who, reason),
+            Next::Msg(m) => {
+                heard = Instant::now();
+                match m {
+                    RelayMsg::Group { copy } => take_group(ctx, &slot, who, copy, false),
+                    RelayMsg::Ping => {}
+                    RelayMsg::Reachable => return control(ctx, ws, slot, who),
+                    RelayMsg::Connect { key } => return connect(ctx, ws, slot, who, &key),
+                    RelayMsg::Accept { id } => return accept(ctx, ws, slot, who, &id),
+                    RelayMsg::Forget => return forget(ctx, ws, &slot, who),
+                    _ => return refuse(&mut ws, who, MALFORMED),
+                }
+            }
+        }
+    }
+}
+
+/// A member's group copy: whole from a control socket when newer, else
+/// only its removals. Sockets of members it removes are closed.
+fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool) {
+    let copy = with_member(copy, &slot.key);
+    let changed = {
+        let mut s = lock(&ctx.store);
+        s.refresh();
+        let changed = match s.accounts.group(&slot.account).map(|g| g.version) {
+            // Forgotten: there is nothing to keep in step.
+            None => false,
+            Some(held) if control => {
+                let newer = copy.version > held;
+                if newer {
+                    s.accounts.set_group(&slot.account, copy);
+                }
+                newer
+            }
+            Some(_) => s.accounts.merge_removals(&slot.account, &copy),
+        };
+        if changed {
+            if let Err(e) = s.save() {
+                log(format!("{who}: {e}"));
+            }
+        }
+        if changed {
+            s.accounts.group(&slot.account).cloned()
+        } else {
+            None
+        }
+    };
+    if let Some(g) = changed {
+        log(format!("{who}: group now version {}", g.version));
+        shut_out(ctx, &slot.account, &g);
+    }
+}
+
+/// The main's control socket: `incoming`s go out on it, pings keep it,
+/// silence drops it. A newer one for the same key replaces it.
+fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
+    let (tx, rx) = mpsc::channel();
+    let older = {
+        let mut live = lock(&ctx.live);
+        if let Some(e) = live.sockets.get_mut(&slot.id) {
+            e.to = Some(tx);
+        }
+        let older = live.control.insert((slot.account.clone(), slot.key.clone()), slot.id);
+        older.and_then(|id| live.sockets.get(&id)).map(|e| e.kill.clone())
+    };
+    if let Some(kill) = older {
+        kill.store(true, Ordering::SeqCst);
+        log(format!("{who}: reachable, replacing an older control socket"));
+    } else {
+        log(format!("{who}: reachable"));
+    }
+    let mut heard = Instant::now();
+    let mut pinged = Instant::now();
+    loop {
+        if slot.ended() {
+            return finish(&mut ws);
+        }
+        if heard.elapsed() > ctx.limits.silent_after {
+            log(format!("{who}: silent, dropped"));
+            return finish(&mut ws);
+        }
+        while let Ok(m) = rx.try_recv() {
+            if !say(&mut ws, &m) {
+                return log(format!("{who}: control socket lost"));
+            }
+        }
+        if pinged.elapsed() >= ctx.limits.ping_every {
+            pinged = Instant::now();
+            // The WebSocket ping is answered by the Maya's WebSocket itself.
+            if !say(&mut ws, &RelayMsg::Ping) || ws.send(Message::Ping(Default::default())).is_err() {
+                return log(format!("{who}: control socket lost"));
+            }
+        }
+        match next(&mut ws) {
+            Next::Idle => {}
+            Next::Heard => heard = Instant::now(),
+            Next::Gone => return log(format!("{who}: control socket closed")),
+            Next::Bad(reason) => return refuse(&mut ws, who, reason),
+            Next::Msg(m) => {
+                heard = Instant::now();
+                match m {
+                    RelayMsg::Group { copy } => take_group(ctx, &slot, who, copy, true),
+                    RelayMsg::Ping => {}
+                    RelayMsg::Forget => return forget(ctx, ws, &slot, who),
+                    _ => return refuse(&mut ws, who, MALFORMED),
+                }
+            }
+        }
+    }
+}
+
+/// A device asks for the main with `main_key`: `incoming` on its control
+/// socket, then the main's data socket, then the splice.
+fn connect(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str, main_key: &str) {
+    let id = format!("{:016x}", rand::random::<u64>());
+    let (hand, handed) = mpsc::sync_channel(1);
+    let asked = {
+        let mut live = lock(&ctx.live);
+        let to = live.control.get(&(slot.account.clone(), main_key.to_string())).and_then(|c| live.sockets.get(c)).and_then(|e| e.to.clone());
+        // Under the lock, so the `accept` cannot come before the entry.
+        let sent = to.is_some_and(|to| to.send(RelayMsg::Incoming { id: id.clone(), key: slot.key.clone() }).is_ok());
+        if sent {
+            live.pending.insert(id.clone(), Pending { account: slot.account.clone(), main: main_key.to_string(), hand });
+        }
+        sent
+    };
+    if !asked {
+        return refuse(&mut ws, who, NOT_REACHABLE);
+    }
+    log(format!("{who}: connect to {}", who_key(main_key)));
+    let until = Instant::now() + ctx.limits.incoming_wait;
+    let got = loop {
+        match handed.recv_timeout(TICK) {
+            Ok(h) => break Some(h),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() < until && !slot.ended() {
+                    continue;
+                }
+                if lock(&ctx.live).pending.remove(&id).is_some() {
+                    break None;
+                }
+                // An accept took it a moment ago: its socket is on the way.
+                break handed.recv().ok();
+            }
+        }
+    };
+    let Some((mut main, main_slot)) = got else {
+        if slot.ended() {
+            return finish(&mut ws);
+        }
+        return refuse(&mut ws, who, NOT_REACHABLE);
+    };
+    if slot.ended() || main_slot.ended() {
+        finish(&mut main);
+        return finish(&mut ws);
+    }
+    let version = lock(&ctx.store).accounts.group(&slot.account).map_or(0, |g| g.version);
+    if !say(&mut main, &RelayMsg::Ok { version }) || !say(&mut ws, &RelayMsg::Ok { version }) {
+        finish(&mut main);
+        return finish(&mut ws);
+    }
+    log(format!("{who}: spliced to {}", who_key(main_key)));
+    splice(ctx, ws, slot, main, main_slot);
+    log(format!("{who}: splice to {} ended", who_key(main_key)));
+}
+
+/// A key's first 8 characters, for a log line.
+fn who_key(key: &str) -> &str {
+    key.get(..8).unwrap_or(key)
+}
+
+/// The main's data socket for incoming `id`: handed to the waiting device.
+fn accept(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str, id: &str) {
+    let pending = {
+        let mut live = lock(&ctx.live);
+        let ours = live.pending.get(id).is_some_and(|p| p.account == slot.account && p.main == slot.key);
+        if ours {
+            live.pending.remove(id)
+        } else {
+            None
+        }
+    };
+    let Some(p) = pending else { return refuse(&mut ws, who, TIMED_OUT) };
+    // The channel holds one and only this accept sends on it, so only a
+    // device that has just gone can refuse it.
+    if let Err(mpsc::TrySendError::Disconnected((mut ws, slot)) | mpsc::TrySendError::Full((mut ws, slot))) = p.hand.try_send((ws, slot)) {
+        drop(slot);
+        refuse(&mut ws, who, TIMED_OUT);
+    }
+}
+
+/// Drops the account's group and closes every socket of the account.
+fn forget(ctx: &Arc<Ctx>, mut ws: Ws, slot: &Slot, who: &str) {
+    let saved = {
+        let mut s = lock(&ctx.store);
+        s.refresh();
+        s.accounts.forget_group(&slot.account);
+        s.save()
+    };
+    if let Err(e) = saved {
+        log(format!("{who}: {e}"));
+        return refuse(&mut ws, who, NOT_SAVED);
+    }
+    log(format!("{who}: forgot the group"));
+    let _ = say(&mut ws, &RelayMsg::Ok { version: 0 });
+    {
+        let live = lock(&ctx.live);
+        for e in live.sockets.values().filter(|e| e.account == slot.account) {
+            e.kill.store(true, Ordering::SeqCst);
+        }
+    }
+    finish(&mut ws);
+}
+
+/// A spliced pair: both slots, and what the two directions share.
+struct Pair {
+    slots: [Slot; 2],
+    /// Either direction ended: the other ends too.
+    done: AtomicBool,
+    /// Messages copied so far, both ways.
+    copied: AtomicUsize,
+    /// The test flip happened.
+    flipped: AtomicBool,
+}
+
+impl Pair {
+    fn ended(&self) -> bool {
+        self.done.load(Ordering::SeqCst) || self.slots.iter().any(Slot::ended)
+    }
+
+    /// `msg` as it goes on: unchanged, but for the test flip.
+    fn pass(&self, flip_after: Option<usize>, msg: Message) -> Message {
+        let n = self.copied.fetch_add(1, Ordering::SeqCst);
+        match (msg, flip_after) {
+            (Message::Binary(b), Some(after)) if n >= after && !b.is_empty() && !self.flipped.swap(true, Ordering::SeqCst) => {
+                let mut v = b.to_vec();
+                let last = v.len() - 1;
+                v[last] ^= 1;
+                Message::binary(v)
+            }
+            (m, _) => m,
+        }
+    }
+}
+
+/// A second WebSocket on the same TCP socket, used only to write; frames
+/// go out whole under the socket's write lock.
+fn writer_of(ws: &Ws) -> std::io::Result<Ws> {
+    let w = ws.get_ref();
+    let wire = Wire { stream: w.stream.try_clone()?, out: Vec::new(), lock: w.lock.clone() };
+    let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME + MAX_FRAME / 1024)).max_frame_size(Some(MAX_FRAME + MAX_FRAME / 1024));
+    Ok(WebSocket::from_raw_socket(wire, Role::Server, Some(config)))
+}
+
+/// Copies every message between `a` and `b` until either ends: this
+/// thread copies a to b, a second thread b to a.
+fn splice(ctx: &Arc<Ctx>, mut a: Ws, a_slot: Slot, mut b: Ws, b_slot: Slot) {
+    let (a_out, b_out) = match (writer_of(&a), writer_of(&b)) {
+        (Ok(x), Ok(y)) => (x, y),
+        _ => {
+            finish(&mut a);
+            return finish(&mut b);
+        }
+    };
+    let pair = Arc::new(Pair { slots: [a_slot, b_slot], done: AtomicBool::new(false), copied: AtomicUsize::new(0), flipped: AtomicBool::new(false) });
+    let (c, p) = (ctx.clone(), pair.clone());
+    if let Err(e) = std::thread::Builder::new().name("relay-splice".into()).spawn(move || pipe(&c, b, a_out, &p)) {
+        log(format!("no thread for a splice: {e}"));
+        pair.done.store(true, Ordering::SeqCst);
+    }
+    pipe(ctx, a, b_out, &pair);
+}
+
+/// One direction of a splice. Pings are answered by `from` itself and not
+/// copied; when `from` ends, `to` is closed.
+fn pipe(ctx: &Ctx, mut from: Ws, mut to: Ws, pair: &Pair) {
+    while !pair.ended() {
+        match from.read() {
+            Ok(m @ (Message::Binary(_) | Message::Text(_))) => {
+                if to.send(pair.pass(ctx.limits.flip_byte_after, m)).is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => {
+                let _ = from.flush();
+                break;
+            }
+            Ok(_) => {}
+            Err(e) if is_timeout(&e) => {}
+            Err(_) => break,
+        }
+    }
+    pair.done.store(true, Ordering::SeqCst);
+    let _ = to.close(None);
+    let _ = to.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maya_core::config::PairedAssistant;
+    use maya_core::net::identity::Keypair;
+    use maya_core::net::secure::prove_key;
+    use std::path::PathBuf;
+
+    const PW: &str = "correct horse battery";
+    const ACCOUNT: &str = "t";
+
+    type Client = WebSocket<TcpStream>;
+
+    fn member(key: &str, generation: u64) -> PairedAssistant {
+        PairedAssistant {
+            id: format!("id-{key}"),
+            name: key.into(),
+            hostname: String::new(),
+            platform: "macos".into(),
+            key: key.into(),
+            address: String::new(),
+            last_seen: None,
+            mirror: true,
+            generation,
+        }
+    }
+
+    /// A copy whose members came at generation 1 and whose tombstones at `version`.
+    fn copy(members: &[&str], removed: &[&str], version: u64) -> GroupCopy {
+        GroupCopy {
+            version,
+            members: members.iter().map(|k| member(k, 1)).collect(),
+            removed: removed.iter().map(|k| member(k, version)).collect(),
+            relay: None,
+        }
+    }
+
+    struct Relay {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        handle: RelayHandle,
+    }
+
+    impl Relay {
+        fn addr(&self) -> SocketAddr {
+            self.handle.addr
+        }
+
+        fn stored(&self) -> Accounts {
+            Accounts::load(&self.path).unwrap()
+        }
+    }
+
+    fn relay(group: Option<GroupCopy>, limits: Limits) -> Relay {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add(ACCOUNT, PW).unwrap();
+        if let Some(g) = group {
+            a.set_group(ACCOUNT, g);
+        }
+        a.save().unwrap();
+        let handle = start_with("127.0.0.1:0".parse().unwrap(), a, limits).unwrap();
+        Relay { _dir: dir, path, handle }
+    }
+
+    fn quick() -> Limits {
+        Limits { pre_auth: Duration::from_secs(3), ..Limits::default() }
+    }
+
+    fn keys(kps: &[&Keypair]) -> Vec<String> {
+        kps.iter().map(|k| k.public_b64()).collect()
+    }
+
+    /// A relay whose group holds these Mayas.
+    fn relay_of(kps: &[&Keypair], limits: Limits) -> Relay {
+        let k = keys(kps);
+        let names: Vec<&str> = k.iter().map(String::as_str).collect();
+        relay(Some(copy(&names, &[], 3)), limits)
+    }
+
+    fn open(addr: SocketAddr) -> Client {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tungstenite::client(format!("ws://{addr}/"), s).unwrap().0
+    }
+
+    fn send(c: &mut Client, m: &RelayMsg) {
+        c.send(Message::text(encode(m))).unwrap();
+    }
+
+    /// The next relay message, `Ping`s included.
+    fn recv(c: &mut Client) -> RelayMsg {
+        loop {
+            match c.read() {
+                Ok(Message::Text(t)) => return decode(&t).unwrap(),
+                Ok(Message::Binary(b)) => panic!("binary {b:?} where a message was due"),
+                Ok(_) => {}
+                Err(e) => panic!("no message: {e}"),
+            }
+        }
+    }
+
+    /// The next relay message that is not a `Ping`.
+    fn recv_skipping_pings(c: &mut Client) -> RelayMsg {
+        loop {
+            match recv(c) {
+                RelayMsg::Ping => {}
+                m => return m,
+            }
+        }
+    }
+
+    fn binary(c: &mut Client) -> Vec<u8> {
+        loop {
+            match c.read() {
+                Ok(Message::Binary(b)) => return b.to_vec(),
+                Ok(Message::Text(t)) => panic!("text {t} where bytes were due"),
+                Ok(_) => {}
+                Err(e) => panic!("no bytes: {e}"),
+            }
+        }
+    }
+
+    /// Whether the relay closes `c` within the client's read timeout.
+    fn ends(c: &mut Client) -> bool {
+        loop {
+            match c.read() {
+                Ok(Message::Close(_)) => return true,
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => return false,
+                Err(_) => return true,
+            }
+        }
+    }
+
+    fn prove(c: &mut Client, me: &Keypair, account: &str) {
+        prove_key(c, me, account, Instant::now() + Duration::from_secs(5), &|| false).unwrap();
+    }
+
+    fn hello(addr: SocketAddr, me: &Keypair) -> (Client, RelayMsg) {
+        let mut c = open(addr);
+        send(&mut c, &RelayMsg::Hello { account: ACCOUNT.into(), version: 0 });
+        prove(&mut c, me, ACCOUNT);
+        let answer = recv(&mut c);
+        (c, answer)
+    }
+
+    fn admitted(addr: SocketAddr, me: &Keypair) -> Client {
+        let (c, answer) = hello(addr, me);
+        assert!(matches!(answer, RelayMsg::Ok { .. }), "{answer:?}");
+        c
+    }
+
+    fn login(addr: SocketAddr, me: &Keypair, account: &str, password: &str, group: GroupCopy) -> RelayMsg {
+        let mut c = open(addr);
+        send(&mut c, &RelayMsg::Login { account: account.into(), password: password.into() });
+        prove(&mut c, me, account);
+        send(&mut c, &RelayMsg::Group { copy: group });
+        recv(&mut c)
+    }
+
+    fn refused(reason: &str) -> RelayMsg {
+        RelayMsg::Refused { reason: reason.into() }
+    }
+
+    fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ok() {
+            assert!(Instant::now() < end, "timed out waiting until {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A control socket for `main`, once the relay holds it.
+    fn reachable(r: &Relay, main: &Keypair) -> Client {
+        let mut c = admitted(r.addr(), main);
+        send(&mut c, &RelayMsg::Reachable);
+        wait_until("the control socket is held", || r.handle.reachable(ACCOUNT, &main.public_b64()));
+        c
+    }
+
+    /// The control socket, the main's data socket and the device's socket, spliced.
+    fn spliced(r: &Relay, main: &Keypair, device: &Keypair) -> (Client, Client, Client) {
+        let mut control = reachable(r, main);
+        let mut dev = admitted(r.addr(), device);
+        send(&mut dev, &RelayMsg::Connect { key: main.public_b64() });
+        let RelayMsg::Incoming { id, key } = recv_skipping_pings(&mut control) else { panic!("no incoming") };
+        assert_eq!(key, device.public_b64(), "the key the device proved");
+        assert_eq!(id.len(), 16);
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+        let mut data = admitted(r.addr(), main);
+        send(&mut data, &RelayMsg::Accept { id });
+        assert_eq!(recv(&mut data), RelayMsg::Ok { version: 3 });
+        assert_eq!(recv(&mut dev), RelayMsg::Ok { version: 3 });
+        (control, data, dev)
+    }
+
+    #[test]
+    fn login_stores_the_group_with_the_joiner_in_it() {
+        let r = relay(None, quick());
+        let (main, other) = (Keypair::generate(), Keypair::generate());
+        // A Maya's copy leaves itself out.
+        let answer = login(r.addr(), &main, ACCOUNT, PW, copy(&[&other.public_b64()], &[], 5));
+        assert_eq!(answer, RelayMsg::Ok { version: 5 });
+        let stored = r.stored();
+        assert!(stored.is_member(ACCOUNT, &main.public_b64()), "the joiner is a member");
+        assert!(stored.is_member(ACCOUNT, &other.public_b64()));
+        assert_eq!(stored.group(ACCOUNT).unwrap().version, 5);
+        // The main can now come in with its key.
+        let _ = admitted(r.addr(), &main);
+    }
+
+    #[test]
+    fn a_wrong_login_is_refused_and_the_sixth_is_locked() {
+        let r = relay(None, quick());
+        let main = Keypair::generate();
+        for _ in 0..5 {
+            assert_eq!(login(r.addr(), &main, ACCOUNT, "wrong wrong wrong", copy(&[], &[], 1)), refused("wrong login"));
+        }
+        assert_eq!(login(r.addr(), &main, ACCOUNT, PW, copy(&[], &[], 1)), refused("locked"));
+        assert_eq!(login(r.addr(), &main, "nobody", PW, copy(&[], &[], 1)), refused("wrong login"), "an unknown name");
+        assert!(r.stored().group(ACCOUNT).is_none());
+    }
+
+    #[test]
+    fn a_stranger_key_is_refused_with_not_a_member() {
+        let (main, stranger) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main], quick());
+        assert_eq!(hello(r.addr(), &stranger).1, refused("not a member"));
+        let mut c = open(r.addr());
+        send(&mut c, &RelayMsg::Hello { account: "nobody".into(), version: 0 });
+        prove(&mut c, &main, "nobody");
+        assert_eq!(recv(&mut c), refused("not a member"), "no such account");
+        assert_eq!(r.handle.total(), 0);
+    }
+
+    #[test]
+    fn connect_reaches_the_control_socket_and_splices_bytes_both_ways() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let (_control, mut data, mut dev) = spliced(&r, &main, &device);
+        dev.send(Message::binary(vec![1, 2, 3])).unwrap();
+        assert_eq!(binary(&mut data), vec![1, 2, 3]);
+        data.send(Message::binary(vec![4])).unwrap();
+        assert_eq!(binary(&mut dev), vec![4]);
+        dev.send(Message::text("as is")).unwrap();
+        assert!(matches!(data.read().unwrap(), Message::Text(t) if t.as_str() == "as is"));
+        assert_eq!(r.handle.sockets(ACCOUNT), 3);
+    }
+
+    #[test]
+    fn connect_without_a_reachable_main_is_refused() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Connect { key: main.public_b64() });
+        assert_eq!(recv(&mut dev), refused("not reachable"));
+    }
+
+    #[test]
+    fn an_unanswered_incoming_is_refused_after_ten_seconds() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], Limits { incoming_wait: Duration::from_millis(200), ..quick() });
+        let mut control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Connect { key: main.public_b64() });
+        let RelayMsg::Incoming { id, .. } = recv_skipping_pings(&mut control) else { panic!("no incoming") };
+        assert_eq!(recv(&mut dev), refused("not reachable"));
+        // An accept that comes too late finds nothing to take.
+        let mut data = admitted(r.addr(), &main);
+        send(&mut data, &RelayMsg::Accept { id });
+        assert_eq!(recv(&mut data), refused("timed out"));
+    }
+
+    #[test]
+    fn closing_either_side_closes_the_other_and_frees_the_slots() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let (control, mut data, dev) = spliced(&r, &main, &device);
+        drop(dev);
+        assert!(ends(&mut data), "the main's side closes with the device's");
+        wait_until("the pair's slots are free", || r.handle.sockets(ACCOUNT) == 1);
+        drop(control);
+        wait_until("the control slot is free", || r.handle.sockets(ACCOUNT) == 0);
+
+        let (control, data, mut dev) = spliced(&r, &main, &device);
+        drop(data);
+        assert!(ends(&mut dev), "the device's side closes with the main's");
+        drop(control);
+        wait_until("every slot is free", || r.handle.sockets(ACCOUNT) == 0 && r.handle.total() == 0);
+    }
+
+    #[test]
+    fn a_thirty_third_socket_is_refused() {
+        let (a, b, c) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&a, &b, &c], Limits { per_account: 2, incoming_wait: Duration::from_millis(300), ..quick() });
+        let first = reachable(&r, &a);
+        let mut second = admitted(r.addr(), &b);
+        send(&mut second, &RelayMsg::Connect { key: a.public_b64() });
+        assert_eq!(hello(r.addr(), &c).1, refused("too many sockets"));
+        drop(first);
+        drop(second);
+        wait_until("the slots are free", || r.handle.sockets(ACCOUNT) == 0);
+        let _ = admitted(r.addr(), &c);
+
+        let r = relay_of(&[&a, &b], Limits { total: 1, ..quick() });
+        let _held = admitted(r.addr(), &a);
+        assert_eq!(hello(r.addr(), &b).1, refused("too many sockets"), "the total cap");
+    }
+
+    #[test]
+    fn a_newer_copy_from_a_member_only_removes() {
+        let (main, device, gone, stranger) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device, &gone], quick());
+        let mut gone_socket = admitted(r.addr(), &gone);
+        let mut dev = admitted(r.addr(), &device);
+        let k = keys(&[&main, &device, &stranger, &gone]);
+        send(&mut dev, &RelayMsg::Group { copy: copy(&[&k[0], &k[1], &k[2]], &[&k[3]], 9) });
+        wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &k[3]));
+        let stored = r.stored();
+        assert!(!stored.is_member(ACCOUNT, &k[2]), "a member's copy adds no one");
+        assert!(stored.is_member(ACCOUNT, &k[0]) && stored.is_member(ACCOUNT, &k[1]));
+        assert!(ends(&mut gone_socket), "a removed member's socket is closed");
+        assert_eq!(hello(r.addr(), &gone).1, refused("not a member"));
+    }
+
+    #[test]
+    fn a_newer_copy_on_the_control_socket_replaces() {
+        let (main, device, newcomer, later) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut control = reachable(&r, &main);
+        let k = keys(&[&main, &device, &newcomer, &later]);
+        // The main's copy leaves the main out.
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1], &k[2]], &[], 9) });
+        wait_until("the copy is taken", || r.stored().is_member(ACCOUNT, &k[2]));
+        let stored = r.stored();
+        assert!(stored.is_member(ACCOUNT, &k[0]), "the sender stays a member");
+        assert_eq!(stored.group(ACCOUNT).unwrap().version, 9);
+        // An older copy is ignored; the newer one after it is a marker.
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[2]], &[&k[1]], 5) });
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1], &k[2], &k[3]], &[], 10) });
+        wait_until("the newer copy is taken", || r.stored().is_member(ACCOUNT, &k[3]));
+        assert!(r.stored().is_member(ACCOUNT, &k[1]), "the older copy removed no one");
+    }
+
+    #[test]
+    fn another_version_is_told_to_update_maya() {
+        let r = relay(None, quick());
+        for (text, reason) in [
+            (r#"{"relay":0,"t":"hello","account":"t","version":0}"#, "update maya"),
+            (r#"{"relay":2,"t":"hello","account":"t","version":0}"#, "update the relay"),
+            ("nope", "malformed"),
+        ] {
+            let mut c = open(r.addr());
+            c.send(Message::text(text)).unwrap();
+            assert_eq!(recv(&mut c), refused(reason), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_silent_socket_is_refused_with_timed_out() {
+        let r = relay(None, Limits { pre_auth: Duration::from_millis(200), ..Limits::default() });
+        let mut c = open(r.addr());
+        assert_eq!(recv(&mut c), refused("timed out"));
+    }
+
+    #[test]
+    fn the_control_socket_is_pinged_and_dropped_when_silent() {
+        let main = Keypair::generate();
+        let r = relay_of(&[&main], Limits { ping_every: Duration::from_millis(100), silent_after: Duration::from_millis(400), ..quick() });
+        let mut control = reachable(&r, &main);
+        // Reading answers the relay's WebSocket pings, so the main is not silent.
+        let end = Instant::now() + Duration::from_millis(800);
+        let mut pings = 0;
+        while Instant::now() < end {
+            if recv(&mut control) == RelayMsg::Ping {
+                pings += 1;
+            }
+        }
+        assert!(pings >= 3, "{pings} pings");
+        assert!(r.handle.reachable(ACCOUNT, &main.public_b64()), "a main that answers stays");
+        // Now it says nothing.
+        wait_until("a silent main is dropped", || r.handle.sockets(ACCOUNT) == 0);
+        assert!(!r.handle.reachable(ACCOUNT, &main.public_b64()));
+    }
+
+    #[test]
+    fn a_newer_control_socket_replaces_the_older() {
+        let main = Keypair::generate();
+        let r = relay_of(&[&main], quick());
+        let mut older = reachable(&r, &main);
+        let _newer = reachable(&r, &main);
+        assert!(ends(&mut older));
+        wait_until("one control socket is left", || r.handle.sockets(ACCOUNT) == 1);
+        assert!(r.handle.reachable(ACCOUNT, &main.public_b64()));
+    }
+
+    #[test]
+    fn forget_drops_the_group_and_closes_the_account_sockets() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        let mut leaving = admitted(r.addr(), &main);
+        send(&mut leaving, &RelayMsg::Forget);
+        assert_eq!(recv(&mut leaving), RelayMsg::Ok { version: 0 });
+        assert!(r.stored().group(ACCOUNT).is_none());
+        assert!(ends(&mut control) && ends(&mut dev));
+        wait_until("every slot is free", || r.handle.sockets(ACCOUNT) == 0);
+        assert_eq!(hello(r.addr(), &main).1, refused("not a member"));
+    }
+
+    #[test]
+    fn an_account_added_while_serving_can_log_in_and_survives_a_save() {
+        let r = relay(None, quick());
+        let mut cli = Accounts::load(&r.path).unwrap();
+        cli.add("later", PW).unwrap();
+        cli.save().unwrap();
+        let main = Keypair::generate();
+        assert_eq!(login(r.addr(), &main, "later", PW, copy(&[], &[], 2)), RelayMsg::Ok { version: 2 });
+        let stored = r.stored();
+        assert_eq!(stored.list(), vec!["later".to_string(), ACCOUNT.to_string()]);
+        assert!(stored.is_member("later", &main.public_b64()));
+    }
+
+    #[test]
+    fn the_test_flip_changes_one_bit_after_n_messages() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], Limits { flip_byte_after: Some(1), ..quick() });
+        let (_control, mut data, mut dev) = spliced(&r, &main, &device);
+        dev.send(Message::binary(vec![1, 2, 3])).unwrap();
+        assert_eq!(binary(&mut data), vec![1, 2, 3]);
+        data.send(Message::binary(vec![9, 9])).unwrap();
+        assert_eq!(binary(&mut dev), vec![9, 8], "the last byte's low bit");
+        dev.send(Message::binary(vec![5])).unwrap();
+        assert_eq!(binary(&mut data), vec![5], "only once");
+    }
+}
