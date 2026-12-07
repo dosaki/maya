@@ -1,0 +1,340 @@
+# Reaching your Mayas through a relay — design
+
+Date: 2026-12-07
+Status: approved design, not built
+Builds on: `2026-10-14-secure-protocol-design.md` (Noise end to end, "Ready
+for a relay"), `2026-11-01-device-group-design.md` (one trusted group;
+this is its step 2)
+
+## Intent
+
+The user keeps the main Maya at home and wants the phone and the laptop
+to reach it while out: on mobile data, on a hotspot, on any Wi-Fi. A VPN
+is not an option: Mullvad stays on on every device, and Android runs one
+VPN at a time. Port forwarding at home is not wanted either.
+
+So the main and the devices all dial **out** to a small relay in the
+cloud, which joins their connections. The relay must be one that "only I
+can access": it cannot read or forge anything (the Noise protocol already
+runs end to end between two Mayas), and it lets in only devices of the
+group it serves.
+
+Other people clone this repository, so anyone must be able to host their
+own relay from written instructions. The user chose AWS Lightsail.
+
+Success: with Mullvad on and the phone on mobile data, the phone mirrors
+the main's board, replies and approves as at home; the laptop, away from
+home, is an assistant of the main as at home; a stranger cannot reach
+the main through the relay or use the relay at all.
+
+## Goals
+
+- A `maya-relay` server, built and released from this repository, that
+  serves several accounts, each with its own group.
+- A main joins the relay once with an account login; from then on the
+  group's devices use it with no typing on them.
+- A device tries the LAN first and the relay second, on every connect.
+- Removing a device from the group shuts it out of the relay too.
+- Make main keeps working while away: the new main becomes reachable.
+- `docs/relay.md` and `relay/deploy/install.sh` take someone from an AWS
+  account to a working relay on Lightsail.
+
+## Non-goals
+
+- The laptop viewing and controlling the main's board (step 3 of the
+  device group roadmap): its own design, after this one.
+- Pairing a new device through the relay: pair on the LAN as today.
+- A sign-up page or web admin on the relay.
+- Any host other than Lightsail in the guide (the binary runs anywhere).
+
+## Anti-goals
+
+- **The relay never sees inside a connection.** It copies sealed frames;
+  it holds public keys and password hashes only. No Maya secret, and no
+  account password, is kept on any Maya.
+- **No shared secret on devices.** Devices get into the relay by proving
+  their own key, never by a password copied to each of them.
+- **A stranger gets nowhere.** Without a key in an account's group, a
+  connection never reaches a main.
+
+## Approaches
+
+How a device's connection reaches the main through the relay:
+
+1. **One spliced socket per connection (chosen).** The main holds a
+   control socket to the relay; for each device the relay asks the main
+   to open a data socket, then joins the two and copies messages. The
+   main takes the data socket as an accepted connection, so `server.rs`,
+   Noise, pairing checks and the group code stay as they are.
+2. **Every device multiplexed over the main's one socket.** Fewer
+   sockets, but `server.rs` would need a virtual-connection layer, and a
+   stuck stream could stall the others.
+3. **The relay as a Maya peer that re-encrypts.** Rejected: the relay
+   could read and forge everything.
+
+Who may use the relay:
+
+- **The user chose accounts, each holding one group.** Several people can
+  share one relay, each with their own login and group, and none can see
+  another's traffic. Rejected: a relay password stored on every device
+  (a shared secret, against the group's rule), and a relay open to anyone
+  that leaves the main to turn strangers away.
+
+Where to run it:
+
+- **The user chose Lightsail, the smallest plan with public IPv4 (about
+  $5 a month).** Rejected: API Gateway WebSocket with Lambda and DynamoDB
+  (nearly free, but a 2-hour connection cap, a 10-minute idle cap and a
+  128 KB message cap would leak into Maya); EC2 `t4g.nano` (dearer than
+  Lightsail once the public IPv4 and disk are added); the $3.50 IPv6-only
+  Lightsail plan (home networks and Mullvad would both need IPv6).
+
+## Design
+
+### 1. Accounts, and how the relay joins a group
+
+**On the relay.** An account has a name, an argon2 password hash and the
+account's copy of the group: `GroupCopy` (version, members' public keys
+and labels, tombstones) from `core/src/net/group.rs`. No Maya secret.
+
+The operator manages accounts on the server:
+
+```
+maya-relay account add <name>       # asks for the password twice
+maya-relay account password <name>
+maya-relay account remove <name>
+maya-relay account list
+```
+
+**Joining.** On the main, Settings › Devices shows a **Relay** row:
+address (`relay.example.com`), account, password, **Join**. The main:
+
+1. opens TLS to the relay;
+2. sends `login` with the account and password;
+3. proves its key with a Noise XX handshake against the relay (the relay
+   learns the main's static key; TLS authenticates the relay);
+4. sends its group copy. A Maya's copy leaves itself out
+   (`NetworkConfig.assistants` is every member but itself), so the relay
+   takes every copy with the sender's own key added as a member.
+
+The relay checks the password, then stores the group under the account,
+replacing any group it held. The password is not stored on the main.
+Joining again (a new login after a reset) works the same way.
+
+**Keeping it in step.** Every later connection proves a key the same way
+and states its group version. The relay lets it in only if the key is a
+live member of the account's group (not a tombstone). A member may send
+`group` with a newer version; the relay takes it. So a device removed on
+any Maya is shut out once any member connects with the newer copy.
+
+**Telling the devices.** `NetworkConfig` gains `relay: Option<RelayInfo
+{ address, account }>`, and the group sync carries it (a new field on
+`GroupCopy`, `serde(default)`). Setting or clearing it raises the group
+version, so it reaches every device as any change does. Older Mayas
+ignore the field and keep working on the LAN.
+
+**Leaving.** **Stop using the relay** on the main sends `forget` (the
+relay deletes the account's group; the account and its password stay)
+and clears `relay`, which reaches every device.
+
+### 2. A connection through the relay
+
+**The main stays reachable.** While a Maya is the main and its group has
+a relay, it holds a **control socket**: TLS, prove its key, `reachable`.
+The relay keeps one reachable Maya per key per account; a newer control
+socket for the same key replaces the older. After Make main, the new
+main opens its control socket and the old one closes its own.
+
+**A device connects:**
+
+1. **LAN first:** `main_host:port` as today, with a 3-second limit when a
+   relay is set (today's limit otherwise).
+2. **Then the relay:** TLS, prove its key, `connect <main_key>` with the
+   main key it pinned.
+3. The relay sends `incoming <id>` on that main's control socket. The
+   main opens a **data socket**: TLS, prove its key, `accept <id>`. The
+   relay joins the two and from then on copies each WebSocket message,
+   unchanged, until either side closes; it closes the other side then.
+4. Inside, the device and the main run the protocol 2 handshake and
+   frames exactly as on the LAN. The main hands the data socket to the
+   same code the LAN listener uses.
+
+An `incoming` the main does not answer within 10 seconds is refused to
+the device. Every reconnect starts at step 1, so a device back home
+returns to the LAN on its next connect; nothing switches mid-connection.
+
+**The main's per-address limits.** The server limits handshakes per IP
+(`core/src/net/server.rs:540`). Through the relay every device arrives
+from one address, so relay connections skip the per-address limits and
+are capped per key instead; the relay has already checked the key.
+
+**Keepalive.** The control socket pings every 30 s; the relay drops a
+main silent for 90 s; the main reconnects with the client's backoff.
+
+**What the user sees:**
+
+- On a device: "Connected to Mac via relay" (instead of "Connected to
+  Mac").
+- On the main's Relay row: **Connected**, **Can't reach
+  relay.example.com**, or **Login no longer valid** (the account or its
+  group is gone on the relay: join again).
+- On a device whose main is not on the relay: "Mac isn't connected to
+  the relay right now." It keeps retrying with the existing backoff.
+
+### 3. The relay server
+
+**Crate `relay/`**, binary `maya-relay`, a workspace member. It uses
+`core`'s `net::secure` to prove keys and `net::group` for the group, so
+the two sides cannot disagree on either. Blocking threads with
+`tungstenite`, like `core/src/net`: no async runtime.
+
+**Where it listens.** Plain WebSocket on `127.0.0.1:4128` (`--listen` to
+change). Caddy on the same machine holds ports 443 and 80, gets and
+renews the certificate, and proxies WebSocket traffic to the relay. Only
+Caddy faces the internet.
+
+**The relay's messages,** before the splice: JSON text frames carrying
+`relay: 1`:
+
+| From | Message | Meaning |
+|---|---|---|
+| Maya | `login {account, password}` | Join only |
+| Maya | `hello {account, version}` | Every other connection |
+| both | Noise XX messages (binary) | Prove the Maya's key |
+| Maya | `group {copy}` | A newer group copy |
+| main | `reachable` | This socket is the control socket |
+| device | `connect {key}` | Join me to the Maya with this key |
+| relay | `incoming {id}` | On the control socket |
+| main | `accept {id}` | This socket is the data socket for `id` |
+| main | `forget` | Delete the account's group |
+| relay | `ok` / `refused {reason}` | The answer to each step |
+
+After `accept`, the relay sends nothing of its own on either socket.
+
+**Storage.** `/var/lib/maya-relay/accounts.json`, mode 0600, written to a
+temporary file and renamed. Live sockets are in memory only.
+
+**Limits:**
+
+- 10 s to finish `login`/`hello` and the key proof, with messages of at
+  most `PRE_AUTH_FRAME` (64 KB) until then;
+- after the key proof, messages up to `MAX_FRAME`, as Maya allows (only
+  group members get this far);
+- 32 sockets per account, 256 in all;
+- 5 wrong passwords for an account, from any address, lock its `login`
+  for 15 minutes. Devices never use the password, so the lockout cannot
+  keep the user out of their Mayas.
+
+**Logs** to stdout (journald): account, short key fingerprint, event,
+reason for a refusal. Never message contents.
+
+**Versions.** A Maya and a relay with different `relay:` versions refuse
+each other: "Update the relay" or "Update Maya", never half-working.
+
+### 4. What changes in Maya
+
+**Core (`core/src/net`),** shared by the desktop app, the phone and the
+CLI:
+
+- A `Link` enum, plain TCP or TLS (`rustls` with
+  `rustls-platform-verifier`, already in the tree through `ureq`),
+  replaces `TcpStream` under `WebSocket<…>` in `client.rs`, `server.rs`
+  and `secure.rs`. It passes read and write timeouts to the TCP socket
+  underneath, which the code relies on.
+- `relay_link.rs`: Join, the control socket and its `incoming` →
+  accepted connection, dialling through the relay, sending `group`.
+- The server takes connections from the LAN listener and from the relay
+  link; relay connections are marked (section 2's limits).
+- The client tries the LAN, then the relay, and tells `ClientNotify`
+  which path it used.
+- `NetworkConfig.relay` and the `GroupCopy` field (section 1).
+
+**Desktop, Settings › Devices:** on the main, the Relay row (form,
+**Join**, status, **Stop using the relay**); on any other Maya, a
+read-only row: "Through relay.example.com when away". Tauri commands
+`network_relay_join` and `network_relay_forget`.
+
+**Phone:** the read-only Relay row and "via relay" on the link line.
+
+**CLI:** through core, no change of its own.
+
+**Release:** a `feat`: bump the minor version from `main`'s at the time,
+with a Release Notes section.
+
+### 5. Deploying it, and the guide
+
+**Release assets.** The Linux musl job that builds `maya-cli`
+(`.github/workflows/build.yml:69`) also builds `maya-relay`; releases
+carry `maya-relay-linux-x86_64` and `maya-relay-linux-aarch64`. Static
+binaries: a 512 MB instance cannot compile the workspace.
+
+**`relay/deploy/`:**
+
+- `install.sh`: run as root on Ubuntu 24.04. Arguments: the address (or
+  none, for `<public-ip>.sslip.io`) and an optional release version
+  (default: the latest). Downloads the binary, creates the `maya-relay`
+  system user and `/var/lib/maya-relay`, installs Caddy from Caddy's apt
+  repository, writes the Caddyfile and the systemd unit, starts both.
+  Running it again updates in place and keeps the accounts.
+- `maya-relay.service` and `Caddyfile`, the templates it writes.
+
+**`docs/relay.md`,** for someone new to Lightsail, each step with the
+console clicks and the `aws lightsail` command:
+
+1. Create an instance: Ubuntu 24.04, the plan with public IPv4, a region
+   near you.
+2. Attach a static IP (free while attached).
+3. Open TCP 80 and 443 in the instance firewall (22 stays).
+4. Optional: a DNS A record for your name at the static IP.
+5. Browser SSH: download `install.sh` from the release, read it, run it.
+6. `sudo maya-relay account add <name>`.
+7. Maya: Settings › Devices › Relay › Join.
+
+Then: updating, logs (`journalctl -u maya-relay`), cost, and deleting
+everything. The README links to it.
+
+## Error handling
+
+- The relay is unreachable: devices stay on the LAN path's errors plus
+  "Can't reach relay.example.com"; the main's Relay row says so and the
+  control socket retries with backoff.
+- Wrong password at Join: "The relay refused the login." After the
+  lockout: "Too many wrong passwords; try again in 15 minutes."
+- A key not in the account's group: refused with "This device isn't in
+  the relay's group." On the main, Join again fixes a relay whose group
+  is stale beyond repair.
+- The certificate does not verify: refused, never bypassed; the message
+  names the address.
+- The relay restarts: every socket drops; mains and devices reconnect
+  with their backoff; accounts and groups survive in the file.
+
+## Testing
+
+- **`relay` crate:** the account store (atomic write, argon2 check), the
+  login lockout, the group rules (only a newer copy from a live member;
+  a tombstoned key refused), and routing (connect → incoming → accept →
+  copy) against an in-process relay on localhost.
+- **Core, end to end:** an in-process relay, a main and a client whose
+  LAN address is dead: the client falls back to the relay, Noise runs
+  inside, a command goes and comes back. A removed member is refused;
+  Make main moves the control socket; the per-key cap holds.
+- **Tamper:** a relay that flips one byte is caught by Noise
+  (`core/src/net/tamper_tests.rs`).
+- **TLS `Link`:** against a local rustls server with a test certificate.
+- **`install.sh`:** in the Multipass VM (`scripts/linux-vm.sh`) up to the
+  services running; the real certificate is a hand check.
+- **Hand check (recorded in memory):** the user's Lightsail relay; the
+  phone on mobile data with Mullvad on; the laptop on a hotspot; Make
+  main while away; removing a device while away.
+
+## Calls made (not discussed with the user)
+
+- Accounts are created by the operator on the server; there is no
+  sign-up.
+- The LAN attempt has a 3-second limit when a relay is set.
+- The relay's port (4128) and its limits (10 s, 32 and 256 sockets, 5
+  wrong passwords for 15 minutes).
+- `forget` deletes the account's group but keeps the account.
+- The relay accepts a newer group copy from any live member, not only the
+  main: it does not know which member is the main, and this matches the
+  group's rule that a trusted device can do what a trusted device can.
