@@ -194,6 +194,10 @@ pub struct Config {
     /// (`reviews::DEFAULT_REVIEW_PROMPT`).
     #[serde(default)]
     pub review_prompt: String,
+    /// The prompt My Work's Start gives an agent for an action item; ""
+    /// means the built-in one (`DEFAULT_ACTION_PROMPT` in the page).
+    #[serde(default)]
+    pub action_prompt: String,
     /// The voice interpreter's model before 0.10, kept only to be read once
     /// by `migrate`; never written again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -782,6 +786,7 @@ impl Default for Config {
             agent: None,
             agent_model: String::new(),
             review_prompt: String::new(),
+            action_prompt: String::new(),
             interpreter_model: None,
             recognizer: if cfg!(any(windows, target_os = "linux")) { Recognizer::Builtin } else { Recognizer::System },
             whisper_model: DEFAULT_MODEL.into(),
@@ -1570,6 +1575,18 @@ mod tests {
         assert_eq!(codex.migrate().agent_model, "", "a Claude alias is not carried to another agent");
         let kept: Config = serde_json::from_str(r#"{"completedTimeoutMinutes":30,"agentModel":"haiku","interpreterModel":"sonnet"}"#).unwrap();
         assert_eq!(kept.migrate().agent_model, "haiku", "a model already chosen wins");
+    }
+
+    #[test]
+    fn action_prompt_round_trips_and_defaults_blank() {
+        let c = Config { action_prompt: "/fix {title}".into(), ..Default::default() };
+        let text = serde_json::to_string(&c).unwrap();
+        assert!(text.contains("\"actionPrompt\":\"/fix {title}\""), "{text}");
+        assert_eq!(serde_json::from_str::<Config>(&text).unwrap().action_prompt, "/fix {title}");
+        // A config saved before the setting existed reads it as blank.
+        let mut older = serde_json::to_value(Config::default()).unwrap();
+        older.as_object_mut().unwrap().remove("actionPrompt");
+        assert_eq!(serde_json::from_value::<Config>(older).unwrap().action_prompt, "");
     }
 
     #[test]

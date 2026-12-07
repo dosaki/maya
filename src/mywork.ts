@@ -30,6 +30,8 @@ export interface MyWorkDeps {
   canReview?(pr: ReviewPr): boolean;
   /** Open the new-session form filled in from an action item. */
   startFor(preset: NewSessionPreset): void;
+  /** The Start prompt from Settings ("" for the built-in one). The built-in one, when not given (the phone). */
+  actionPrompt?(): string;
   /** Open a row's session: its card's window, or a closed session's way back. */
   openSession(target: OpenTarget): void;
   /** The folders the add row's More offers (the New session dialog's). */
@@ -697,7 +699,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (!item) return;
       const task: FitTask = { kind: "action", source: item.source ?? null, link: item.link ?? null, here: page.view?.machine ?? null };
       const sendTo = sendToFor(page, task, taskText({ kind: "action", item }), "New session");
-      deps.startFor({ ...startPreset(item), sendTo });
+      deps.startFor({ ...startPreset(item, deps.actionPrompt?.() ?? ""), sendTo });
       return;
     }
     case "todo-address":

@@ -72,6 +72,7 @@ const handlers = () => ({
   onAgent: vi.fn(),
   onAgentModel: vi.fn(),
   onReviewPrompt: vi.fn(),
+  onActionPrompt: vi.fn(),
   onRecognizer: vi.fn(),
   onWhisperModel: vi.fn(),
   onDownloadModel: vi.fn(),
@@ -161,6 +162,17 @@ describe("renderSettings", () => {
     ta.value = "/should-i-approve PR #{number}";
     ta.dispatchEvent(new Event("change"));
     expect(h.onReviewPrompt).toHaveBeenCalledWith("/should-i-approve PR #{number}");
+  });
+
+  it("offers My Work's Start prompt with the built-in one as placeholder", () => {
+    const h = handlers();
+    const el = renderSettings({ ...voiceBase, actionPrompt: "/fix {title}" }, h);
+    const ta = el.querySelector<HTMLTextAreaElement>("textarea[name=actionPrompt]")!;
+    expect(ta.placeholder).toContain("complete_action_item");
+    expect(ta.value).toBe("/fix {title}");
+    ta.value = "  /do {title}  ";
+    ta.dispatchEvent(new Event("change"));
+    expect(h.onActionPrompt).toHaveBeenCalledWith("/do {title}");
   });
 
   it("asks for Full Disk Access only when Maya cannot see the Focus state", () => {
@@ -328,9 +340,9 @@ describe("renderSettings", () => {
       [...root.querySelectorAll<HTMLElement>(".settings__row")].find((r) => r.querySelector(".settings__label")?.textContent === label)!;
     const titles = (sec: Element) => [...sec.querySelectorAll(".settings__group-title")].map((t) => t.textContent);
 
-    it("Sessions has Session tracking, Board and New sessions groups", () => {
+    it("Sessions has Session tracking, Board, New sessions and My Work groups", () => {
       const sec = renderSettings(voiceBase, handlers()).querySelector(".settings__section--sessions")!;
-      expect(titles(sec)).toEqual(["Session tracking", "Board", "New sessions"]);
+      expect(titles(sec)).toEqual(["Session tracking", "Board", "New sessions", "My Work"]);
       expect(sec.querySelector(".settings__group-note")?.textContent).toBe("Hooks let the agents tell Maya what they are doing, rather than her guessing from transcripts.");
       const tracking = sec.querySelector(".settings__group")!;
       expect([...tracking.querySelectorAll(".settings__row .settings__label")].map((l) => l.textContent)).toEqual(["Claude Code hook", "Usage status line", "Codex hook"]);
@@ -712,6 +724,7 @@ describe("renderSettings", () => {
       "button[data-action=install-codex]": "sessions",
       "input[name=timeout]": "sessions",
       "input[name=projectsDir]": "sessions",
+      "textarea[name=actionPrompt]": "sessions",
       "input[name=clonesDir]": "reviews",
       "textarea[name=reviewPrompt]": "reviews",
       "input[name=notifyPrReview]": "reviews",

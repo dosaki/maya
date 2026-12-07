@@ -155,10 +155,45 @@ export function openSession(row: TodoRow, board: Card[]): OpenTarget | null {
   return { kind: "history", machine: src.machine || null, dir: src.dir, harness: src.harness, session: src.session };
 }
 
-/** The new-session form for an action item: its title, detail and link as the prompt, and where it came from. */
-export function startPreset(item: ActionItem): NewSessionPreset {
-  const parts = [item.title, item.detail ?? "", item.link ?? ""].map((p) => p.trim()).filter(Boolean);
-  return { prompt: parts.join("\n\n"), machine: item.source?.machine || null, path: item.source?.dir || null };
+/** The prompt Start gives an agent for an action item when Settings leaves it blank. */
+export const DEFAULT_ACTION_PROMPT =
+  "Work on this item from my to-do list.\n\nTask: {title}\nDetails: {detail}\nLink: {link}\n\n" +
+  'Look into it, make the change, and check that it works. When it is done, mark it done with Maya\'s complete_action_item tool (id "{id}").';
+
+const ITEM_PLACES = ["{title}", "{detail}", "{link}"];
+
+/** The item's own words: its title, detail and link, each that is given. */
+function itemText(item: ActionItem): string {
+  return [item.title, item.detail ?? "", item.link ?? ""].map((p) => p.trim()).filter(Boolean).join("\n\n");
+}
+
+/**
+ * The prompt Start gives an agent: `template` (the built-in one when blank)
+ * with `{title}`, `{detail}`, `{link}` and `{id}` filled in, in one pass, so
+ * an item that holds a placeholder is left as written. A line whose
+ * placeholders are all blank is left out; a template naming none of title,
+ * detail and link gets the item's words after it.
+ */
+export function actionPrompt(item: ActionItem, template: string): string {
+  const t = template.trim() || DEFAULT_ACTION_PROMPT;
+  const values: Record<string, string> = { "{title}": item.title.trim(), "{detail}": (item.detail ?? "").trim(), "{link}": (item.link ?? "").trim(), "{id}": item.id };
+  const lines = t.split("\n").flatMap((line) => {
+    let filled = false;
+    let blank = false;
+    const out = line.replace(/\{(title|detail|link|id)\}/g, (k) => {
+      if (values[k]) filled = true;
+      else blank = true;
+      return values[k];
+    });
+    return blank && !filled ? [] : [out];
+  });
+  const text = lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  return ITEM_PLACES.some((k) => t.includes(k)) ? text : `${text}\n\n${itemText(item)}`;
+}
+
+/** The new-session form for an action item: the prompt for an agent to do it, and where it came from. */
+export function startPreset(item: ActionItem, template = ""): NewSessionPreset {
+  return { prompt: actionPrompt(item, template), machine: item.source?.machine || null, path: item.source?.dir || null };
 }
 
 /** What Address the review sends: the PR's address. */
@@ -166,9 +201,9 @@ export function addressPrompt(pr: ReviewPr): string {
   return `Address the review on ${pr.url}.`;
 }
 
-/** The task as Maya's brain reads it when it picks a session: an action item's prompt, or what a PR asks for. */
+/** The task as Maya's brain reads it when it picks a session: an action item's own words, or what a PR asks for. */
 export function taskText(task: { kind: "action"; item: ActionItem } | { kind: "review" | "myPr"; pr: ReviewPr }): string {
-  if (task.kind === "action") return startPreset(task.item).prompt;
+  if (task.kind === "action") return itemText(task.item);
   const { pr } = task;
   return `${task.kind === "review" ? "review" : "address the review on"} ${pr.repo} #${pr.number}: ${pr.title} (${pr.url})`;
 }

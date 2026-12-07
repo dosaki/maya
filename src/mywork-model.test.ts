@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addressPrompt, buildTodo, openSession, startPreset, taskText, TICK_HINT } from "./mywork-model";
+import { actionPrompt, addressPrompt, buildTodo, openSession, startPreset, taskText, TICK_HINT } from "./mywork-model";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -190,12 +190,41 @@ describe("openSession", () => {
   });
 });
 
+describe("actionPrompt", () => {
+  const full = item("a1", { title: "  Rotate the token ", detail: "It expires Friday", link: "https://x/1" });
+
+  it("asks an agent to do the item and tick it off, by the built-in prompt", () => {
+    expect(actionPrompt(full, "")).toBe(
+      "Work on this item from my to-do list.\n\nTask: Rotate the token\nDetails: It expires Friday\nLink: https://x/1\n\n" +
+        'Look into it, make the change, and check that it works. When it is done, mark it done with Maya\'s complete_action_item tool (id "a1").',
+    );
+    expect(actionPrompt(full, "  ")).toBe(actionPrompt(full, ""));
+  });
+
+  it("leaves out a line whose placeholders are all blank", () => {
+    const bare = item("b2", { title: "Rotate the token", detail: "  ", link: null });
+    expect(actionPrompt(bare, "")).toBe(
+      "Work on this item from my to-do list.\n\nTask: Rotate the token\n\n" +
+        'Look into it, make the change, and check that it works. When it is done, mark it done with Maya\'s complete_action_item tool (id "b2").',
+    );
+    expect(actionPrompt(bare, "Do {title}\nSee {detail} and {link}\nThanks")).toBe("Do Rotate the token\nThanks");
+  });
+
+  it("fills a template from Settings in one pass", () => {
+    const tricky = item("c3", { title: "Use {link} here", link: "https://x/2" });
+    expect(actionPrompt(tricky, "/fix {title} ({link}) #{id} {other}")).toBe("/fix Use {link} here (https://x/2) #c3 {other}");
+  });
+
+  it("adds the item to a template that names none of title, detail and link", () => {
+    expect(actionPrompt(full, "/do-it")).toBe("/do-it\n\nRotate the token\n\nIt expires Friday\n\nhttps://x/1");
+  });
+});
+
 describe("startPreset", () => {
   it("writes the item as a prompt and says where it came from", () => {
-    const full = item("a", { title: "  Rotate the token ", detail: "It expires Friday", link: "https://x/1", source: { machine: "Laptop", dir: "/d/maya", harness: "claude-code", session: "s1" } });
-    expect(startPreset(full)).toEqual({ prompt: "Rotate the token\n\nIt expires Friday\n\nhttps://x/1", machine: "Laptop", path: "/d/maya" });
-    expect(startPreset(item("b", { title: "Rotate the token", source: null }))).toEqual({ prompt: "Rotate the token", machine: null, path: null });
-    expect(startPreset(item("c", { title: "Rotate the token", detail: "  ", link: "" }))).toEqual({ prompt: "Rotate the token", machine: null, path: null });
+    const full = item("a", { title: "Rotate the token", detail: "It expires Friday", source: { machine: "Laptop", dir: "/d/maya", harness: "claude-code", session: "s1" } });
+    expect(startPreset(full, "/fix {title}")).toEqual({ prompt: "/fix Rotate the token", machine: "Laptop", path: "/d/maya" });
+    expect(startPreset(item("b", { source: null }))).toEqual({ prompt: actionPrompt(item("b"), ""), machine: null, path: null });
   });
 });
 
@@ -208,7 +237,8 @@ describe("addressPrompt", () => {
 describe("taskText", () => {
   it("is an action item's prompt, or what a PR asks for with its repo, number, title and address", () => {
     const a = item("a", { title: "Rotate the token", detail: "It expires Friday", link: "https://x/1" });
-    expect(taskText({ kind: "action", item: a })).toBe(startPreset(a).prompt);
+    // The item itself, not the prompt an agent gets: what Maya's brain matches sessions against.
+    expect(taskText({ kind: "action", item: a })).toBe("Rotate the token\n\nIt expires Friday\n\nhttps://x/1");
     const p = pr(3, { title: "Fix login" });
     expect(taskText({ kind: "review", pr: p })).toBe("review acme/web #3: Fix login (https://github.com/acme/web/pull/3)");
     expect(taskText({ kind: "myPr", pr: p })).toBe("address the review on acme/web #3: Fix login (https://github.com/acme/web/pull/3)");

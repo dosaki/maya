@@ -311,6 +311,7 @@ const myWorkDeps: MyWorkDeps = {
     closeResume();
     void openNewSession(preset);
   },
+  actionPrompt: () => actionPrompt,
   listDirs: () => invoke<string[]>("list_project_dirs", { machine: "" }),
   cards: cardDeps(workGuard, (at) => {
     workPointer = at;
@@ -443,9 +444,14 @@ export function applyDebugMode(on: boolean): void {
 
 export const isDebugMode = (): boolean => debugMode;
 
+/** My Work's Start prompt from Settings; "" for the built-in one. */
+let actionPrompt = "";
+
+/** The settings the page acts on itself: debug mode and the Start prompt. */
 async function loadDebugMode(): Promise<void> {
   try {
-    const cfg = await invoke<{ debugMode?: boolean }>("get_config");
+    const cfg = await invoke<{ debugMode?: boolean; actionPrompt?: string }>("get_config");
+    actionPrompt = cfg.actionPrompt ?? "";
     applyDebugMode(cfg.debugMode === true);
   } catch {
     /* no config yet: the Debug tab stays as the page has it */

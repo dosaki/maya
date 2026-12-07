@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
-import { TICK_HINT } from "./mywork-model";
+import { actionPrompt, TICK_HINT } from "./mywork-model";
 import { HOLD_MS, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { NewSessionPreset } from "./newsession";
 import { candidateOf } from "./session-fit";
@@ -367,7 +367,15 @@ describe("renderMyWork", () => {
     renderMyWork(root, view({ actions: [a] }), [], NOW, d);
     row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
     expect(d.startFor).toHaveBeenCalledTimes(1);
-    expect(d.startFor).toHaveBeenCalledWith({ prompt: "Rotate the token\n\nhttps://x/1", machine: "Laptop", path: "/d/maya", sendTo: { sessions: [], picked: null, newLabel: "New session" } });
+    // A prompt for an agent to do the item, not the item's own words.
+    expect(d.startFor).toHaveBeenCalledWith({ prompt: actionPrompt(a, ""), machine: "Laptop", path: "/d/maya", sendTo: { sessions: [], picked: null, newLabel: "New session" } });
+  });
+
+  it("Start uses the Start prompt from Settings", () => {
+    const d = { ...deps(), actionPrompt: () => "/fix {title} ({link})" };
+    renderMyWork(root, view({ actions: [item("a", { title: "Rotate the token", link: "https://x/1" })] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label='Start a session for this']")!.click();
+    expect(d.startFor).toHaveBeenCalledWith(expect.objectContaining({ prompt: "/fix Rotate the token (https://x/1)" }));
   });
 
   it("done items and other rows have no Start", () => {
@@ -484,7 +492,7 @@ describe("My Work's buttons offer the running session that fits", () => {
     renderMyWork(root, view({ actions: [a] }), [card("s2", { cwd: "/elsewhere" }), card("s1", { cwd: "/w" })], NOW, d);
     start("action:a");
     const p = presetOf(d);
-    expect(p.prompt).toBe("Rotate the token");
+    expect(p.prompt).toBe(actionPrompt(a, ""));
     expect(p.machine).toBe("mac");
     expect(p.path).toBe("/w");
     expect(p.sendTo?.picked).toBe("s1");
