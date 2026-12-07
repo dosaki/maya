@@ -9,6 +9,7 @@ pub mod identity;
 pub mod secure;
 pub mod live;
 pub mod group;
+pub mod relay_proto;
 
 use crate::config::{Config, NetworkConfig, NetworkRole, PairedAssistant};
 use serde::Serialize;

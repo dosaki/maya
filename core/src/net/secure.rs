@@ -368,6 +368,47 @@ pub fn accept<S: Read + Write>(ws: &mut WebSocket<S>, me: &Keypair, deadline: In
     }
 }
 
+/// The Noise pattern of a Maya's proof of its key to a relay: `XN`, so the
+/// Maya's static key travels sealed and the relay needs none of its own.
+const PROOF_PATTERN: &str = "Noise_XN_25519_ChaChaPoly_SHA256";
+/// What the proof's prologue starts with; the account name follows, so a
+/// proof made for one account does not hold for another.
+const PROOF_PROLOGUE: &[u8] = b"maya relay 1\n";
+
+fn proof_prologue(account: &str) -> Vec<u8> {
+    let mut p = PROOF_PROLOGUE.to_vec();
+    p.extend_from_slice(account.as_bytes());
+    p
+}
+
+/// A Maya's proof to a relay that it holds the private half of `me`, for
+/// `account`: three `XN` messages, each one binary frame.
+pub fn prove_key<S: Read + Write>(ws: &mut WebSocket<S>, me: &Keypair, account: &str, deadline: Instant, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
+    let params = PROOF_PATTERN.parse().map_err(|_| Fail::Malformed)?;
+    let prologue = proof_prologue(account);
+    let mut hs = Builder::new(params)
+        .local_private_key(me.private())
+        .and_then(|b| b.prologue(&prologue))
+        .and_then(|b| b.build_initiator())
+        .map_err(|_| Fail::Malformed)?;
+    send_frame(ws, message(&mut hs)?)?;
+    absorb(&mut hs, &read_frame(ws, deadline, stopped)?)?;
+    send_frame(ws, message(&mut hs)?)
+}
+
+/// The relay's side of `prove_key`: the key the Maya proved to hold, for
+/// `account`. The relay has no static key, so the responder is built
+/// without one and `XN` needs none.
+pub fn check_key<S: Read + Write>(ws: &mut WebSocket<S>, account: &str, deadline: Instant, stopped: &dyn Fn() -> bool) -> Result<[u8; KEY_LEN], Fail> {
+    let params = PROOF_PATTERN.parse().map_err(|_| Fail::Malformed)?;
+    let prologue = proof_prologue(account);
+    let mut hs = Builder::new(params).prologue(&prologue).and_then(|b| b.build_responder()).map_err(|_| Fail::Malformed)?;
+    absorb(&mut hs, &read_frame(ws, deadline, stopped)?)?;
+    send_frame(ws, message(&mut hs)?)?;
+    absorb(&mut hs, &read_frame(ws, deadline, stopped)?)?;
+    finish(hs).map(|(_, key)| key)
+}
+
 #[cfg(test)]
 pub(crate) fn transport_pair() -> (TransportState, TransportState) {
     let (a, m) = (Keypair::generate(), Keypair::generate());
@@ -670,5 +711,37 @@ mod handshake_tests {
         let (mut j, mut m) = ws_pair();
         j.send(Message::binary(vec![9, 1, 2, 3])).unwrap();
         assert_eq!(accept(&mut m, &Keypair::generate(), soon(), &|| false, &mut || panic!("no code for an unknown mode")).unwrap_err(), Fail::Malformed);
+    }
+
+    #[test]
+    fn the_relay_learns_the_key_the_maya_proves() {
+        let (mut j, mut r) = ws_pair();
+        let me = Keypair::generate();
+        let t = std::thread::spawn(move || {
+            let out = check_key(&mut r, "acct", soon(), &|| false);
+            (r, out)
+        });
+        prove_key(&mut j, &me, "acct", soon(), &|| false).unwrap();
+        assert_eq!(t.join().unwrap().1.unwrap(), me.public);
+    }
+
+    #[test]
+    fn a_proof_for_another_account_fails() {
+        let (mut j, mut r) = ws_pair();
+        let t = std::thread::spawn(move || {
+            let out = check_key(&mut r, "b", Instant::now() + Duration::from_millis(500), &|| false);
+            (r, out)
+        });
+        // The relay's reply already fails to open on the Maya's side (the
+        // accounts differ in the prologue), so it never sends its third message.
+        assert_eq!(prove_key(&mut j, &Keypair::generate(), "a", soon(), &|| false).unwrap_err(), Fail::Crypto);
+        assert!(t.join().unwrap().1.is_err(), "the relay learns no key");
+    }
+
+    #[test]
+    fn a_proof_nobody_answers_times_out() {
+        let (mut j, _r) = ws_pair();
+        let out = prove_key(&mut j, &Keypair::generate(), "a", Instant::now() + Duration::from_millis(300), &|| false);
+        assert!(matches!(out, Err(Fail::Io(_))), "{out:?}");
     }
 }
