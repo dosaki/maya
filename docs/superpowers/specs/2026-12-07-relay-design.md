@@ -49,9 +49,11 @@ the main through the relay or use the relay at all.
 
 ## Anti-goals
 
-- **The relay never sees inside a connection.** It copies sealed frames;
-  it holds public keys and password hashes only. No Maya secret, and no
-  account password, is kept on any Maya.
+- **The relay never sees inside a connection.** It copies sealed frames.
+  It holds each account's password hash and the group copy's public keys,
+  with each member's name, hostname, last LAN address and last-seen time;
+  it sees the account password once, at Join, and never stores it. No
+  Maya secret, and no account password, is kept on any Maya.
 - **No shared secret on devices.** Devices get into the relay by proving
   their own key, never by a password copied to each of them.
 - **A stranger gets nowhere.** Without a key in an account's group, a
@@ -95,7 +97,9 @@ Where to run it:
 
 **On the relay.** An account has a name, an argon2 password hash and the
 account's copy of the group: `GroupCopy` (version, members' public keys
-and labels, tombstones) from `core/src/net/group.rs`. No Maya secret.
+with each member's name, hostname, last LAN address and last-seen time,
+tombstones) from `core/src/net/group.rs`. No Maya secret. The relay sees
+the account password once, in the `login` of a Join, and never stores it.
 
 The operator manages accounts on the server:
 
@@ -111,7 +115,7 @@ address (`relay.example.com`), account, password, **Join**. The main:
 
 1. opens TLS to the relay;
 2. sends `login` with the account and password;
-3. proves its key with a Noise XX handshake against the relay (the relay
+3. proves its key with a Noise XN handshake against the relay (the relay
    learns the main's static key; TLS authenticates the relay);
 4. sends its group copy. A Maya's copy leaves itself out
    (`NetworkConfig.assistants` is every member but itself), so the relay
@@ -123,13 +127,15 @@ Joining again (a new login after a reset) works the same way.
 
 **Keeping it in step.** Every later connection proves a key the same way
 and states its group version. The relay lets it in only if the key is a
-live member of the account's group (not a tombstone). A member may then
-send `group` with a newer version. The relay applies the rules every Maya
-applies: a newer copy from the Maya holding the control socket (the main)
-replaces its copy, and a copy from any other member contributes its
-removals only (`group::merge_copy`). So a device removed on any Maya is
-shut out once any member connects with the newer copy, and no member but
-the main can add one.
+live member of the account's group (not a tombstone). The main sends
+`group` on its control socket whenever its version differs from the
+relay's; devices do not send it. The relay applies the rules every Maya
+applies: a copy from the Maya holding the control socket (the main)
+replaces its copy, and a copy from any other member would contribute its
+removals only (`group::merge_copy`). A device removed on any Maya reaches
+the main through the group sync, and the relay through the main: it is
+shut out once the main sends the newer copy, and no member but the main
+can add one.
 
 **Telling the devices.** `NetworkConfig` gains `relay: Option<RelayInfo
 { address, account }>`, and the group sync carries it (a new field on
@@ -205,7 +211,7 @@ Caddy faces the internet.
 |---|---|---|
 | Maya | `login {account, password}` | Join only |
 | Maya | `hello {account, version}` | Every other connection |
-| both | Noise XX messages (binary) | Prove the Maya's key |
+| both | Noise XN messages (binary) | Prove the Maya's key |
 | Maya | `group {copy}` | A newer group copy |
 | main | `reachable` | This socket is the control socket |
 | device | `connect {key}` | Join me to the Maya with this key |

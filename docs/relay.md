@@ -14,9 +14,11 @@ What the relay can and cannot do:
 
 - It **cannot read anything**. Your Mayas encrypt every message between
   themselves (Noise, end to end); the relay only copies sealed bytes. It
-  knows which public keys belong to your group, and your account's
-  password hash. It holds no key, no session text and no password of any
-  Maya.
+  keeps your account's password hash and a copy of your group: each
+  Maya's public key, name, hostname, last address on your home network
+  and when it was last seen. It sees your account's password once, when
+  your main joins, and does not keep it. It holds no private key, no
+  session text and no password of any Maya.
 - It **can drop or delay** traffic, or go down. Then your devices work on
   the home network as before and do not reach the main from away.
 
