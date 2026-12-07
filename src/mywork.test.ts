@@ -104,13 +104,15 @@ describe("renderMyWork", () => {
     const v = view({ actions: [item("a"), item("b"), item("d", { closed: { how: "done", by: { kind: "you" }, at: NOW - H } })], prs: [pr(1)] });
     const board = [asking("s1"), card("s2", { state: "awaiting", stateSince: NOW - 10 * H }), card("s3", { state: "completed" }), card("s4"), card("w1", { state: "working", stateSince: NOW - 2 * H }), card("w2", { state: "working", stateSince: NOW - H })];
     renderMyWork(root, v, board, NOW, deps());
+    // All four of the board's columns, in its order; styles.css shows the chosen pair, or all four on a wide window.
     const cols = [...root.querySelectorAll<HTMLElement>(".mywork .column")];
-    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Working", "Awaiting decision"]);
-    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "2", "2"]);
-    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--working", "column column--awaiting"]);
+    expect(cols.map((c) => c.querySelector(".column__title")?.textContent)).toEqual(["To do", "Idle", "Working", "Awaiting decision", "Completed"]);
+    expect(cols.map((c) => c.querySelector(".column__count")?.textContent)).toEqual(["3", "1", "2", "2", "1"]);
+    expect(cols.map((c) => c.className)).toEqual(["column column--todo", "column column--idle", "column column--working", "column column--awaiting", "column column--completed"]);
+    expect(root.querySelector<HTMLElement>(".mywork__pair")!.dataset.pair).toBe("active");
     // The board's own order: the most recent state change first.
-    expect([...cols[1].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w2", "w1"]);
-    expect([...cols[2].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
+    expect([...cols[2].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["w2", "w1"]);
+    expect([...cols[3].querySelectorAll<HTMLElement>(".card")].map((c) => c.dataset.sessionId)).toEqual(["s1", "s2"]);
     expect(root.querySelectorAll(".todo__row").length).toBe(4);
     expect(row("action:d").classList.contains("todo__row--done")).toBe(true);
     const tabs = [...root.querySelectorAll<HTMLButtonElement>(".mywork__tab")];
@@ -120,36 +122,35 @@ describe("renderMyWork", () => {
     expect(tabs.map((t) => t.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
   });
 
-  it("the Idle · Completed tab shows Idle and Completed, and stays through a repaint", () => {
+  it("the Idle · Completed tab picks Idle and Completed, and stays through a repaint", () => {
     const v = view({});
     const board = [card("i1"), card("c1", { state: "completed" }), card("w1", { state: "working" })];
     const d = deps();
     renderMyWork(root, v, board, NOW, d);
     const tabNode = root.querySelector<HTMLElement>(".mywork__tabs");
+    const pair = () => root.querySelector<HTMLElement>(".mywork__pair")!.dataset.pair;
     root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=rest]")!.click();
-    const titles = () => [...root.querySelectorAll<HTMLElement>(".mywork .column")].map((c) => c.querySelector(".column__title")?.textContent);
-    expect(titles()).toEqual(["To do", "Idle", "Completed"]);
+    expect(pair()).toBe("rest");
     expect([...root.querySelectorAll<HTMLElement>(".column--idle .card")].map((c) => c.dataset.sessionId)).toEqual(["i1"]);
     expect([...root.querySelectorAll(".mywork__tab")].map((t) => t.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
     renderMyWork(root, v, board, NOW + 1000, d);
-    expect(titles()).toEqual(["To do", "Idle", "Completed"]);
+    expect(pair()).toBe("rest");
     // A repaint patches the tabs in place.
     expect(root.querySelector(".mywork__tabs")).toBe(tabNode);
     root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=active]")!.click();
-    expect(titles()).toEqual(["To do", "Working", "Awaiting decision"]);
+    expect(pair()).toBe("active");
   });
 
-  it("switching tabs never reuses the other tab's columns, so their scroll is not carried over", () => {
+  it("switching tabs keeps every column's own node, so each keeps its own scroll", () => {
     const board = [card("i1"), card("w1", { state: "working" })];
     const d = deps();
     renderMyWork(root, view({}), board, NOW, d);
-    const working = root.querySelector(".column--working");
+    const before = [...root.querySelectorAll(".mywork__cols .column")];
     root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=rest]")!.click();
-    const idle = root.querySelector(".column--idle")!;
-    expect([...root.querySelectorAll(".mywork__cols .column")]).not.toContain(working);
-    // A repaint keeps the shown columns' own nodes.
+    expect([...root.querySelectorAll(".mywork__cols .column")]).toEqual(before);
     renderMyWork(root, view({}), board, NOW + 1000, d);
-    expect(root.querySelector(".column--idle")).toBe(idle);
+    root.querySelector<HTMLButtonElement>(".mywork__tab[data-pair=active]")!.click();
+    expect([...root.querySelectorAll(".mywork__cols .column")]).toEqual(before);
   });
 
   it("the phone shows the Working column when picked", () => {
@@ -698,6 +699,47 @@ describe("the To do list holds still under the pointer", () => {
     pointer("pointerleave");
     vi.advanceTimersByTime(HOLD_MS);
     expect(order()).toEqual(["action:d", "action:a", "action:b", "action:c"]);
+  });
+
+  // The add box is in the list, so typing there holds it: the item you add
+  // must still show at once, where it belongs, not under the done rows.
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+  const addVia = async (title: string) => {
+    const input = root.querySelector<HTMLInputElement>(".todo__input")!;
+    input.value = title;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await settle();
+  };
+
+  it("an item you add while held goes to its place at once, the list arriving after the add returns", async () => {
+    const d = deps();
+    const fresh = item("d", { title: "Mine", createdAt: NOW });
+    d.invoke.mockResolvedValue(fresh);
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    pointer("pointerenter");
+    await addVia("Mine");
+    renderMyWork(root, view({ actions: [fresh, a, bDone, c] }), [], NOW, d);
+    expect(order()).toEqual(["action:d", "action:a", "action:c", "action:b"]);
+    // The rest stay held: a tick still keeps its place.
+    renderMyWork(root, view({ actions: [fresh, { ...a, closed: bDone.closed }, bDone, c] }), [], NOW, d);
+    expect(order()).toEqual(["action:d", "action:a", "action:c", "action:b"]);
+  });
+
+  it("an item you add while held goes to its place at once, the list arriving before the add returns", async () => {
+    const d = deps();
+    const fresh = item("d", { title: "Mine", createdAt: NOW });
+    const v = view({ actions: [fresh, a, bDone, c] });
+    d.invoke.mockImplementation(async () => {
+      // The backend tells the page ("work") before the command answers.
+      renderMyWork(root, v, [], NOW, d);
+      return fresh;
+    });
+    renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d);
+    pointer("pointerenter");
+    await addVia("Mine");
+    expect(order()).toEqual(["action:d", "action:a", "action:c", "action:b"]);
   });
 
   it("with no pointer over the list, nothing is held", () => {
