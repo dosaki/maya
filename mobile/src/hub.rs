@@ -1089,6 +1089,9 @@ impl HubClientNotify {
 
 impl ClientNotify for HubClientNotify {
     fn paired(&self, _: &str) {}
+    fn via_relay(&self, yes: bool) {
+        self.set(|l| l.via_relay = yes);
+    }
     fn connected(&self, main_name: &str) {
         // The new connection's main says again whether it keeps My Work,
         // and its first list is what already waits.
@@ -1098,7 +1101,8 @@ impl ClientNotify for HubClientNotify {
             w.seen = None;
         }
         let name = main_name.to_string();
-        self.set(|l| *l = AssistantLink { connected: true, main_name: Some(name), error: None, retrying: false, mirror: None, voice: false, chat: false, wake_word: None });
+        // `via_relay` was told just before this and stays.
+        self.set(|l| *l = AssistantLink { connected: true, main_name: Some(name), error: None, retrying: false, mirror: None, voice: false, chat: false, wake_word: None, via_relay: l.via_relay });
         self.refresh();
     }
     fn disconnected(&self, error: &str) {
@@ -1111,6 +1115,7 @@ impl ClientNotify for HubClientNotify {
         let retrying = error != NOT_PAIRED && error != REMOVED;
         self.set(|l| {
             l.connected = false;
+            l.via_relay = false;
             l.error = Some(error.to_string());
             l.retrying = retrying;
         });
@@ -1146,6 +1151,7 @@ impl ClientNotify for HubClientNotify {
         }
         self.set(|l| {
             l.connected = false;
+            l.via_relay = false;
             l.error = Some(REMOVED.into());
             l.retrying = false;
             l.mirror = None;

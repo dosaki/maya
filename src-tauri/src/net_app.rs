@@ -154,9 +154,13 @@ impl TauriClientNotify {
 
 impl ClientNotify for TauriClientNotify {
     fn paired(&self, _: &str) {}
+    fn via_relay(&self, yes: bool) {
+        self.set(|l| l.via_relay = yes);
+    }
     fn connected(&self, main_name: &str) {
         let name = main_name.to_string();
-        self.set(|l| *l = AssistantLink { connected: true, main_name: Some(name), error: None, retrying: false, mirror: None, voice: false, chat: false, wake_word: None });
+        // `via_relay` was told just before this and stays.
+        self.set(|l| *l = AssistantLink { connected: true, main_name: Some(name), error: None, retrying: false, mirror: None, voice: false, chat: false, wake_word: None, via_relay: l.via_relay });
         // The read-only Chat names the main that is awake.
         crate::brain_app::emit_status(&self.app);
     }
@@ -170,6 +174,7 @@ impl ClientNotify for TauriClientNotify {
         let retrying = error != NOT_PAIRED && error != REMOVED && !error.starts_with(KEY_STORE);
         self.set(|l| {
             l.connected = false;
+            l.via_relay = false;
             l.error = Some(error.to_string());
             l.retrying = retrying;
         });
@@ -178,6 +183,7 @@ impl ClientNotify for TauriClientNotify {
         log::line("network", "removed by the main Maya");
         self.set(|l| {
             l.connected = false;
+            l.via_relay = false;
             l.error = Some(REMOVED.into());
             l.retrying = false;
         });

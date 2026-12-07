@@ -33,6 +33,12 @@ impl CliNotify {
 impl ClientNotify for CliNotify {
     fn paired(&self, _main_key: &str) {}
 
+    fn via_relay(&self, yes: bool) {
+        if yes {
+            log::line("cli", "via relay");
+        }
+    }
+
     fn connected(&self, main_name: &str) {
         self.write(true, Some(main_name), None);
     }

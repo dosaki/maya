@@ -156,6 +156,8 @@ pub struct AssistantLink {
     /// The word the main listens for, from its last board; `None` before
     /// one, or from an older main.
     pub wake_word: Option<String>,
+    /// The connection runs through the relay, not the LAN.
+    pub via_relay: bool,
 }
 
 /// Whether the main shares its board with this Maya.

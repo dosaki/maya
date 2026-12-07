@@ -133,6 +133,19 @@ fn failure(address: &str, e: tungstenite::Error) -> String {
     }
 }
 
+/// What a device calls a main it knows no name for.
+pub const THE_MAIN: &str = "The main Maya";
+
+/// What a device reads when the relay holds no connection from its main.
+pub fn not_connected(main: &str) -> String {
+    format!("{main} isn't connected to the relay right now.")
+}
+
+/// `e`, a `connect_to` error, with the main named when it says the main is not on the relay.
+pub fn name_the_main(e: String, main: &str) -> String {
+    if e == not_connected(THE_MAIN) { not_connected(main) } else { e }
+}
+
 /// What the user reads for a relay's `refused` reason.
 pub fn refusal_message(reason: &str) -> String {
     match reason {
@@ -143,6 +156,7 @@ pub fn refusal_message(reason: &str) -> String {
         "update maya" => UPDATE_MAYA.into(),
         "update the relay" => UPDATE_RELAY.into(),
         "timed out" => TIMED_OUT.into(),
+        "not reachable" => not_connected(THE_MAIN),
         other => format!("The relay refused: {}", other.chars().filter(|c| !c.is_control()).take(80).collect::<String>()),
     }
 }
@@ -346,7 +360,9 @@ mod tests {
         assert_eq!(read("update maya"), "Update Maya");
         assert_eq!(read("update the relay"), "Update the relay");
         assert_eq!(read("timed out"), TIMED_OUT);
-        assert_eq!(read("not reachable"), "The relay refused: not reachable");
+        assert_eq!(read("not reachable"), "The main Maya isn't connected to the relay right now.");
+        assert_eq!(name_the_main(read("not reachable"), "Mac"), "Mac isn't connected to the relay right now.");
+        assert_eq!(name_the_main(read("locked"), "Mac"), read("locked"));
         assert_eq!(read("odd\n\u{1b}[31m"), "The relay refused: odd[31m", "control characters are dropped");
         assert_eq!(version_message(RELAY_VERSION + 1), "Update Maya");
         assert_eq!(version_message(RELAY_VERSION - 1), "Update the relay");

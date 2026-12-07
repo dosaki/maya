@@ -36,9 +36,40 @@ fn join_then_a_device_reaches_the_main_through_the_relay() {
     let phone = Keypair::generate();
     let (r, main) = joined(Limits::default(), &phone);
     wait_until("the relay holds the group with the relay set", || r.stored().group(ACCOUNT).is_some_and(|g| g.relay.as_ref() == Some(&r.info)));
-    let d = device(&r.info, &phone, &main.key).unwrap();
+    // The client falls back to the relay by itself: its LAN address is dead.
+    let d = dial(&phone, device_config(&main.key, &r.info));
     assert_eq!(d.welcomed_by(), "Mac");
+    assert_eq!(*d.notes.via.lock().unwrap(), vec![true]);
     wait_until("the main shows the device connected", || main.handle.status().assistants.iter().any(|a| a.connected));
+}
+
+#[test]
+fn a_reconnect_prefers_the_lan_when_it_answers() {
+    let phone = Keypair::generate();
+    let (r, main) = joined(Limits::default(), &phone);
+    let mut config = device_config(&main.key, &r.info);
+    config.main_port = main.handle.port();
+    let d = dial(&phone, config);
+    assert_eq!(d.welcomed_by(), "Mac");
+    assert_eq!(*d.notes.via.lock().unwrap(), vec![false], "the LAN answered, so the relay was not used");
+    // The same device with the LAN port closed goes through the relay.
+    let d = dial(&phone, device_config(&main.key, &r.info));
+    assert_eq!(d.welcomed_by(), "Mac");
+    assert_eq!(*d.notes.via.lock().unwrap(), vec![true]);
+}
+
+#[test]
+fn the_device_says_the_main_is_not_on_the_relay() {
+    let r = relay(Limits::default());
+    let (main_kp, phone) = (Keypair::generate(), Keypair::generate());
+    join(&r, &main_kp, vec![member(&phone, "phone")], 1);
+    // The main is in the group, named, but holds no connection to the relay.
+    let mut config = device_config(&main_kp, &r.info);
+    config.assistants = vec![member(&main_kp, "Mac")];
+    let e = dial(&phone, config).ended().expect_err("not reachable");
+    assert_eq!(e, "Mac isn't connected to the relay right now.");
+    let e = dial(&phone, device_config(&main_kp, &r.info)).ended().expect_err("not reachable");
+    assert_eq!(e, "The main Maya isn't connected to the relay right now.", "a main the group does not name");
 }
 
 #[test]

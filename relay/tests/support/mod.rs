@@ -296,11 +296,16 @@ impl Executor for NoWork {
 #[derive(Default)]
 pub struct DeviceNotes {
     pub connected: Mutex<Vec<String>>,
+    /// What `via_relay` said before each `connected`.
+    pub via: Mutex<Vec<bool>>,
     pub errors: Mutex<Vec<String>>,
 }
 
 impl ClientNotify for DeviceNotes {
     fn paired(&self, _: &str) {}
+    fn via_relay(&self, yes: bool) {
+        self.via.lock().unwrap().push(yes);
+    }
     fn connected(&self, main_name: &str) {
         self.connected.lock().unwrap().push(main_name.into());
     }
@@ -354,6 +359,16 @@ pub fn device(info: &RelayInfo, me: &Keypair, main: &Keypair) -> Result<Device, 
     let (n, s, k) = (notes.clone(), stop.clone(), me.clone());
     let run = std::thread::spawn(move || client::run_once_over(ws, &config, &k, Arc::new(NoWork), n, &s));
     Ok(Device { notes, stop, run: Some(run) })
+}
+
+/// A device that dials like the app: `client::run_once` with `config`
+/// (the LAN first, then the relay), as `me`.
+pub fn dial(me: &Keypair, config: NetworkConfig) -> Device {
+    let notes = Arc::new(DeviceNotes::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let (n, s, k) = (notes.clone(), stop.clone(), me.clone());
+    let run = std::thread::spawn(move || client::run_once(&config, &k, Arc::new(NoWork), n, &s, None));
+    Device { notes, stop, run: Some(run) }
 }
 
 /// The relay's account holds a group with `members` (the joiner is added),
