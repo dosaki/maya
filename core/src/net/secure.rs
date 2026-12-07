@@ -229,6 +229,11 @@ pub fn refuse<S: Read + Write>(ws: &mut WebSocket<S>, reason: &str) {
 
 /// The next binary frame by `deadline`; a text frame is a protocol 1 peer.
 fn read_frame<S: Read + Write>(ws: &mut WebSocket<S>, deadline: Instant, stopped: &dyn Fn() -> bool) -> Result<Vec<u8>, Fail> {
+    read_frame_or(ws, deadline, stopped, |_| Fail::OldPeer)
+}
+
+/// The next binary frame by `deadline`; a text frame ends it with `text`'s failure.
+fn read_frame_or<S: Read + Write>(ws: &mut WebSocket<S>, deadline: Instant, stopped: &dyn Fn() -> bool, text: fn(String) -> Fail) -> Result<Vec<u8>, Fail> {
     loop {
         if stopped() {
             return Err(Fail::Io("stopped".into()));
@@ -239,7 +244,7 @@ fn read_frame<S: Read + Write>(ws: &mut WebSocket<S>, deadline: Instant, stopped
         }
         match ws.read() {
             Ok(Message::Binary(b)) => return Ok(b.to_vec()),
-            Ok(Message::Text(_)) => return Err(Fail::OldPeer),
+            Ok(Message::Text(t)) => return Err(text(t.to_string())),
             Ok(Message::Close(_)) => return Err(Fail::Io("closed".into())),
             Ok(_) => {}
             Err(e) if is_timeout(&e) => {}
@@ -382,7 +387,9 @@ fn proof_prologue(account: &str) -> Vec<u8> {
 }
 
 /// A Maya's proof to a relay that it holds the private half of `me`, for
-/// `account`: three `XN` messages, each one binary frame.
+/// `account`: three `XN` messages, each one binary frame. A text frame
+/// meanwhile is the relay's refusal: `Refused` with the frame's raw text,
+/// for the caller to decode.
 pub fn prove_key<S: Read + Write>(ws: &mut WebSocket<S>, me: &Keypair, account: &str, deadline: Instant, stopped: &dyn Fn() -> bool) -> Result<(), Fail> {
     let params = PROOF_PATTERN.parse().map_err(|_| Fail::Malformed)?;
     let prologue = proof_prologue(account);
@@ -392,7 +399,7 @@ pub fn prove_key<S: Read + Write>(ws: &mut WebSocket<S>, me: &Keypair, account: 
         .and_then(|b| b.build_initiator())
         .map_err(|_| Fail::Malformed)?;
     send_frame(ws, message(&mut hs)?)?;
-    absorb(&mut hs, &read_frame(ws, deadline, stopped)?)?;
+    absorb(&mut hs, &read_frame_or(ws, deadline, stopped, Fail::Refused)?)?;
     send_frame(ws, message(&mut hs)?)
 }
 
@@ -736,6 +743,19 @@ mod handshake_tests {
         // accounts differ in the prologue), so it never sends its third message.
         assert_eq!(prove_key(&mut j, &Keypair::generate(), "a", soon(), &|| false).unwrap_err(), Fail::Crypto);
         assert!(t.join().unwrap().1.is_err(), "the relay learns no key");
+    }
+
+    #[test]
+    fn a_text_frame_during_a_proof_is_a_refusal_with_its_text() {
+        let (mut j, mut r) = ws_pair();
+        let t = std::thread::spawn(move || {
+            let _ = r.read();
+            r.send(Message::text(r#"{"relay":1,"t":"refused","reason":"update maya"}"#)).unwrap();
+            r
+        });
+        let out = prove_key(&mut j, &Keypair::generate(), "a", soon(), &|| false);
+        assert_eq!(out, Err(Fail::Refused(r#"{"relay":1,"t":"refused","reason":"update maya"}"#.into())));
+        drop(t.join());
     }
 
     #[test]

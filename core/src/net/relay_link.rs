@@ -1,16 +1,36 @@
 //! Maya's link to a relay: the TLS WebSocket (this part), and the relay
 //! client built on it.
+use super::client::TIMED_OUT;
+use super::group::GroupCopy;
+use super::identity::Keypair;
 use super::protocol::PRE_AUTH_FRAME;
-use super::relay_proto::relay_url;
+use super::relay_proto::{decode, encode, relay_url, Decoded, RelayInfo, RelayMsg, RELAY_VERSION};
+use super::secure::{self, Fail};
 use super::{tcp_of, Stream};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::WebSocketConfig;
-use tungstenite::{Connector, HandshakeError, WebSocket};
+use tungstenite::{Connector, HandshakeError, Message, WebSocket};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a join may take: the relay checks the password with Argon2.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a forget may take.
+const FORGET_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The relay refused the password or the account name.
+pub const LOGIN_REFUSED: &str = "The relay refused the login.";
+/// The relay locked the account after wrong passwords.
+pub const LOCKED: &str = "Too many wrong passwords; try again in 15 minutes.";
+/// This Maya's key is not a live member of the relay's group.
+pub const NOT_IN_RELAY_GROUP: &str = "This device isn't in the relay's group.";
+pub const TOO_MANY_SOCKETS: &str = "The relay has too many connections for this account.";
+/// The relay speaks a newer relay protocol.
+pub const UPDATE_MAYA: &str = "Update Maya";
+/// The relay speaks an older relay protocol.
+pub const UPDATE_RELAY: &str = "Update the relay";
 /// The read timeout of an open link, the LAN client's tick.
 const READ_TICK: Duration = Duration::from_millis(100);
 
@@ -113,6 +133,165 @@ fn failure(address: &str, e: tungstenite::Error) -> String {
     }
 }
 
+/// What the user reads for a relay's `refused` reason.
+pub fn refusal_message(reason: &str) -> String {
+    match reason {
+        "wrong login" => LOGIN_REFUSED.into(),
+        "locked" => LOCKED.into(),
+        "not a member" => NOT_IN_RELAY_GROUP.into(),
+        "too many sockets" => TOO_MANY_SOCKETS.into(),
+        "update maya" => UPDATE_MAYA.into(),
+        "update the relay" => UPDATE_RELAY.into(),
+        "timed out" => TIMED_OUT.into(),
+        other => format!("The relay refused: {}", other.chars().filter(|c| !c.is_control()).take(80).collect::<String>()),
+    }
+}
+
+/// What the user reads for a relay message of relay protocol `v`.
+pub fn version_message(v: u32) -> String {
+    if v > RELAY_VERSION { UPDATE_MAYA.into() } else { UPDATE_RELAY.into() }
+}
+
+fn not_a_relay(address: &str) -> String {
+    format!("{address} did not answer as a relay.")
+}
+
+fn say(ws: &mut WebSocket<Stream>, msg: &RelayMsg, address: &str) -> Result<(), String> {
+    ws.send(Message::text(encode(msg))).map_err(|_| format!("Can't reach {address}"))
+}
+
+/// The relay's next message by `deadline`, its `Ping`s skipped.
+fn read_msg(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, address: &str) -> Result<RelayMsg, String> {
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err("stopped".into());
+        }
+        if Instant::now() > deadline {
+            return Err(TIMED_OUT.into());
+        }
+        match ws.read() {
+            Ok(Message::Text(t)) => match decode(&t) {
+                Ok(RelayMsg::Ping) => {}
+                Ok(m) => return Ok(m),
+                Err(Decoded::OtherVersion(v)) => return Err(version_message(v)),
+                Err(Decoded::Malformed) => return Err(not_a_relay(address)),
+            },
+            Ok(Message::Binary(_)) => return Err(not_a_relay(address)),
+            Ok(Message::Close(_)) => return Err(format!("{address} closed the connection.")),
+            Ok(_) => {}
+            Err(e) if secure::is_timeout(&e) => {}
+            Err(_) => return Err(format!("Can't reach {address}")),
+        }
+    }
+}
+
+/// The relay's answer to a request: `Ok`'s version, or its refusal as the user reads it.
+fn answer(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, address: &str) -> Result<u64, String> {
+    match read_msg(ws, deadline, stop, address)? {
+        RelayMsg::Ok { version } => Ok(version),
+        RelayMsg::Refused { reason } => Err(refusal_message(&reason)),
+        _ => Err(not_a_relay(address)),
+    }
+}
+
+/// Proves `me` to the relay for `account`; a refusal the relay sent
+/// meanwhile becomes its message.
+fn prove(ws: &mut WebSocket<Stream>, me: &Keypair, account: &str, deadline: Instant, stop: &AtomicBool, address: &str) -> Result<(), String> {
+    secure::prove_key(ws, me, account, deadline, &|| stop.load(Ordering::Relaxed)).map_err(|f| match f {
+        Fail::Refused(text) => match decode(&text) {
+            Ok(RelayMsg::Refused { reason }) => refusal_message(&reason),
+            Err(Decoded::OtherVersion(v)) => version_message(v),
+            _ => not_a_relay(address),
+        },
+        Fail::Io(e) if e == "stopped" => e,
+        Fail::Io(e) if e == "timed out" => TIMED_OUT.into(),
+        Fail::Io(_) => format!("Can't reach {address}"),
+        Fail::Crypto | Fail::Malformed | Fail::OldPeer => not_a_relay(address),
+    })
+}
+
+/// Says `hello` for `info`'s account with this Maya's group `version`,
+/// proves `me` and waits for the relay to let it in. Returns the version
+/// of the group the relay holds.
+pub fn hello(ws: &mut WebSocket<Stream>, info: &RelayInfo, me: &Keypair, version: u64, deadline: Instant, stop: &AtomicBool) -> Result<u64, String> {
+    say(ws, &RelayMsg::Hello { account: info.account.clone(), version }, &info.address)?;
+    prove(ws, me, &info.account, deadline, stop, &info.address)?;
+    answer(ws, deadline, stop, &info.address)
+}
+
+/// Closes a socket to the relay, giving the relay a moment to agree.
+pub fn close(ws: &mut WebSocket<Stream>) {
+    let _ = ws.close(None);
+    let end = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < end {
+        match ws.read() {
+            Ok(_) => {}
+            Err(e) if secure::is_timeout(&e) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// Runs `f` on a fresh socket to the relay, then closes it.
+fn with_socket<T>(info: &RelayInfo, deadline: Instant, stop: &AtomicBool, f: impl FnOnce(&mut WebSocket<Stream>) -> Result<T, String>) -> Result<T, String> {
+    let mut ws = open(&info.address, deadline, stop)?;
+    let out = f(&mut ws);
+    close(&mut ws);
+    out
+}
+
+/// The join: logs in to `info`'s account with `password`, proves `me` and
+/// hands the relay `wire_group`, which it stores in place of any group it
+/// held (with `me` in it). The password is not kept.
+pub fn join(info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy) -> Result<(), String> {
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + JOIN_TIMEOUT;
+    with_socket(info, deadline, &stop, |ws| {
+        say(ws, &RelayMsg::Login { account: info.account.clone(), password: password.into() }, &info.address)?;
+        prove(ws, me, &info.account, deadline, &stop, &info.address)?;
+        say(ws, &RelayMsg::Group { copy: wire_group.clone() }, &info.address)?;
+        answer(ws, deadline, &stop, &info.address).map(|_| ())
+    })
+}
+
+/// Asks the relay to delete the account's group; the account and its
+/// password stay. `me` must be a member; `version` is its group's.
+pub fn forget(info: &RelayInfo, me: &Keypair, version: u64) -> Result<(), String> {
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + FORGET_TIMEOUT;
+    with_socket(info, deadline, &stop, |ws| {
+        hello(ws, info, me, version, deadline, &stop)?;
+        say(ws, &RelayMsg::Forget, &info.address)?;
+        answer(ws, deadline, &stop, &info.address).map(|_| ())
+    })
+}
+
+/// A device's socket to the main with `main_key` (base64) through the
+/// relay, ready for the protocol 2 handshake. The relay waits up to 10 s
+/// for the main to answer, so `deadline` should leave room for that.
+pub fn connect_to(info: &RelayInfo, me: &Keypair, main_key: &str, version: u64, deadline: Instant, stop: &AtomicBool) -> Result<WebSocket<Stream>, String> {
+    spliced(info, me, version, &RelayMsg::Connect { key: main_key.into() }, deadline, stop)
+}
+
+/// A main's data socket for the relay's incoming connection `id`, ready
+/// for the protocol 2 handshake.
+pub fn accept(info: &RelayInfo, me: &Keypair, id: &str, version: u64, deadline: Instant, stop: &AtomicBool) -> Result<WebSocket<Stream>, String> {
+    spliced(info, me, version, &RelayMsg::Accept { id: id.into() }, deadline, stop)
+}
+
+/// A socket the relay lets in, then splices once it answers `ask` with `ok`.
+fn spliced(info: &RelayInfo, me: &Keypair, version: u64, ask: &RelayMsg, deadline: Instant, stop: &AtomicBool) -> Result<WebSocket<Stream>, String> {
+    let mut ws = open(&info.address, deadline, stop)?;
+    let joined = hello(&mut ws, info, me, version, deadline, stop).and_then(|_| say(&mut ws, ask, &info.address)).and_then(|()| answer(&mut ws, deadline, stop, &info.address));
+    match joined {
+        Ok(_) => Ok(ws),
+        Err(e) => {
+            close(&mut ws);
+            Err(e)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,6 +334,22 @@ mod tests {
 
     fn soon() -> Instant {
         Instant::now() + Duration::from_secs(10)
+    }
+
+    #[test]
+    fn a_refusal_reads_as_the_user_should_see_it() {
+        let read = |r: &str| refusal_message(r);
+        assert_eq!(read("wrong login"), "The relay refused the login.");
+        assert_eq!(read("locked"), "Too many wrong passwords; try again in 15 minutes.");
+        assert_eq!(read("not a member"), "This device isn't in the relay's group.");
+        assert_eq!(read("too many sockets"), "The relay has too many connections for this account.");
+        assert_eq!(read("update maya"), "Update Maya");
+        assert_eq!(read("update the relay"), "Update the relay");
+        assert_eq!(read("timed out"), TIMED_OUT);
+        assert_eq!(read("not reachable"), "The relay refused: not reachable");
+        assert_eq!(read("odd\n\u{1b}[31m"), "The relay refused: odd[31m", "control characters are dropped");
+        assert_eq!(version_message(RELAY_VERSION + 1), "Update Maya");
+        assert_eq!(version_message(RELAY_VERSION - 1), "Update the relay");
     }
 
     #[test]

@@ -611,7 +611,23 @@ fn finish(ws: &mut Ws) {
 /// (`Err`) or `stop` is set (`Ok`). The notifier hears of every failure
 /// except one after a stop.
 pub fn run_once(config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Executor>, notify: Arc<dyn ClientNotify>, stop: &AtomicBool, code: Option<&str>) -> Result<(), String> {
-    match connection(config, identity, &exec, &notify, stop, code) {
+    let out = connection(config, identity, &exec, &notify, stop, code);
+    ended(out, &*notify, stop)
+}
+
+/// `run_once` over `ws`, a WebSocket already open to the main (through the
+/// relay): connects with the pinned main key, never pairs.
+pub fn run_once_over(ws: Ws, config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Executor>, notify: Arc<dyn ClientNotify>, stop: &AtomicBool) -> Result<(), String> {
+    let out = match decode_key(&config.main_key) {
+        Ok(k) => over(ws, config, identity, &exec, &notify, stop, None, Some(k), Instant::now() + SILENCE),
+        Err(_) => Err(NOT_PAIRED.to_string()),
+    };
+    ended(out, &*notify, stop)
+}
+
+/// How a connection ended, told to the notifier: every failure but one after a stop.
+fn ended(out: Result<(), String>, notify: &dyn ClientNotify, stop: &AtomicBool) -> Result<(), String> {
+    match out {
         Ok(()) => Ok(()),
         Err(_) if stopped(stop) => Ok(()),
         Err(e) => {
@@ -631,7 +647,15 @@ fn connection(config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executo
         None => Some(decode_key(&config.main_key).map_err(|_| NOT_PAIRED.to_string())?),
     };
     let deadline = Instant::now() + SILENCE;
-    let mut ws = connect(config, stop, deadline)?;
+    let ws = connect(config, stop, deadline)?;
+    over(ws, config, identity, exec, notify, stop, code, main_key, deadline)
+}
+
+/// One connection over `ws`, open to the main: the handshake by `deadline`
+/// (pairing with `code`, else connecting with `main_key`), then `hello`,
+/// boards and commands until it drops.
+#[allow(clippy::too_many_arguments)]
+fn over(mut ws: Ws, config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, stop: &AtomicBool, code: Option<&str>, main_key: Option<[u8; 32]>, deadline: Instant) -> Result<(), String> {
     let quit = || stopped(stop);
     let shook = match (code, main_key) {
         (Some(code), _) => secure::pair(&mut ws, identity, code, deadline, &quit).map(|(t, k)| (t, Some(k))),
