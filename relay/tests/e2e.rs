@@ -3,13 +3,20 @@
 
 mod support;
 
+use maya_core::net::client;
+use maya_core::net::group::GroupCopy;
 use maya_core::net::identity::Keypair;
 use maya_core::net::relay_link;
+use maya_core::net::relay_proto::{decode, encode, RelayInfo, RelayMsg};
 use maya_core::net::secure::{self, Fail};
 use maya_core::net::RelayState;
 use maya_relay::server::Limits;
+use std::net::TcpListener;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use support::*;
+use tungstenite::Message;
 
 /// A relay, a main joined to it with `device` in its group and the relay
 /// set, its control socket held.
@@ -118,6 +125,9 @@ fn the_main_reports_connected_then_login_invalid_once_the_account_is_removed() {
     let phone = Keypair::generate();
     let (r, main) = joined(Limits::default(), &phone);
     wait_until("the main says it is connected", || main.notes.states().last() == Some(&RelayState::Connected));
+    // The relay has saved the group the main pushed: in this one process
+    // its save and this one would share a temporary file.
+    wait_until("the relay holds the main's group", || r.stored().group(ACCOUNT).is_some_and(|g| g.relay.is_some()));
     let mut accounts = r.stored();
     accounts.remove(ACCOUNT).unwrap();
     accounts.save().unwrap();
@@ -127,4 +137,71 @@ fn the_main_reports_connected_then_login_invalid_once_the_account_is_removed() {
     let last = main.notes.relay.lock().unwrap().last().cloned().unwrap();
     assert_eq!((last.address, last.account), (r.info.address.clone(), ACCOUNT.to_string()));
     assert!(main.handle.status().relay.is_some_and(|s| s.state == RelayState::LoginInvalid));
+}
+
+/// A stand-in relay that lets a main in as reachable, then never says another word.
+fn silent_relay() -> RelayInfo {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy(l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        while let Ok((tcp, _)) = l.accept() {
+            std::thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(tcp) else { return };
+                let Ok(Message::Text(t)) = ws.read() else { return };
+                assert!(matches!(decode(&t), Ok(RelayMsg::Hello { .. })));
+                if secure::check_key(&mut ws, ACCOUNT, Instant::now() + Duration::from_secs(5), &|| false).is_err() {
+                    return;
+                }
+                let _ = ws.send(Message::text(encode(&RelayMsg::Ok { version: 0 })));
+                // Silent from here on: reads what comes, sends nothing, not even pings.
+                while ws.read().is_ok() {}
+            });
+        }
+    });
+    RelayInfo { address: format!("localhost:{port}"), account: ACCOUNT.into() }
+}
+
+#[test]
+fn a_silent_relay_is_noticed() {
+    let main = start_main(main_config("Mac", vec![], 1, Some(silent_relay())), Keypair::generate());
+    main.handle.set_relay_silence_for_tests(Duration::from_millis(300));
+    wait_until("the main says it is connected", || main.notes.states().contains(&RelayState::Connected));
+    let since = Instant::now();
+    wait_until("the main notices the silence", || {
+        let states = main.notes.states();
+        let connected = states.iter().position(|s| *s == RelayState::Connected).unwrap();
+        states[connected..].contains(&RelayState::Unreachable)
+    });
+    assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+}
+
+#[test]
+fn a_member_the_main_pairs_gets_through_a_relay_whose_copy_is_ahead() {
+    let r = relay(Limits::default());
+    let (main_kp, phone, gone, tablet) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+    let members = vec![member(&phone, "phone"), member(&gone, "gone")];
+    join(&r, &main_kp, members.clone(), 1);
+    // The phone's copy removes `gone`: the relay's copy moves to 2, past the main's 1.
+    let stop = AtomicBool::new(false);
+    let soon = Instant::now() + Duration::from_secs(10);
+    let mut ws = relay_link::open(&r.info.address, soon, &stop).unwrap();
+    relay_link::hello(&mut ws, &r.info, &phone, 1, soon, &stop).unwrap();
+    let mut tomb = member(&gone, "gone");
+    tomb.generation = 1;
+    ws.send(Message::text(encode(&RelayMsg::Group { copy: GroupCopy { version: 1, members: vec![], removed: vec![tomb], relay: None } }))).unwrap();
+    wait_until("the relay takes the removal", || !r.has_member(&gone.public_b64()));
+    relay_link::close(&mut ws);
+    assert_eq!(r.stored().group(ACCOUNT).unwrap().version, 2);
+    let main = start_main(main_config("Mac", members, 1, Some(r.info.clone())), main_kp);
+    wait_until("the main is reachable", || r.reachable(&main.key.public_b64()));
+    let (code, _) = main.handle.open_pairing(maya_core::now_ms()).unwrap();
+    client::pair_with(Arc::new(NoWork), Arc::new(tablet.clone()), "127.0.0.1", main.handle.port(), "tablet", &code, vec![]).unwrap();
+    let end = Instant::now() + Duration::from_secs(3);
+    while !r.has_member(&tablet.public_b64()) {
+        assert!(Instant::now() < end, "the relay still refuses the tablet after 3 s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!r.has_member(&gone.public_b64()), "the removal the relay knew stays");
+    let d = device(&r.info, &tablet, &main.key).unwrap();
+    assert_eq!(d.welcomed_by(), "Mac");
 }

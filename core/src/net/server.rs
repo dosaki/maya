@@ -54,7 +54,7 @@ use base64::Engine;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -546,6 +546,9 @@ struct Ctx {
     pre_auth: Mutex<HandshakeSlots>,
     /// The terminals this main hosts, as `Notify::live_terms` gave them at start.
     terms: Option<Arc<dyn LiveTerms>>,
+    /// How long the relay may say nothing before the control socket is
+    /// given up, in ms: `RELAY_SILENCE`, shorter in tests.
+    relay_silence_ms: AtomicU64,
 }
 
 /// Where a connection comes from: a peer on the LAN, or a device the relay
@@ -714,6 +717,13 @@ impl ServerHandle {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Gives up the relay's control socket after `silence` without a word,
+    /// instead of `RELAY_SILENCE`.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_relay_silence_for_tests(&self, silence: Duration) {
+        self.ctx.relay_silence_ms.store(silence.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// This main's public key, as its assistants pin it.
@@ -904,7 +914,7 @@ fn start(notify: Arc<dyn Notify>, config_view: Arc<Mutex<NetworkConfig>>, port: 
     server.redirect = redirect;
     let shared = Arc::new(Mutex::new(server));
     let stop = Arc::new(AtomicBool::new(false));
-    let ctx = Arc::new(Ctx { shared: shared.clone(), notify, stop: stop.clone(), main_name, identity, live: AtomicUsize::new(0), pre_auth: Mutex::new(HandshakeSlots::default()), terms });
+    let ctx = Arc::new(Ctx { shared: shared.clone(), notify, stop: stop.clone(), main_name, identity, live: AtomicUsize::new(0), pre_auth: Mutex::new(HandshakeSlots::default()), terms, relay_silence_ms: AtomicU64::new(RELAY_SILENCE.as_millis() as u64) });
     let c = ctx.clone();
     std::thread::Builder::new().name("net-accept".into()).spawn(move || accept_loop(listener, c)).map_err(|e| e.to_string())?;
     // A redirect is no longer the main: it holds no control socket.
@@ -984,6 +994,9 @@ fn take_removals(ctx: &Ctx, s: &mut Server, theirs: &GroupCopy) -> bool {
 
 /// How long the relay has to let one of this main's sockets in.
 const RELAY_DEADLINE: Duration = Duration::from_secs(10);
+/// A relay that says nothing this long is gone: three of its 30 s pings
+/// missed. The control socket is given up and opened again.
+const RELAY_SILENCE: Duration = Duration::from_secs(90);
 
 /// The main's side of the group's relay, on its own thread until the server
 /// stops: while the group has a relay it holds a control socket there,
@@ -1059,30 +1072,39 @@ fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), Strin
 }
 
 /// The control socket once open: `hello`, `reachable`, then a read each
-/// tick until it ends.
+/// tick until it ends. The group goes to the relay whenever this main's
+/// version differs from the one the relay holds or was last sent, newer or
+/// not: the relay may have moved past it by taking a member's removals,
+/// and a member this main adds must still get in. A relay silent for
+/// `RELAY_SILENCE` (half-open, or gone without a word) ends it.
 fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
-    let mut held = relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
+    let mut sent = relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
     send_relay(ws, &RelayMsg::Reachable, info)?;
     *attempt = 0;
     log::line("network", format!("reachable through the relay at {}", info.address));
     report_relay(ctx, Some(relay_status(info, RelayState::Connected, None)));
     let lost = || format!("Lost the connection to {}.", info.address);
+    let mut heard = Instant::now();
     loop {
         if ctx.stopped() {
             return Ok(());
         }
-        let newer = {
+        let changed = {
             let s = lock(&ctx.shared);
             if s.relay.as_ref() != Some(info) {
                 return Ok(());
             }
-            (s.version > held).then(|| s.wire())
+            (s.version != sent).then(|| s.wire())
         };
-        if let Some(copy) = newer {
-            held = copy.version;
+        if let Some(copy) = changed {
+            sent = copy.version;
             send_relay(ws, &RelayMsg::Group { copy }, info)?;
         }
-        match ws.read() {
+        let got = ws.read();
+        if !matches!(&got, Err(e) if secure::is_timeout(e)) {
+            heard = Instant::now();
+        }
+        match got {
             Ok(Message::Text(t)) => match decode_relay(&t) {
                 Ok(RelayMsg::Ping) => send_relay(ws, &RelayMsg::Ping, info)?,
                 Ok(RelayMsg::Incoming { id, key }) => incoming(ctx, info, id, key),
@@ -1093,7 +1115,12 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
             },
             Ok(Message::Close(_)) => return Err(lost()),
             Ok(_) => {}
-            Err(e) if secure::is_timeout(&e) => {}
+            Err(e) if secure::is_timeout(&e) => {
+                if heard.elapsed() > Duration::from_millis(ctx.relay_silence_ms.load(Ordering::SeqCst)) {
+                    log::line("network", format!("relay {}: silent, giving up the control socket", info.address));
+                    return Err(lost());
+                }
+            }
             Err(_) => return Err(lost()),
         }
     }

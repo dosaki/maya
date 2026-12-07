@@ -8,7 +8,7 @@
 
 use crate::accounts::{Accounts, LoginError};
 use maya_core::config::PairedAssistant;
-use maya_core::net::group::GroupCopy;
+use maya_core::net::group::{merge_copy, GroupCopy};
 use maya_core::net::identity::encode_key;
 use maya_core::net::protocol::{MAX_FRAME, PRE_AUTH_FRAME};
 use maya_core::net::relay_proto::{decode, encode, Decoded, RelayMsg, RELAY_VERSION};
@@ -57,8 +57,9 @@ const MALFORMED: &str = "malformed";
 /// The accounts file could not be read again or written.
 const NOT_SAVED: &str = "could not save";
 /// How far ahead of the relay's version a control socket's copy may be and
-/// still replace the group whole; a copy further ahead gives only its
-/// removals, so one member cannot freeze the version out of the main's reach.
+/// still be taken whole (older and equal copies are too); a copy further
+/// ahead gives only its removals, so one member cannot freeze the version
+/// out of the main's reach.
 const MAX_STEP: u64 = 1024;
 
 /// The relay's limits. `Limits::default()` is what `start` uses; tests
@@ -721,8 +722,12 @@ fn admitted(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
     }
 }
 
-/// A member's group copy: whole from a control socket when newer by at
-/// most `MAX_STEP`, else only its removals. The sender must still be a live
+/// A member's group copy. From a control socket at most `MAX_STEP` ahead
+/// (older and equal included) it is taken whole, then the relay's own
+/// tombstones are applied to it again, so a removal the relay already took
+/// from another member is never undone; the relay's copy may have moved
+/// past the main's by taking such removals, and the main's next member
+/// must still get in. Any other copy gives only its removals. The sender must still be a live
 /// member once the file is read again: a removed Maya's copy, sent before it
 /// learned of its removal, must not bring it back. The refusal to send, if
 /// any.
@@ -735,10 +740,17 @@ fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool)
                 return (Err(NOT_A_MEMBER), false);
             }
             let held = a.group(account).map_or(0, |g| g.version);
-            let whole = control && copy.version > held && copy.version - held <= MAX_STEP;
+            let whole = control && copy.version <= held.saturating_add(MAX_STEP);
             let changed = if whole {
-                a.set_group(account, copy);
-                true
+                let mut new = copy;
+                if let Some(old) = a.group(account) {
+                    merge_copy(&mut new, old);
+                }
+                let changed = a.group(account) != Some(&new);
+                if changed {
+                    a.set_group(account, new);
+                }
+                changed
             } else {
                 a.merge_removals(account, &copy)
             };
@@ -1336,11 +1348,13 @@ mod tests {
         let stored = r.stored();
         assert!(stored.is_member(ACCOUNT, &k[0]), "the sender stays a member");
         assert_eq!(stored.group(ACCOUNT).unwrap().version, 9);
-        // An older copy does not replace; the newer one after it is a marker.
+        // An older copy from the main is the main's group too: taken whole.
         send(&mut control, &RelayMsg::Group { copy: copy(&[&k[2]], &[], 5) });
+        wait_until("the older copy is taken", || !r.stored().is_member(ACCOUNT, &k[1]));
+        assert_eq!(r.stored().group(ACCOUNT).unwrap().version, 5);
         send(&mut control, &RelayMsg::Group { copy: copy(&[&k[1], &k[2], &k[3]], &[], 10) });
         wait_until("the newer copy is taken", || r.stored().is_member(ACCOUNT, &k[3]));
-        assert!(r.stored().is_member(ACCOUNT, &k[1]), "the older copy did not replace the group");
+        assert!(r.stored().is_member(ACCOUNT, &k[1]));
     }
 
     #[test]
@@ -1496,6 +1510,28 @@ mod tests {
         send(&mut control, &RelayMsg::Group { copy: copy(&[], &[&k[1]], 2) });
         wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &k[1]));
         assert!(r.stored().is_member(ACCOUNT, &k[0]));
+    }
+
+    #[test]
+    fn an_older_control_copy_adds_the_mains_new_member_and_keeps_known_removals() {
+        let (main, device, gone, newcomer) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device, &gone], quick());
+        let k = keys(&[&main, &device, &gone, &newcomer]);
+        // A member's copy removes `gone`: the relay's copy moves to 4, past the main's 3.
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Group { copy: copy(&[&k[0], &k[1]], &[&k[2]], 3) });
+        wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &k[2]));
+        assert_eq!(r.stored().group(ACCOUNT).unwrap().version, 4);
+        // The main, unaware of it, pairs a newcomer: its copy is at 4, not newer.
+        let mut control = reachable(&r, &main);
+        let mut mains = copy(&[&k[1], &k[2]], &[], 4);
+        mains.members.push(member(&k[3], 4));
+        send(&mut control, &RelayMsg::Group { copy: mains });
+        wait_until("the newcomer is a member", || r.stored().is_member(ACCOUNT, &k[3]));
+        let stored = r.stored();
+        assert!(!stored.is_member(ACCOUNT, &k[2]), "the removal the relay knew stays");
+        assert!(stored.is_member(ACCOUNT, &k[0]) && stored.is_member(ACCOUNT, &k[1]));
+        assert!(stored.group(ACCOUNT).unwrap().removed.iter().any(|t| t.key == k[2]));
     }
 
     #[test]

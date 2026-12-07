@@ -52,7 +52,7 @@ fn tls() -> Arc<rustls::ServerConfig> {
 }
 
 /// A TLS-terminating proxy in front of `upstream`; returns its port.
-fn proxy(upstream: SocketAddr) -> u16 {
+pub fn proxy(upstream: SocketAddr) -> u16 {
     let cfg = tls();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -281,7 +281,7 @@ pub fn device_config(main: &Keypair, relay: &RelayInfo) -> NetworkConfig {
     NetworkConfig { role: NetworkRole::Assistant, name: "phone".into(), main_host: "127.0.0.1".into(), main_port: closed_port(), main_key: main.public_b64(), group_version: 1, relay: Some(relay.clone()), ..Default::default() }
 }
 
-struct NoWork;
+pub struct NoWork;
 
 impl Executor for NoWork {
     fn execute(&self, _: CommandKind) -> Result<Option<Value>, String> {
