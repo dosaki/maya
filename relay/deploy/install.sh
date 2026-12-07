@@ -10,9 +10,9 @@
 # --version a release to install (default: the latest).
 # MAYA_RELAY_BINARY=/path installs that file instead of downloading one.
 #
-# relay/deploy/maya-relay.service and relay/deploy/Caddyfile are the
-# templates for the two files written below; this script carries a copy so
-# that it works when downloaded alone. Keep them in step.
+# The systemd unit and the Caddyfile are written from this file, so that it
+# works when downloaded alone; relay/deploy/maya-relay.service is a copy of
+# the unit for reading. Keep them in step.
 set -eu
 
 REPO=dosaki/maya
@@ -38,6 +38,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+case "$address" in
+  *[[:space:]]* | *'{'* | *'}'*) die "the address must not contain spaces, { or }." ;;
+esac
+
 [ "$(id -u)" -eq 0 ] || die "run this as root: sudo sh install.sh"
 command -v apt-get >/dev/null 2>&1 || die "this script needs a Debian or Ubuntu server (apt)."
 command -v systemctl >/dev/null 2>&1 || die "this script needs systemd."
@@ -59,7 +63,12 @@ if [ -n "$need" ] || [ ! -d /usr/share/keyrings ]; then
 fi
 
 if [ -z "$address" ]; then
-  ip="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')" || die "could not find this server's public address. Give one: sh install.sh relay.example.com"
+  ip="$(curl -4 -fsS --max-time 10 https://checkip.amazonaws.com)" || die "could not find this server's public address. Give one: sh install.sh relay.example.com"
+  ip="$(printf '%s' "$ip" | tr -d '[:space:]')"
+  [ -n "$ip" ] || die "could not find this server's public address. Give one: sh install.sh relay.example.com"
+  case "$ip" in
+    *[!0-9.]* | .* | *. | *..*) die "the public address lookup gave \"$ip\", not an IPv4 address. Give an address: sh install.sh relay.example.com" ;;
+  esac
   address="$(printf '%s' "$ip" | tr . -).sslip.io"
   say "No address given; using $address"
 fi

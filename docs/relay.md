@@ -38,7 +38,7 @@ it.) The static IP is free while it is attached to the instance. Check
 today's price before you start:
 
     aws lightsail get-bundles --region eu-west-2 \
-      --query 'bundles[?!contains(bundleId, `ipv6`)] | sort_by(@, &price)[:3].[bundleId, price, ramSizeInGb]' \
+      --query 'bundles[?contains(supportedPlatforms, `LINUX_UNIX`) && !contains(bundleId, `ipv6`)] | sort_by(@, &price)[:3].[bundleId, price, ramSizeInGb]' \
       --output table
 
 The first row is the plan to use. Its `bundleId` goes into step 1 (the
@@ -59,7 +59,7 @@ instance**.
 
     aws lightsail create-instances --region eu-west-2 \
       --instance-names maya-relay \
-      --availability-zones eu-west-2a \
+      --availability-zone eu-west-2a \
       --blueprint-id ubuntu_24_04 \
       --bundle-id <bundleId from the table above>
 
@@ -195,8 +195,8 @@ Run the install script again, from the newest release:
     sudo sh maya-relay-install.sh relay.example.com
 
 It replaces the program and its settings and restarts the relay. Your
-accounts stay. Use the same address as before. Keep the relay at the same
-version as your Mayas.
+accounts stay. Use the same address as before. To keep the relay at the
+same version as your Mayas, add `--version X.Y.Z` (the Mayas' version).
 
 ## Logs
 
