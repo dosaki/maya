@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import styles from "./styles.css?raw";
+import raw from "./styles.css?raw";
+
+// Windows checks the file out with CRLF line endings.
+const styles = raw.replace(/\r\n/g, "\n");
 
 /** The text inside the `@media (...)` block whose query is exactly `query`. */
 function media(query: string): string {
