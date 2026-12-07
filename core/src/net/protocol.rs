@@ -623,7 +623,7 @@ mod tests {
 
     fn a_group() -> super::super::group::GroupCopy {
         let m = |id: &str, key: &str| crate::config::PairedAssistant { id: id.into(), name: id.into(), hostname: "h".into(), platform: "macos".into(), key: key.into(), address: String::new(), last_seen: None, mirror: false, generation: 1 };
-        super::super::group::GroupCopy { version: 3, members: vec![m("a1", "a2V5")], removed: vec![m("a2", "b2xk")] }
+        super::super::group::GroupCopy { version: 3, members: vec![m("a1", "a2V5")], removed: vec![m("a2", "b2xk")], relay: None }
     }
 
     #[test]

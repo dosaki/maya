@@ -788,7 +788,7 @@ fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, 
             let (notify, out, leaving) = (notify.clone(), tx.clone(), leaving.clone());
             // On its own thread, as every command: becoming the main starts a server.
             let spawned = std::thread::Builder::new().name("net-promote".into()).spawn(move || {
-                match notify.promoted(GroupCopy { version, members: list, removed }, summary) {
+                match notify.promoted(GroupCopy { version, members: list, removed, relay: None }, summary) {
                     Ok(port) => {
                         let _ = out.send(Up::Result { id, ok: true, error: None, data: Some(serde_json::json!({ "port": port })) });
                         leaving.store(true, Ordering::SeqCst);

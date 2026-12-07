@@ -2,6 +2,7 @@
 //! Pure functions over `NetworkConfig` and `GroupCopy`; no I/O.
 
 use super::protocol;
+use super::relay_proto::RelayInfo;
 use crate::config::{NetworkConfig, NetworkRole, PairedAssistant};
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +14,9 @@ pub struct GroupCopy {
     pub version: u64,
     pub members: Vec<PairedAssistant>,
     pub removed: Vec<PairedAssistant>,
+    /// The relay the group reaches its members through, if it has one. Set
+    /// by the main only: `merge_copy` ignores a member's.
+    pub relay: Option<RelayInfo>,
 }
 
 /// One device in the list Settings shows.
@@ -35,7 +39,7 @@ pub struct DeviceRow {
 
 /// The group as `n` holds it.
 pub fn of_config(n: &NetworkConfig) -> GroupCopy {
-    GroupCopy { version: n.group_version, members: n.assistants.clone(), removed: n.removed.clone() }
+    GroupCopy { version: n.group_version, members: n.assistants.clone(), removed: n.removed.clone(), relay: n.relay.clone() }
 }
 
 /// Adds (or pairs again) a member: the version moves up by one and the
@@ -53,6 +57,17 @@ pub fn add(g: &mut GroupCopy, mut entry: PairedAssistant) -> PairedAssistant {
         None => g.members.push(entry.clone()),
     }
     entry
+}
+
+/// Sets the group's relay (main only): the version moves up by one. `false`,
+/// with nothing changed, when `relay` is what the group already has.
+pub fn set_relay(g: &mut GroupCopy, relay: Option<RelayInfo>) -> bool {
+    if g.relay == relay {
+        return false;
+    }
+    g.version = g.version.saturating_add(1);
+    g.relay = relay;
+    true
 }
 
 /// Removes the live member with `key`, leaving a tombstone one version
@@ -99,6 +114,7 @@ pub fn adopt(n: &mut NetworkConfig, my_key: &str, copy: &GroupCopy) {
     n.assistants = copy.members.iter().filter(|m| m.key != my_key).cloned().collect();
     n.removed = copy.removed.clone();
     n.group_version = copy.version;
+    n.relay = copy.relay.clone();
 }
 
 /// `adopt` for a copy a main sent: only an assistant of that very main
@@ -110,9 +126,9 @@ pub fn adopt_from_main(n: &mut NetworkConfig, my_key: &str, from: &str, copy: &G
     if n.role != NetworkRole::Assistant || from != n.main_key || !copy.members.iter().any(|m| m.key == from) {
         return false;
     }
-    let before = (n.assistants.clone(), n.removed.clone(), n.group_version);
+    let before = (n.assistants.clone(), n.removed.clone(), n.group_version, n.relay.clone());
     adopt(n, my_key, copy);
-    before != (n.assistants.clone(), n.removed.clone(), n.group_version)
+    before != (n.assistants.clone(), n.removed.clone(), n.group_version, n.relay.clone())
 }
 
 /// Whether `key` may be followed as the main. With the group the sender
@@ -234,9 +250,46 @@ mod tests {
         NetworkConfig { assistants: members, ..Default::default() }
     }
 
+    fn info() -> RelayInfo {
+        RelayInfo { address: "relay.example:7443".into(), account: "acct".into() }
+    }
+
+    #[test]
+    fn set_relay_bumps_the_version_once() {
+        let mut g = GroupCopy { version: 4, ..Default::default() };
+        assert!(set_relay(&mut g, Some(info())));
+        assert_eq!((g.version, g.relay.clone()), (5, Some(info())));
+        assert!(!set_relay(&mut g, Some(info())));
+        assert_eq!(g.version, 5);
+        assert!(set_relay(&mut g, None));
+        assert_eq!((g.version, g.relay.clone()), (6, None));
+    }
+
+    #[test]
+    fn a_copy_without_relay_still_parses() {
+        let g = serde_json::from_str::<GroupCopy>(r#"{"version":3,"members":[],"removed":[]}"#).unwrap();
+        assert_eq!(g.relay, None);
+    }
+
+    #[test]
+    fn adopt_from_main_takes_the_relay() {
+        let copy = GroupCopy { version: 3, members: vec![entry("M", "main"), entry("me", "mine")], relay: Some(info()), ..Default::default() };
+        let mut n = NetworkConfig { role: NetworkRole::Assistant, main_key: "M".into(), ..Default::default() };
+        assert!(adopt_from_main(&mut n, "me", "M", &copy));
+        assert_eq!(n.relay, Some(info()));
+    }
+
+    #[test]
+    fn a_members_copy_never_sets_the_relay() {
+        let mut g = GroupCopy { version: 2, relay: Some(info()), ..Default::default() };
+        let theirs = GroupCopy { version: 2, members: vec![entry("B", "two")], relay: Some(RelayInfo { address: "other:1".into(), account: "x".into() }), ..Default::default() };
+        merge_copy(&mut g, &theirs);
+        assert_eq!(g.relay, Some(info()));
+    }
+
     #[test]
     fn adopt_from_main_takes_a_copy_only_from_the_main_of_an_assistant() {
-        let copy = GroupCopy { version: 3, members: vec![entry("M", "main"), entry("me", "mine")], removed: vec![] };
+        let copy = GroupCopy { version: 3, members: vec![entry("M", "main"), entry("me", "mine")], removed: vec![], ..Default::default() };
         for role in [NetworkRole::Off, NetworkRole::Main] {
             let mut n = NetworkConfig { role, main_key: "M".into(), ..Default::default() };
             assert!(!adopt_from_main(&mut n, "me", "M", &copy));
@@ -256,7 +309,7 @@ mod tests {
     fn adopt_from_main_ignores_a_copy_from_an_earlier_connections_main() {
         // Joined M after following O: O's last frame lists M too, but came
         // over O's connection, so it is not M's copy.
-        let stale = GroupCopy { version: 9, members: vec![entry("O", "old"), entry("M", "main"), entry("me", "mine")], removed: vec![] };
+        let stale = GroupCopy { version: 9, members: vec![entry("O", "old"), entry("M", "main"), entry("me", "mine")], removed: vec![], ..Default::default() };
         let mut n = NetworkConfig { role: NetworkRole::Assistant, main_key: "M".into(), group_version: 2, ..Default::default() };
         assert!(!adopt_from_main(&mut n, "me", "O", &stale));
         assert_eq!(n.group_version, 2);
@@ -298,20 +351,20 @@ mod tests {
         assert!(g.removed.is_empty());
         let mut stale = entry("A", "one");
         stale.generation = 2;
-        let theirs = GroupCopy { version: 2, members: vec![], removed: vec![stale] };
+        let theirs = GroupCopy { version: 2, members: vec![], removed: vec![stale], ..Default::default() };
         assert!(!merge_copy(&mut g, &theirs));
         assert_eq!(g.members.len(), 1);
     }
 
     #[test]
     fn a_newer_tombstone_removes_and_raises_the_version_above_both() {
-        let mut g = GroupCopy { version: 1, members: vec![], removed: vec![] };
+        let mut g = GroupCopy { version: 1, members: vec![], removed: vec![], ..Default::default() };
         let mut a = entry("A", "one");
         a.generation = 1;
         g.members.push(a);
         let mut t = entry("A", "one");
         t.generation = 4;
-        let theirs = GroupCopy { version: 7, members: vec![], removed: vec![t] };
+        let theirs = GroupCopy { version: 7, members: vec![], removed: vec![t], ..Default::default() };
         assert!(merge_copy(&mut g, &theirs));
         assert!(g.members.is_empty());
         // Stamped with this group's next version, not theirs.
@@ -327,7 +380,7 @@ mod tests {
         g.members.push(a);
         let mut t = entry("A", "one");
         t.generation = 3;
-        let theirs = GroupCopy { version: 3, members: vec![], removed: vec![t] };
+        let theirs = GroupCopy { version: 3, members: vec![], removed: vec![t], ..Default::default() };
         assert!(merge_copy(&mut g, &theirs));
         assert!(g.members.is_empty());
     }
@@ -335,7 +388,7 @@ mod tests {
     #[test]
     fn members_from_a_copy_are_never_added() {
         let mut g = GroupCopy::default();
-        let theirs = GroupCopy { version: 5, members: vec![entry("B", "two")], removed: vec![] };
+        let theirs = GroupCopy { version: 5, members: vec![entry("B", "two")], removed: vec![], ..Default::default() };
         assert!(!merge_copy(&mut g, &theirs));
         assert!(g.members.is_empty());
     }
@@ -347,7 +400,7 @@ mod tests {
         remove(&mut g, "A");
         let mut t = entry("A", "one");
         t.generation = 9;
-        let theirs = GroupCopy { version: 9, members: vec![], removed: vec![t] };
+        let theirs = GroupCopy { version: 9, members: vec![], removed: vec![t], ..Default::default() };
         assert!(!merge_copy(&mut g, &theirs));
         assert_eq!(g.removed[0].generation, 2);
         assert_eq!(g.version, 2);
@@ -359,7 +412,7 @@ mod tests {
         add(&mut g, entry("A", "one"));
         let mut tomb = entry("A", "one");
         tomb.generation = u64::MAX;
-        let forged = GroupCopy { version: u64::MAX, members: vec![], removed: vec![tomb] };
+        let forged = GroupCopy { version: u64::MAX, members: vec![], removed: vec![tomb], ..Default::default() };
         assert!(merge_copy(&mut g, &forged));
         assert!(g.members.is_empty());
         assert_eq!(g.version, 2);
@@ -369,7 +422,7 @@ mod tests {
         assert_eq!(back.generation, 3);
         let mut again = entry("A", "one");
         again.generation = 2;
-        let replay = GroupCopy { version: u64::MAX, members: vec![], removed: vec![again] };
+        let replay = GroupCopy { version: u64::MAX, members: vec![], removed: vec![again], ..Default::default() };
         assert!(!merge_copy(&mut g, &replay));
         assert_eq!(g.members.len(), 1);
     }
@@ -377,7 +430,7 @@ mod tests {
     #[test]
     fn adopt_drops_my_own_entry() {
         let mut n = NetworkConfig::default();
-        let copy = GroupCopy { version: 4, members: vec![entry("me", "mine"), entry("A", "one")], removed: vec![entry("Z", "gone")] };
+        let copy = GroupCopy { version: 4, members: vec![entry("me", "mine"), entry("A", "one")], removed: vec![entry("Z", "gone")], ..Default::default() };
         adopt(&mut n, "me", &copy);
         assert_eq!(n.assistants.len(), 1);
         assert_eq!(n.assistants[0].key, "A");
@@ -388,9 +441,9 @@ mod tests {
     #[test]
     fn may_follow_cases() {
         let n = net(vec![entry("A", "one")]);
-        let live = GroupCopy { version: 1, members: vec![entry("B", "two")], removed: vec![] };
+        let live = GroupCopy { version: 1, members: vec![entry("B", "two")], removed: vec![], ..Default::default() };
         assert!(may_follow(&n, Some(&live), "B"));
-        let gone = GroupCopy { version: 1, members: vec![entry("B", "two")], removed: vec![entry("B", "two")] };
+        let gone = GroupCopy { version: 1, members: vec![entry("B", "two")], removed: vec![entry("B", "two")], ..Default::default() };
         assert!(!may_follow(&n, Some(&gone), "B"));
         // No group seen: only an older main, which sends none, can be talking.
         assert!(may_follow(&NetworkConfig::default(), None, "B"));
@@ -400,13 +453,13 @@ mod tests {
 
     #[test]
     fn a_copy_with_the_largest_version_does_not_panic() {
-        let mut g = GroupCopy { version: 3, members: vec![entry("A", "one")], removed: vec![] };
+        let mut g = GroupCopy { version: 3, members: vec![entry("A", "one")], removed: vec![], ..Default::default() };
         let mut tomb = entry("A", "one");
         tomb.generation = 9;
-        let theirs = GroupCopy { version: u64::MAX, members: vec![], removed: vec![tomb] };
+        let theirs = GroupCopy { version: u64::MAX, members: vec![], removed: vec![tomb], ..Default::default() };
         assert!(merge_copy(&mut g, &theirs));
         assert_eq!(g.version, 4);
-        let mut full = GroupCopy { version: u64::MAX, members: vec![], removed: vec![] };
+        let mut full = GroupCopy { version: u64::MAX, members: vec![], removed: vec![], ..Default::default() };
         let added = add(&mut full, entry("B", "two"));
         assert_eq!(added.generation, u64::MAX);
         assert!(remove(&mut full, "B").is_some());

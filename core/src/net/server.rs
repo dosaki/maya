@@ -192,6 +192,8 @@ pub struct Server {
     removed: Vec<PairedAssistant>,
     /// The group's version, raised at every change of who is in it.
     version: u64,
+    /// The group's relay, if it has one.
+    relay: Option<super::relay_proto::RelayInfo>,
     /// This main's own entry, which the group it sends carries.
     own: PairedAssistant,
     peers: HashMap<String, Peer>,
@@ -270,12 +272,12 @@ struct MirrorBoard {
 
 impl Server {
     fn new(group: GroupCopy, own: PairedAssistant, main_name: String) -> Server {
-        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None }
+        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, relay: group.relay, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None }
     }
 
     /// The group as it is saved: no entry for this main.
     fn stored(&self) -> GroupCopy {
-        GroupCopy { version: self.version, members: self.paired.clone(), removed: self.removed.clone() }
+        GroupCopy { version: self.version, members: self.paired.clone(), removed: self.removed.clone(), relay: self.relay.clone() }
     }
 
     /// The group as the members get it: with this main's own entry.
@@ -290,6 +292,7 @@ impl Server {
         self.paired = g.members;
         self.removed = g.removed;
         self.version = g.version;
+        self.relay = g.relay;
     }
 
     /// Queues the group on every connection.
@@ -2174,7 +2177,7 @@ impl ServerHandle {
             let to = HandoverTo { label: label.clone(), brain_dormant_since: peer.and_then(|p| p.brain_dormant_since) };
             (label, entry.address, entry.key, group, to)
         };
-        let super::group::GroupCopy { version, members: list, removed } = handed;
+        let super::group::GroupCopy { version, members: list, removed, .. } = handed;
         let _turn = HandoverTurn(&self.shared);
         self.ctx.announce();
         let summary = summary(&to);
@@ -4886,7 +4889,7 @@ mod tests {
         wait_until(|| !handle.status().assistants.iter().any(|x| x.id == a_id && x.connected));
         handle.remove_member(&a_key).unwrap();
         // It still holds itself as a live member, at the generation it paired with.
-        let stale = crate::net::group::GroupCopy { version: live.generation, members: vec![live], removed: vec![] };
+        let stale = crate::net::group::GroupCopy { version: live.generation, members: vec![live], removed: vec![], ..Default::default() };
         let mut ch = connect_hello(&handle, port, &a_kp, &hello_with_group("laptop", stale));
         assert_eq!(recv_raw(&mut ch), Down::Bye { reason: "removed".into() });
         assert!(handle.status().assistants.is_empty(), "its copy does not bring it back");
@@ -4906,7 +4909,7 @@ mod tests {
         tomb.generation += 5;
         let stranger = crate::config::PairedAssistant { id: "c1".into(), name: "stranger".into(), hostname: "h".into(), platform: "macos".into(), key: key_of(&Keypair::generate()), address: String::new(), last_seen: None, mirror: false, generation: 1 };
         let before = lock(&handle.shared).version;
-        let copy = crate::net::group::GroupCopy { version: 50, members: vec![stranger.clone()], removed: vec![tomb] };
+        let copy = crate::net::group::GroupCopy { version: 50, members: vec![stranger.clone()], removed: vec![tomb], ..Default::default() };
         let mut b = connect_hello(&handle, port, &b_kp, &hello_with_group("mini", copy));
         assert!(matches!(recv(&mut b), Down::Welcome { .. }));
         assert_eq!(recv(&mut a), Down::Bye { reason: "removed".into() });

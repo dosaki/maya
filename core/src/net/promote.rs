@@ -12,6 +12,7 @@ pub fn handover(group: &GroupCopy, promoted: &str, me: &PairedAssistant) -> Grou
         version: group.version,
         members: group.members.iter().filter(|p| p.id != promoted).cloned().chain(std::iter::once(me.clone())).collect(),
         removed: group.removed.clone(),
+        relay: group.relay.clone(),
     }
 }
 
@@ -54,7 +55,7 @@ mod tests {
     #[test]
     fn handover_keeps_tombstones_and_version_and_adds_me() {
         let me = crate::net::group::me(&Default::default(), "a2V5");
-        let group = GroupCopy { version: 7, members: vec![entry("g", "laptop"), entry("b", "mini")], removed: vec![entry("x", "gone")] };
+        let group = GroupCopy { version: 7, members: vec![entry("g", "laptop"), entry("b", "mini")], removed: vec![entry("x", "gone")], ..Default::default() };
         let out = handover(&group, "g", &me);
         assert_eq!(out.members.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["b", "a2V5"]);
         assert_eq!(out.members[0], entry("b", "mini"), "the others go as they are, key included");
@@ -78,7 +79,7 @@ mod tests {
     fn the_new_main_takes_the_group_and_stops_redirecting() {
         let mut c = Config::default();
         c.network.redirect_port = 4200;
-        let group = GroupCopy { version: 9, members: vec![entry("b", "mini")], removed: vec![entry("x", "gone")] };
+        let group = GroupCopy { version: 9, members: vec![entry("b", "mini")], removed: vec![entry("x", "gone")], ..Default::default() };
         as_main(&mut c, group);
         assert_eq!(c.network.redirect_port, 0);
         assert_eq!((c.network.group_version, c.network.removed.clone()), (9, vec![entry("x", "gone")]));

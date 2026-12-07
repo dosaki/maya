@@ -233,6 +233,7 @@ impl TauriNetNotify {
             n.assistants = group.members.clone();
             n.removed = group.removed.clone();
             n.group_version = group.version;
+            n.relay = group.relay.clone();
         })
     }
 }
