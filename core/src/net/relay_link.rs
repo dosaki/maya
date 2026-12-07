@@ -254,6 +254,14 @@ fn with_socket<T>(info: &RelayInfo, deadline: Instant, stop: &AtomicBool, f: imp
     out
 }
 
+/// What a person typed as the relay's address, as the relay is dialled:
+/// trimmed, without a leading `https://` or `wss://` and without a trailing `/`.
+pub fn normalise_address(typed: &str) -> String {
+    let t = typed.trim();
+    let t = ["https://", "wss://"].iter().find_map(|p| t.strip_prefix(p)).unwrap_or(t);
+    t.trim_end_matches('/').trim().to_string()
+}
+
 /// The join: logs in to `info`'s account with `password`, proves `me` and
 /// hands the relay `wire_group`, which it stores in place of any group it
 /// held (with `me` in it). The password is not kept.
@@ -312,6 +320,14 @@ mod tests {
     use std::io::Write;
     use std::net::TcpListener;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_typed_relay_address_is_tidied() {
+        assert_eq!(normalise_address("  https://relay.example.com/ "), "relay.example.com");
+        assert_eq!(normalise_address("wss://relay.example.com:7443//"), "relay.example.com:7443");
+        assert_eq!(normalise_address("relay.example.com"), "relay.example.com");
+        assert_eq!(normalise_address("  "), "");
+    }
 
     /// A TLS WebSocket echo server on localhost with a fresh certificate; returns its port and the certificate.
     fn echo_server() -> (u16, rustls::pki_types::CertificateDer<'static>) {

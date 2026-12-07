@@ -1044,6 +1044,7 @@ pub(crate) fn network_status_of(state: &AppState) -> NetworkStatus {
     let network = {
         let store = state.store.lock().unwrap();
         status.pair_again = store.config.network.pair_again;
+        status.relay_info = store.config.network.relay.clone();
         store.config.network.clone()
     };
     // Empty when the role is Off (status never makes a key) or the key
@@ -1115,6 +1116,46 @@ fn network_remove_member(state: TauriState<AppState>, key: String) -> Result<Net
         _ => return Err(NEEDS_MAIN.into()),
     }
     Ok(network_status_of(&state))
+}
+
+/// Joins the group to a relay: logs in to the relay's account, hands it
+/// the group, then saves the relay in the group. The password is used for
+/// this one call and kept nowhere (not stored, not logged).
+#[tauri::command(async)]
+fn network_relay_join(state: TauriState<AppState>, address: String, account: String, password: String) -> Result<NetworkStatus, String> {
+    // The handle is cloned out: no lock is held while the relay answers.
+    let server = state.network.lock().unwrap().server.clone();
+    let main = state.store.lock().unwrap().config.network.role == config::NetworkRole::Main;
+    let Some(server) = server.filter(|_| main) else { return Err("Only the main Maya joins a relay.".into()) };
+    let info = net::relay_proto::RelayInfo { address: net::relay_link::normalise_address(&address), account: account.trim().to_string() };
+    if info.address.is_empty() || info.account.is_empty() || password.is_empty() {
+        return Err("Type the relay's address, account and password.".into());
+    }
+    let me = net_app::identity_of(&state)?;
+    net::relay_link::join(&info, &password, &me, &server.wire_group())?;
+    drop(password);
+    log::line("network", format!("joined the relay at {}", info.address));
+    server.set_relay(Some(info))?;
+    Ok(network_status_of(&state))
+}
+
+/// Stops using the relay: asks it to forget the group, then clears the
+/// relay here. When the relay cannot be asked the relay is still cleared
+/// here, and the error text comes back as the command's error (the page
+/// then reads the status again).
+#[tauri::command(async)]
+fn network_relay_forget(state: TauriState<AppState>) -> Result<NetworkStatus, String> {
+    let server = state.network.lock().unwrap().server.clone();
+    let main = state.store.lock().unwrap().config.network.role == config::NetworkRole::Main;
+    let Some(server) = server.filter(|_| main) else { return Err("Only the main Maya joins a relay.".into()) };
+    let Some(info) = state.store.lock().unwrap().config.network.relay.clone() else { return Ok(network_status_of(&state)) };
+    let me = net_app::identity_of(&state)?;
+    let asked = net::relay_link::forget(&info, &me, server.wire_group().version);
+    server.set_relay(None)?;
+    match asked {
+        Ok(()) => Ok(network_status_of(&state)),
+        Err(e) => Err(format!("The relay was not told to forget the group ({e}); it is no longer used here.")),
+    }
 }
 
 /// Makes this Maya an assistant of another device of the group; the
@@ -2273,6 +2314,8 @@ pub fn run() {
             network_remove_assistant,
             network_remove_member,
             network_join,
+            network_relay_join,
+            network_relay_forget,
             network_promote,
             network_set_mirror,
             network_pair,

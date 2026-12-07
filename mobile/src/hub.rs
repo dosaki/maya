@@ -858,6 +858,7 @@ impl Hub {
     fn with_pair_again(&self, mut status: NetworkStatus) -> NetworkStatus {
         status.pair_again = self.settings.lock().unwrap().config.network.pair_again;
         status.devices = self.devices();
+        status.relay_info = self.settings.lock().unwrap().config.network.relay.clone();
         status
     }
 

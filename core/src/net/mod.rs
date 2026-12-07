@@ -54,6 +54,9 @@ pub struct NetworkStatus {
     pub devices: Vec<group::DeviceRow>,
     /// A main's link to its group's relay; `None` without a relay.
     pub relay: Option<RelayStatus>,
+    /// The group's relay as the config holds it, on every role, so a device
+    /// that is not the main can say where it connects when away.
+    pub relay_info: Option<relay_proto::RelayInfo>,
 }
 
 /// How a main's link to its group's relay stands, for the Relay row.
@@ -428,6 +431,8 @@ mod tests {
         let states: Vec<_> = [RelayState::Connecting, RelayState::Connected, RelayState::Unreachable].iter().map(|s| serde_json::to_value(s).unwrap()).collect();
         assert_eq!(states, ["connecting", "connected", "unreachable"]);
         assert_eq!(serde_json::to_value(NetworkStatus::default()).unwrap()["relay"], serde_json::Value::Null);
+        let info = NetworkStatus { relay_info: Some(relay_proto::RelayInfo { address: "r.example".into(), account: "t".into() }), ..Default::default() };
+        assert_eq!(serde_json::to_value(info).unwrap()["relayInfo"], serde_json::json!({"address": "r.example", "account": "t"}));
     }
 
     #[test]

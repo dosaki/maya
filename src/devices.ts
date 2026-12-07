@@ -28,6 +28,12 @@ export interface DevicesModel {
   /** The assistant id awaiting a Make main confirmation. */
   promote: string | null;
   promoting: boolean;
+  /** What is typed in the Relay form; kept here so a repaint (which keeps the typed inputs) and Join's enabled state agree. */
+  relayDraft?: { address: string; account: string; password: string };
+  /** Why the last Join or Stop using the relay failed; shown in the Relay row. */
+  relayError?: string | null;
+  /** A Join or Stop is running: the buttons wait. */
+  relayBusy?: boolean;
 }
 
 export interface DevicesHandlers {
@@ -40,6 +46,9 @@ export interface DevicesHandlers {
   onMirror(id: string, on: boolean): void;
   onPromote(id: string): void;
   onPromoteCancel(): void;
+  /** Resolves true once the relay is joined (the password field is then cleared). */
+  onRelayJoin(address: string, account: string, password: string): Promise<boolean> | void;
+  onRelayForget(): void;
 }
 
 export const DEFAULT_PORT = 4127;
@@ -84,6 +93,65 @@ function stateEl(text: string, tone: "on" | "main" | "off"): HTMLElement {
   s.className = `settings__state settings__state--${tone}`;
   s.textContent = text;
   return s;
+}
+
+const RELAY_STATE: Record<string, string> = { connecting: "Connecting…", connected: "Connected", unreachable: "", loginInvalid: "Login no longer valid" };
+
+function relayInput(name: string, label: string, type: string, value: string): HTMLInputElement {
+  const i = document.createElement("input");
+  i.type = type;
+  i.name = `relay-${name}`;
+  i.placeholder = label;
+  i.setAttribute("aria-label", label);
+  i.value = value;
+  return i;
+}
+
+const relayFilled = (d: { address: string; account: string; password: string }) => !!(d.address.trim() && d.account.trim() && d.password);
+
+/** The group's relay: a form to join one (main, none yet), what the main joined, or where a device goes when away. Null when there is nothing to show. */
+function relayRow(net: NetworkStatus, m: DevicesModel): HTMLElement | null {
+  const isMain = net.role === "main";
+  const info = net.relayInfo ?? (net.relay ? { address: net.relay.address, account: net.relay.account } : null);
+  if (!info && !isMain) return null;
+  const row = rowEl("relay");
+  row.classList.add("settings__relay");
+  const mark = document.createElement("span");
+  mark.className = "settings__device-mark";
+  mark.textContent = "Relay";
+  const text = div("settings__device-text");
+  const name = div("settings__device-name", "Relay");
+  text.append(name);
+  const extra: HTMLElement[] = [];
+  let state: HTMLElement | undefined;
+  const actions = div("settings__assistant-actions");
+  if (!info) {
+    const draft = (m.relayDraft ??= { address: "", account: "", password: "" });
+    text.append(div("settings__device-meta", "Reach the main when you are away from this network."));
+    const form = div("settings__relay-form");
+    form.dataset.for = "relay-form";
+    form.append(relayInput("address", "Address", "text", draft.address), relayInput("account", "Account", "text", draft.account), relayInput("password", "Password", "password", draft.password));
+    extra.push(form);
+    actions.append(button("relay-join", m.relayBusy ? "Joining…" : "Join", {}, !relayFilled(draft) || !!m.relayBusy));
+  } else if (!isMain) {
+    text.append(div("settings__device-meta", `Through ${info.address} when away`));
+  } else {
+    text.append(div("settings__device-meta", `${info.address} · ${info.account}`));
+    const st = net.relay?.state ?? "connecting";
+    state = st === "connected" ? stateEl("Connected", "on") : stateEl(st === "unreachable" ? `Can't reach ${info.address}` : RELAY_STATE[st] ?? "Connecting…", "off");
+    if (net.relay?.error && st !== "connected" && st !== "connecting") extra.push(div("settings__hint", net.relay.error));
+    actions.append(button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger"));
+  }
+  if (m.relayError) {
+    const err = div("settings__hint settings__hint--error", m.relayError);
+    err.dataset.for = "relay-error";
+    extra.push(err);
+  }
+  text.append(...extra);
+  row.append(mark, text);
+  if (state) row.append(state);
+  if (actions.childElementCount) row.append(actions);
+  return row;
 }
 
 interface Parts {
@@ -240,6 +308,8 @@ function assistantRows(net: NetworkStatus, m: DevicesModel, nowMs: number, thisD
  * its rows keep :hover), so nothing here depends on a render: `h` must stay
  * the same object, and everything else is read from the DOM at event time.
  */
+const drafts = new WeakMap<HTMLElement, (d: { address: string; account: string; password: string }) => void>();
+
 function delegate(list: HTMLElement, h: DevicesHandlers): void {
   list.addEventListener("click", (e) => {
     const b = (e.target as Element).closest<HTMLButtonElement>("button[data-action]");
@@ -259,7 +329,32 @@ function delegate(list: HTMLElement, h: DevicesHandlers): void {
       case "make-main": return h.onMakeMain(id);
       case "promote-confirm": return h.onPromote(id);
       case "promote-cancel": return h.onPromoteCancel();
+      case "relay-forget": return h.onRelayForget();
+      case "relay-join": {
+        const form = b.closest(".settings__relay");
+        const field = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`);
+        const done = h.onRelayJoin(field("address")?.value.trim() ?? "", field("account")?.value.trim() ?? "", field("password")?.value ?? "");
+        if (done) void done.then((ok) => {
+          const pw = field("password");
+          if (ok && pw) {
+            pw.value = "";
+            pw.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        });
+        return;
+      }
     }
+  });
+  // Typing keeps the draft and Join's enabled state in step; the model is read at event time.
+  list.addEventListener("input", (e) => {
+    const i = e.target;
+    if (!(i instanceof HTMLInputElement) || !i.name.startsWith("relay-")) return;
+    const form = i.closest(".settings__relay");
+    const val = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)?.value ?? "";
+    const draft = { address: val("address"), account: val("account"), password: val("password") };
+    const join = form?.querySelector<HTMLButtonElement>("button[data-action=relay-join]");
+    if (join) join.disabled = !relayFilled(draft);
+    drafts.get(list)?.(draft);
   });
   list.addEventListener("change", (e) => {
     const box = e.target;
@@ -289,6 +384,10 @@ export function renderDevices(net: NetworkStatus, m: DevicesModel, h: DevicesHan
     seen.add(name);
   }
   if (self) list.append(selfRow(self, clash, thisDevice, under));
+  const relay = relayRow(net, m);
+  if (relay) list.append(relay);
+  // The first render's listener writes into the model it was given; a repaint that keeps this list keeps that one.
+  drafts.set(list, (d) => { m.relayDraft = d; });
   if (net.role === "main") list.append(...assistantRows(net, m, nowMs, thisDevice, under));
   else for (const d of devices) if (!d.isSelf) list.append(...memberRow(d, net, m, nowMs, clash, under));
   delegate(list, h);

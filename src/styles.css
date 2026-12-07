@@ -378,6 +378,9 @@ body { margin: 0; background: var(--bg); }
 .settings.pane .settings__device-extra { display: flex; align-items: center; justify-content: flex-start; gap: 10px; margin-top: 10px; font-size: 13px; color: var(--muted); }
 .settings.pane .settings__devices .settings__hint { margin-top: 6px; }
 .settings.pane .settings__devices .settings__confirm { padding: 12px 20px; border-top: 1px solid var(--border); }
+.settings.pane .settings__relay-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.settings.pane .settings__relay-form input { flex: 1 1 140px; min-width: 0; }
+.settings.pane .settings__hint--error { color: var(--danger); }
 .settings.pane .settings__device-meta > .settings__state { display: flex; margin-top: 4px; }
 /* The Join form: a wrapping row, the host filling it, the port 88px, the card's field look. */
 .settings.pane .settings__devices [data-for=join-form] { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; border-radius: 0; border-width: 1px 0 0; }

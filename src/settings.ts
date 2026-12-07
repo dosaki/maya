@@ -59,6 +59,8 @@ export interface AssistantLink {
   mirror?: "allowed" | "refused" | "unsupported" | null;
   /** The word the main listens for, from its last board; none from an older main. */
   wakeWord?: string | null;
+  /** The connection runs through the relay, not the LAN. */
+  viaRelay?: boolean;
 }
 
 /** The live `network_status`/`network` event payload. */
@@ -77,6 +79,10 @@ export interface NetworkStatus {
   codeUsedUp?: boolean;
   /** This Maya was updated to secure pairing and must pair again. */
   pairAgain?: boolean;
+  /** A main's link to its group's relay; none without a relay. */
+  relay?: { address: string; account: string; state: "connecting" | "connected" | "unreachable" | "loginInvalid"; error?: string | null } | null;
+  /** The group's relay as configured, on every role: where a device goes when away. */
+  relayInfo?: { address: string; account: string } | null;
 }
 
 /**
@@ -212,6 +218,10 @@ export interface SettingsModel {
   networkPromoting?: boolean;
   /** The device whose Join form is open, and what was typed in it. */
   devicesJoining?: string | null;
+  /** What is typed in the Relay form, why the last Join or Stop failed, and whether one is running. */
+  devicesRelayDraft?: { address: string; account: string; password: string };
+  devicesRelayError?: string | null;
+  devicesRelayBusy?: boolean;
   /** This Maya's listening port as a main. */
   networkPort?: number;
   /** The assistant's target: the main's host/address. */
@@ -339,6 +349,8 @@ export interface SettingsHandlers {
   onMirror(id: string, on: boolean): void;
   onPromote(id: string): void;
   onPromoteCancel(): void;
+  onRelayJoin(address: string, account: string, password: string): Promise<boolean> | void;
+  onRelayForget(): void;
   onNewKeyAsk(): void;
   onNewKey(): void;
   onNewKeyCancel(): void;
@@ -2275,7 +2287,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       ? model.networkError
       : net.role === "assistant"
         ? net.assistant.connected
-          ? `Connected to ${net.assistant.mainName ?? ""}`
+          ? `Connected to ${net.assistant.mainName ?? ""}${net.assistant.viaRelay ? " via relay" : ""}`
           : net.assistant.error && !net.assistant.retrying
             ? net.assistant.error
             : "Reconnecting…"
@@ -2355,6 +2367,10 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       set promote(v) { model.networkPromote = v; },
       get promoting() { return !!model.networkPromoting; },
       set promoting(v) { model.networkPromoting = v; },
+      get relayDraft() { return model.devicesRelayDraft; },
+      set relayDraft(v) { model.devicesRelayDraft = v; },
+      get relayError() { return model.devicesRelayError ?? null; },
+      get relayBusy() { return !!model.devicesRelayBusy; },
     };
     const dh: DevicesHandlers = h;
     devices.append(renderDevices(net, view, dh, nowMs, thisComputerLower()));
@@ -2829,6 +2845,36 @@ export async function initSettings(): Promise<void> {
       model.network = await invoke<NetworkStatus>("network_join", { key, host, port });
       model.devicesJoining = null;
     }),
+    onRelayJoin: async (address, account, password) => {
+      model.devicesRelayError = null;
+      model.devicesRelayBusy = true;
+      paint();
+      let ok = false;
+      try {
+        model.network = await invoke<NetworkStatus>("network_relay_join", { address, account, password });
+        model.devicesRelayDraft = { address: "", account: "", password: "" };
+        ok = true;
+      } catch (e) {
+        model.devicesRelayError = String(e);
+      }
+      model.devicesRelayBusy = false;
+      paint();
+      return ok;
+    },
+    onRelayForget: async () => {
+      model.devicesRelayError = null;
+      model.devicesRelayBusy = true;
+      paint();
+      try {
+        model.network = await invoke<NetworkStatus>("network_relay_forget");
+      } catch (e) {
+        // The relay is cleared here even when it could not be told: read the status again.
+        model.devicesRelayError = String(e);
+        try { model.network = await invoke<NetworkStatus>("network_status"); } catch { /* keep the old status */ }
+      }
+      model.devicesRelayBusy = false;
+      paint();
+    },
     onMakeMain: (id) => {
       model.networkPromote = id;
       paint();

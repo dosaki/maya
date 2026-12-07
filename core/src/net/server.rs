@@ -735,6 +735,12 @@ impl ServerHandle {
         lock(&self.shared).status(now_ms())
     }
 
+    /// The group as the members get it, with this main's own entry: what a
+    /// relay is handed on a join.
+    pub fn wire_group(&self) -> GroupCopy {
+        lock(&self.shared).wire()
+    }
+
     pub fn boards(&self) -> Vec<RemoteBoard> {
         lock(&self.shared).boards.clone()
     }

@@ -92,6 +92,8 @@ const handlers = () => ({
   onMakeMain: vi.fn(),
   onPromote: vi.fn(),
   onPromoteCancel: vi.fn(),
+  onRelayJoin: vi.fn(),
+  onRelayForget: vi.fn(),
   onNewKeyAsk: vi.fn(),
   onNewKey: vi.fn(),
   onNewKeyCancel: vi.fn(),
@@ -789,7 +791,7 @@ describe("renderSettings", () => {
   it("puts a device's buttons in their own group after its name, state and mirror switch", () => {
     const assistants = [{ id: "a1", name: "Iris", hostname: "iris", platform: "android", address: "192.168.55.99", connected: true, lastSeen: null, canLead: true, wantsMirror: true, mirror: true }];
     const el = renderSettings({ ...voiceBase, networkRole: "main", network: { ...voiceBase.network, role: "main", assistants } }, handlers());
-    const row = el.querySelector(".settings__assistant")!;
+    const row = el.querySelector(".settings__assistant:not([data-row=relay])")!;
     expect(row.querySelector(".settings__device-name")?.textContent).toBe("Iris");
     expect(row.querySelector(".settings__device-meta")?.textContent).toBe("Android, 192.168.55.99");
     expect(row.querySelector(".settings__state--on")?.textContent).toBe("Connected");
@@ -1085,7 +1087,7 @@ describe("Network settings", () => {
     expect(err?.textContent).toBe("Could not listen on port 4127: Address already in use (os error 48). Choose another port.");
     expect(el.querySelector("select[name=networkRole]")!.closest(".settings__card")!.contains(err)).toBe(true);
     expect(err!.closest(".settings__row--foot")).not.toBeNull();
-    expect(el.querySelector(".settings__assistant")?.textContent).toContain("laptop");
+    expect(el.querySelector(".settings__assistant:not([data-row=relay])")?.textContent).toContain("laptop");
     const plain = renderSettings({ ...voiceBase, networkRole: "main" }, handlers());
     expect(plain.querySelector(".settings__error[data-for=network]")).toBeNull();
     expect(plain.querySelector("button[data-action=regenerate-code]")?.textContent).toBe("Show pairing code");
@@ -1129,8 +1131,16 @@ describe("Network settings", () => {
       },
       handlers(),
     );
-    const rows = [...el.querySelectorAll(".settings__assistant")].map((r) => [r.querySelector(".settings__device-name")?.textContent, r.querySelector(".settings__device-meta")?.textContent, r.querySelector(".settings__state")?.textContent]);
+    const rows = [...el.querySelectorAll(".settings__assistant:not([data-row=relay])")].map((r) => [r.querySelector(".settings__device-name")?.textContent, r.querySelector(".settings__device-meta")?.textContent, r.querySelector(".settings__state")?.textContent]);
     expect(rows).toEqual([["Gnowee", "macOS, 192.168.55.70", "Connected"], ["desk", "macOS", "Never connected"]]);
+  });
+
+  it("says via relay on the link line", () => {
+    const el = renderSettings(
+      { ...voiceBase, networkRole: "assistant", networkMainHost: "m.local", networkMainPort: 4127, networkName: "laptop", network: { role: "assistant", code: null, assistants: [], assistant: { connected: true, mainName: "desk", error: null, viaRelay: true } } },
+      handlers(),
+    );
+    expect(el.querySelector(".settings__status--network")?.textContent).toBe("Connected to desk via relay");
   });
 
   it("role assistant shows host, port, name, code, Pair and the status line", () => {

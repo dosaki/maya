@@ -14,6 +14,8 @@ const handlers = (): DevicesHandlers => ({
   onMirror: vi.fn(),
   onPromote: vi.fn(),
   onPromoteCancel: vi.fn(),
+  onRelayJoin: vi.fn(),
+  onRelayForget: vi.fn(),
 });
 const model = (extra: Partial<DevicesModel> = {}): DevicesModel => ({ joining: null, joinHost: "", joinPort: 0, promote: null, promoting: false, ...extra });
 const dev = (extra: Partial<DeviceRow>): DeviceRow => ({ id: "x", key: "kx", name: "x", hostname: "x", platform: "macos", address: "", lastSeen: null, isMain: false, isSelf: false, ...extra });
@@ -272,5 +274,100 @@ describe("renderDevices markup", () => {
     expect(form.querySelector("[data-action=join-cancel]")!.className).toBe("settings__btn settings__btn--quiet");
     expect(form.querySelector("input[name=join-host]")!.getAttribute("aria-label")).toBe("Host or address");
     expect(form.querySelector("input[name=join-port]")!.getAttribute("aria-label")).toBe("Port");
+  });
+});
+
+describe("the Relay row", () => {
+  const mainSelf = { ...me, isMain: true };
+  const mainStatus = (extra: Partial<NetworkStatus> = {}): NetworkStatus => ({ role: "main", code: null, assistants: [], devices: [mainSelf], assistant: { connected: false, mainName: null, error: null }, ...extra });
+  const type = (el: HTMLElement, name: string, value: string) => {
+    const i = el.querySelector<HTMLInputElement>(`input[name=relay-${name}]`)!;
+    i.value = value;
+    i.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+
+  it("shows the join form on a main with no relay", () => {
+    const el = renderDevices(mainStatus(), model(), handlers(), 1000);
+    const row = el.querySelector("[data-row=relay]")!;
+    expect(row).not.toBeNull();
+    for (const n of ["address", "account"]) expect(row.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)!.type).toBe("text");
+    expect(row.querySelector<HTMLInputElement>("input[name=relay-password]")!.type).toBe("password");
+    expect(row.querySelector("[data-action=relay-join]")!.textContent).toBe("Join");
+  });
+
+  it("Join is disabled until address, account and password are filled, then hands them over", () => {
+    const h = handlers();
+    const el = renderDevices(mainStatus(), model(), h, 1000);
+    const join = () => el.querySelector<HTMLButtonElement>("[data-action=relay-join]")!;
+    expect(join().disabled).toBe(true);
+    type(el, "address", "relay.example.com");
+    type(el, "account", "team");
+    expect(join().disabled).toBe(true);
+    type(el, "password", "  ");
+    type(el, "password", "s3cret");
+    expect(join().disabled).toBe(false);
+    join().click();
+    expect(h.onRelayJoin).toHaveBeenCalledWith("relay.example.com", "team", "s3cret");
+  });
+
+  it("shows the relay state and Stop using the relay once joined", () => {
+    const h = handlers();
+    const info = { address: "relay.example.com", account: "team" };
+    const states: [NonNullable<NetworkStatus["relay"]>["state"], string, string][] = [
+      ["connected", "Connected", "on"],
+      ["connecting", "Connecting…", "off"],
+      ["unreachable", "Can't reach relay.example.com", "off"],
+      ["loginInvalid", "Login no longer valid", "off"],
+    ];
+    for (const [state, text, tone] of states) {
+      const el = renderDevices(mainStatus({ relayInfo: info, relay: { ...info, state } }), model(), h, 1000);
+      const row = el.querySelector("[data-row=relay]")!;
+      expect(row.textContent).toContain("relay.example.com · team");
+      expect(row.querySelector(`.settings__state--${tone}`)!.textContent).toBe(text);
+      expect(row.querySelector("input")).toBeNull();
+    }
+    const el = renderDevices(mainStatus({ relayInfo: info, relay: { ...info, state: "connected" } }), model(), h, 1000);
+    el.querySelector<HTMLButtonElement>("[data-action=relay-forget]")!.click();
+    expect(el.querySelector("[data-action=relay-forget]")!.textContent).toBe("Stop using the relay");
+    expect(h.onRelayForget).toHaveBeenCalled();
+  });
+
+  it("shows Through … when away on a device that is not the main, with no buttons", () => {
+    const net = { ...status(true, [desk, me]), relayInfo: { address: "relay.example.com", account: "team" } };
+    const row = renderDevices(net, model(), handlers(), 1000).querySelector("[data-row=relay]")!;
+    expect(row.textContent).toContain("Through relay.example.com when away");
+    expect(row.querySelector("button")).toBeNull();
+    expect(row.querySelector("input")).toBeNull();
+  });
+
+  it("shows no relay row when the group has none and this is not the main", () => {
+    expect(renderDevices(status(true, [desk, me]), model(), handlers(), 1000).querySelector("[data-row=relay]")).toBeNull();
+  });
+
+  it("keeps the typed password across a repaint and clears it after a successful Join", async () => {
+    const m = model();
+    let ok: (v: boolean) => void = () => undefined;
+    const h = handlers();
+    h.onRelayJoin = vi.fn(() => new Promise<boolean>((r) => { ok = r; }));
+    const old = renderDevices(mainStatus(), m, h, 1000);
+    type(old, "address", "relay.example.com");
+    type(old, "account", "team");
+    type(old, "password", "s3cret");
+    const row = old.querySelector("[data-row=relay]");
+    morph(old, renderDevices(mainStatus(), m, h, 2000));
+    expect(old.querySelector("[data-row=relay]")).toBe(row);
+    expect(old.querySelector<HTMLInputElement>("input[name=relay-password]")!.value).toBe("s3cret");
+    expect(old.querySelector<HTMLButtonElement>("[data-action=relay-join]")!.disabled).toBe(false);
+    old.querySelector<HTMLButtonElement>("[data-action=relay-join]")!.click();
+    ok(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(old.querySelector<HTMLInputElement>("input[name=relay-password]")!.value).toBe("");
+    expect(old.querySelector<HTMLInputElement>("input[name=relay-address]")!.value).toBe("relay.example.com");
+  });
+
+  it("shows why a Join or Stop failed in the row", () => {
+    const el = renderDevices(mainStatus(), model({ relayError: "Could not reach relay.example.com" }), handlers(), 1000);
+    expect(el.querySelector("[data-row=relay] [data-for=relay-error]")!.textContent).toBe("Could not reach relay.example.com");
   });
 });
