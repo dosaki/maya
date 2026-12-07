@@ -23,8 +23,8 @@ pub fn relay_url(address: &str) -> String {
     format!("wss://{address}/")
 }
 
-/// One message, without its version.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// One message, without its version. Its `Debug` hides `Login`'s password.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(tag = "t", rename_all = "camelCase")]
 pub enum RelayMsg {
     /// A Maya opens an account's first session with the account's password.
@@ -49,6 +49,24 @@ pub enum RelayMsg {
     Refused { reason: String },
     /// A keep-alive.
     Ping,
+}
+
+impl std::fmt::Debug for RelayMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelayMsg::Login { account, .. } => f.debug_struct("Login").field("account", account).field("password", &"***").finish(),
+            RelayMsg::Hello { account, version } => f.debug_struct("Hello").field("account", account).field("version", version).finish(),
+            RelayMsg::Group { copy } => f.debug_struct("Group").field("copy", copy).finish(),
+            RelayMsg::Reachable => f.write_str("Reachable"),
+            RelayMsg::Connect { key } => f.debug_struct("Connect").field("key", key).finish(),
+            RelayMsg::Incoming { id, key } => f.debug_struct("Incoming").field("id", id).field("key", key).finish(),
+            RelayMsg::Accept { id } => f.debug_struct("Accept").field("id", id).finish(),
+            RelayMsg::Forget => f.write_str("Forget"),
+            RelayMsg::Ok { version } => f.debug_struct("Ok").field("version", version).finish(),
+            RelayMsg::Refused { reason } => f.debug_struct("Refused").field("reason", reason).finish(),
+            RelayMsg::Ping => f.write_str("Ping"),
+        }
+    }
 }
 
 /// A message as it goes on the wire: the version, then the message.
@@ -124,6 +142,18 @@ mod tests {
         assert_eq!(decode("nope"), Err(Decoded::Malformed));
         assert_eq!(decode(r#"{"t":"reachable"}"#), Err(Decoded::Malformed), "no version");
         assert_eq!(decode(r#"{"relay":1,"t":"somethingNew"}"#), Err(Decoded::Malformed), "unknown message");
+    }
+
+    #[test]
+    fn debug_never_shows_the_login_password() {
+        let m = RelayMsg::Login { account: "tiago".into(), password: "hunter2 hunter2".into() };
+        let shown = format!("{m:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("tiago") && shown.contains("***"), "{shown}");
+        let wrapped = format!("{:?}", Envelope { relay: 1, msg: m });
+        assert!(!wrapped.contains("hunter2"), "{wrapped}");
+        assert_eq!(format!("{:?}", RelayMsg::Accept { id: "7".into() }), r#"Accept { id: "7" }"#);
+        assert_eq!(format!("{:?}", RelayMsg::Ping), "Ping");
     }
 
     #[test]

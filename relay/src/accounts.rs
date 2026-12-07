@@ -72,6 +72,36 @@ impl std::fmt::Debug for Accounts {
     }
 }
 
+/// The hash an unknown name is checked against, so a login for a name
+/// that does not exist costs as much as one for a name that does.
+fn dummy_hash() -> &'static str {
+    static DUMMY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    // A random password nobody knows; the check refuses even if it matched.
+    DUMMY.get_or_init(|| hash_password(SaltString::generate(&mut argon2::password_hash::rand_core::OsRng).as_str()).unwrap_or_default())
+}
+
+/// The password check of one login, made outside any lock.
+pub struct LoginCheck {
+    /// The account's Argon2id hash; `None` for an unknown name, which is
+    /// checked against the dummy and never passes.
+    hash: Option<String>,
+}
+
+impl LoginCheck {
+    /// The hash this check verifies against: the account's or the dummy.
+    pub fn hash(&self) -> &str {
+        self.hash.as_deref().unwrap_or_else(|| dummy_hash())
+    }
+
+    /// Runs Argon2: whether `password` is the account's.
+    pub fn verify(&self, password: &str) -> bool {
+        let ok = PasswordHash::new(self.hash())
+            .map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
+            .unwrap_or(false);
+        ok && self.hash.is_some()
+    }
+}
+
 /// Hashes a password with Argon2id and a fresh salt.
 fn hash_password(password: &str) -> Result<String, String> {
     let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
@@ -119,6 +149,11 @@ impl Accounts {
         })
     }
 
+    /// The accounts file this was loaded from.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Adds an account; refuses a name that is taken.
     pub fn add(&mut self, name: &str, password: &str) -> Result<(), String> {
         if self.accounts.contains_key(name) {
@@ -151,7 +186,21 @@ impl Accounts {
 
     /// Checks a password, counting wrong ones and locking after five.
     pub fn login(&mut self, name: &str, password: &str, now: Instant) -> Result<(), LoginError> {
-        let Some(account) = self.accounts.get(name) else { return Err(LoginError::Wrong) };
+        let check = self.begin_login(name, now)?;
+        let ok = check.verify(password);
+        self.finish_login(name, ok, now)
+    }
+
+    /// The first half of a login: refuses a locked account and counts this
+    /// attempt as wrong until `finish_login` says otherwise, so attempts in
+    /// flight at once still lock after five. The Argon2 check happens on the
+    /// returned `LoginCheck`, outside any lock the caller holds. An unknown
+    /// name gets a check against a dummy hash, which costs the same and
+    /// never passes.
+    pub fn begin_login(&mut self, name: &str, now: Instant) -> Result<LoginCheck, LoginError> {
+        let Some(account) = self.accounts.get(name) else {
+            return Ok(LoginCheck { hash: None });
+        };
         let entry = self.lockouts.by_name.entry(name.to_string()).or_default();
         if let Some(until) = entry.1 {
             if now < until {
@@ -159,14 +208,24 @@ impl Accounts {
             }
             *entry = (0, None);
         }
-        let ok = PasswordHash::new(&account.hash)
-            .map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok())
-            .unwrap_or(false);
+        if entry.0 >= MAX_WRONG {
+            return Err(LoginError::Locked);
+        }
+        entry.0 += 1;
+        Ok(LoginCheck { hash: Some(account.hash.clone()) })
+    }
+
+    /// The second half of a login: `ok` is what the `LoginCheck` found. A
+    /// right password clears the count; the fifth wrong one locks the name.
+    pub fn finish_login(&mut self, name: &str, ok: bool, now: Instant) -> Result<(), LoginError> {
+        if !self.accounts.contains_key(name) {
+            return Err(LoginError::Wrong);
+        }
+        let entry = self.lockouts.by_name.entry(name.to_string()).or_default();
         if ok {
             *entry = (0, None);
             return Ok(());
         }
-        entry.0 += 1;
         if entry.0 >= MAX_WRONG {
             entry.1 = Some(now + LOCK_FOR);
         }
@@ -323,6 +382,27 @@ mod tests {
             let _ = a.login("t", "wrong wrong wrong", now);
         }
         a.reload_from(Accounts::load(&path).unwrap());
+        assert_eq!(a.login("t", PW, now), Err(LoginError::Locked));
+    }
+
+    #[test]
+    fn an_unknown_name_still_spends_an_argon2_check() {
+        let mut a = one();
+        let check = a.begin_login("nobody", Instant::now()).unwrap();
+        assert!(check.hash().starts_with("$argon2id$"), "a dummy hash is verified");
+        assert!(!check.verify(PW), "never accepted, whatever the password");
+        assert_eq!(a.finish_login("nobody", true, Instant::now()), Err(LoginError::Wrong));
+    }
+
+    #[test]
+    fn a_login_in_flight_counts_toward_the_lock() {
+        let mut a = one();
+        let now = Instant::now();
+        let checks: Vec<LoginCheck> = (0..5).map(|_| a.begin_login("t", now).unwrap()).collect();
+        assert_eq!(a.begin_login("t", now).err(), Some(LoginError::Locked), "five already in flight");
+        for c in &checks {
+            assert_eq!(a.finish_login("t", c.verify("wrong wrong wrong"), now), Err(LoginError::Wrong));
+        }
         assert_eq!(a.login("t", PW, now), Err(LoginError::Locked));
     }
 
