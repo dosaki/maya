@@ -19,13 +19,14 @@ use std::net::TcpStream;
 /// What Maya's WebSockets run over: a plain socket on the LAN, TLS to the relay.
 pub type Stream = tungstenite::stream::MaybeTlsStream<TcpStream>;
 
-/// The TCP socket under `s`, whichever variant it is: for timeouts and the like.
-pub fn tcp_of(s: &Stream) -> &TcpStream {
+/// The TCP socket under `s`, whichever variant it is: for timeouts and the
+/// like. `None` for a variant Maya never builds.
+pub fn tcp_of(s: &Stream) -> Option<&TcpStream> {
     use tungstenite::stream::MaybeTlsStream as M;
     match s {
-        M::Plain(t) => t,
-        M::Rustls(t) => t.get_ref(),
-        _ => unreachable!("only plain and rustls streams are built"),
+        M::Plain(t) => Some(t),
+        M::Rustls(t) => Some(t.get_ref()),
+        _ => None,
     }
 }
 

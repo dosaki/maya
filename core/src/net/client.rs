@@ -546,7 +546,9 @@ fn connect(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant) -> Resu
     loop {
         match attempt {
             Ok((ws, _)) => {
-                tcp_of(ws.get_ref()).set_nonblocking(false).map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                if let Some(t) = tcp_of(ws.get_ref()) {
+                    t.set_nonblocking(false).map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                }
                 return Ok(ws);
             }
             Err(HandshakeError::Interrupted(mid)) => {
@@ -755,7 +757,7 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
         }
         // A live terminal on the link, either way, has its frames go out within `LIVE_TICK`.
         let want = live::tick_for(!streams.subs.is_empty() || notify.live(), TICK);
-        if want != tick && tcp_of(ch.ws.get_ref()).set_read_timeout(Some(want)).is_ok() {
+        if want != tick && tcp_of(ch.ws.get_ref()).is_some_and(|t| t.set_read_timeout(Some(want)).is_ok()) {
             tick = want;
         }
         match ch.read() {

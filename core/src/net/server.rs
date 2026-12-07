@@ -1113,7 +1113,9 @@ fn upgrade(ctx: &Ctx, stream: TcpStream, deadline: Instant) -> Result<Ws, String
     loop {
         match attempt {
             Ok(ws) => {
-                tcp_of(ws.get_ref()).set_nonblocking(false).map_err(|e| e.to_string())?;
+                if let Some(t) = tcp_of(ws.get_ref()) {
+                    t.set_nonblocking(false).map_err(|e| e.to_string())?;
+                }
                 return Ok(ws);
             }
             Err(HandshakeError::Interrupted(mid)) => {
@@ -1534,7 +1536,7 @@ fn pump(ctx: &Ctx, ch: &mut Chan, link: &Link) -> String {
         }
         // A live terminal on the link, viewed or relayed, has its frames go out within `LIVE_TICK`.
         let want = live::tick_for(!link.terms.borrow().is_empty() || link.relaying(), TICK);
-        if want != tick && tcp_of(ch.ws.get_ref()).set_read_timeout(Some(want)).is_ok() {
+        if want != tick && tcp_of(ch.ws.get_ref()).is_some_and(|t| t.set_read_timeout(Some(want)).is_ok()) {
             tick = want;
         }
         match ch.read() {

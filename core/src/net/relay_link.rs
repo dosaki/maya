@@ -2,7 +2,7 @@
 //! client built on it.
 use super::protocol::PRE_AUTH_FRAME;
 use super::relay_proto::relay_url;
-use super::Stream;
+use super::{tcp_of, Stream};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -11,6 +11,8 @@ use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Connector, HandshakeError, WebSocket};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The read timeout of an open link, the LAN client's tick.
+const READ_TICK: Duration = Duration::from_millis(100);
 
 /// Roots the tests trust instead of the web's, set by `trust_for_tests`.
 #[cfg(feature = "test-hooks")]
@@ -41,8 +43,8 @@ fn with_port(address: &str) -> String {
 }
 
 /// A TLS WebSocket to the relay at `address` (a host name with an optional
-/// `:port`), checked against the web's roots. The upgrade is blocking, bounded
-/// by `deadline`; the caller sets the timeouts it wants on the socket after.
+/// `:port`), checked against the web's roots. The upgrade polls `stop` and
+/// `deadline`; the socket comes back blocking, with the LAN client's timeouts.
 pub fn open(address: &str, deadline: Instant, stop: &AtomicBool) -> Result<WebSocket<Stream>, String> {
     open_with(address, deadline, stop, roots())
 }
@@ -62,9 +64,6 @@ fn open_with(address: &str, deadline: Instant, stop: &AtomicBool, roots: Arc<rus
     }
     let tcp = tcp.ok_or_else(unreachable)?;
     let _ = tcp.set_nodelay(true);
-    let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-    let _ = tcp.set_read_timeout(Some(left));
-    let _ = tcp.set_write_timeout(Some(left));
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS is not available: {e}"))?
@@ -72,14 +71,28 @@ fn open_with(address: &str, deadline: Instant, stop: &AtomicBool, roots: Arc<rus
         .with_no_client_auth();
     // Small until the relay is trusted with more, as on the LAN.
     let ws_config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
+    // Non-blocking for the upgrade, as on the LAN (`client::connect`): the loop
+    // below checks `stop` and `deadline` on every turn.
+    tcp.set_nonblocking(true).map_err(|_| unreachable())?;
     let mut attempt = tungstenite::client_tls_with_config(relay_url(address), tcp, Some(ws_config), Some(Connector::Rustls(Arc::new(cfg))));
     loop {
         match attempt {
-            Ok((ws, _)) => return Ok(ws),
+            Ok((ws, _)) => {
+                if let Some(t) = tcp_of(ws.get_ref()) {
+                    t.set_nonblocking(false).map_err(|_| unreachable())?;
+                    let _ = t.set_read_timeout(Some(READ_TICK));
+                    let _ = t.set_write_timeout(Some(Duration::from_secs(5)));
+                }
+                return Ok(ws);
+            }
             Err(HandshakeError::Interrupted(mid)) => {
-                if stop.load(Ordering::Relaxed) || Instant::now() > deadline {
+                if stop.load(Ordering::Relaxed) {
+                    return Err("stopped".into());
+                }
+                if Instant::now() > deadline {
                     return Err(format!("{address} did not answer as a relay."));
                 }
+                std::thread::sleep(super::secure::HANDSHAKE_POLL);
                 attempt = mid.handshake();
             }
             Err(HandshakeError::Failure(e)) => return Err(failure(address, e)),
@@ -162,5 +175,35 @@ mod tests {
         let (port, _cert) = echo_server();
         let e = open(&format!("localhost:{port}"), soon(), &AtomicBool::new(false)).unwrap_err();
         assert!(e.contains("certificate"), "{e}");
+    }
+
+    /// A server that takes the TCP connection and never says a word.
+    fn silent_server() -> (u16, TcpListener) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        (l.local_addr().unwrap().port(), l)
+    }
+
+    #[test]
+    fn a_relay_that_never_answers_ends_at_the_deadline() {
+        let (port, _l) = silent_server();
+        let t = Instant::now();
+        let e = open(&format!("localhost:{port}"), Instant::now() + Duration::from_millis(500), &AtomicBool::new(false)).unwrap_err();
+        assert!(e.contains("did not answer"), "{e}");
+        assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn stop_ends_the_upgrade_at_once() {
+        let (port, _l) = silent_server();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            s2.store(true, Ordering::Relaxed);
+        });
+        let t = Instant::now();
+        let e = open(&format!("localhost:{port}"), Instant::now() + Duration::from_secs(30), &stop).unwrap_err();
+        assert_eq!(e, "stopped");
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 }
