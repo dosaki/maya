@@ -24,4 +24,6 @@ rand.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 maya-core = { path = "../core", features = ["test-hooks"] }
