@@ -123,9 +123,13 @@ Joining again (a new login after a reset) works the same way.
 
 **Keeping it in step.** Every later connection proves a key the same way
 and states its group version. The relay lets it in only if the key is a
-live member of the account's group (not a tombstone). A member may send
-`group` with a newer version; the relay takes it. So a device removed on
-any Maya is shut out once any member connects with the newer copy.
+live member of the account's group (not a tombstone). A member may then
+send `group` with a newer version. The relay applies the rules every Maya
+applies: a newer copy from the Maya holding the control socket (the main)
+replaces its copy, and a copy from any other member contributes its
+removals only (`group::merge_copy`). So a device removed on any Maya is
+shut out once any member connects with the newer copy, and no member but
+the main can add one.
 
 **Telling the devices.** `NetworkConfig` gains `relay: Option<RelayInfo
 { address, account }>`, and the group sync carries it (a new field on
@@ -151,7 +155,8 @@ main opens its control socket and the old one closes its own.
    relay is set (today's limit otherwise).
 2. **Then the relay:** TLS, prove its key, `connect <main_key>` with the
    main key it pinned.
-3. The relay sends `incoming <id>` on that main's control socket. The
+3. The relay sends `incoming <id> <device key>` on that main's control
+   socket (the key the device proved, so the main can cap per key). The
    main opens a **data socket**: TLS, prove its key, `accept <id>`. The
    relay joins the two and from then on copies each WebSocket message,
    unchanged, until either side closes; it closes the other side then.
@@ -204,10 +209,10 @@ Caddy faces the internet.
 | Maya | `group {copy}` | A newer group copy |
 | main | `reachable` | This socket is the control socket |
 | device | `connect {key}` | Join me to the Maya with this key |
-| relay | `incoming {id}` | On the control socket |
+| relay | `incoming {id, key}` | On the control socket |
 | main | `accept {id}` | This socket is the data socket for `id` |
 | main | `forget` | Delete the account's group |
-| relay | `ok` / `refused {reason}` | The answer to each step |
+| relay | `ok {version}` / `refused {reason}` | The answer to each step (`version`: the relay's group version) |
 
 After `accept`, the relay sends nothing of its own on either socket.
 
@@ -236,11 +241,14 @@ each other: "Update the relay" or "Update Maya", never half-working.
 **Core (`core/src/net`),** shared by the desktop app, the phone and the
 CLI:
 
-- A `Link` enum, plain TCP or TLS (`rustls` with
-  `rustls-platform-verifier`, already in the tree through `ureq`),
-  replaces `TcpStream` under `WebSocket<…>` in `client.rs`, `server.rs`
-  and `secure.rs`. It passes read and write timeouts to the TCP socket
-  underneath, which the code relies on.
+- `tungstenite::stream::MaybeTlsStream<TcpStream>` (plain TCP or TLS)
+  replaces `TcpStream` under `WebSocket<…>` in `client.rs` and
+  `server.rs`; a helper reaches the TCP socket underneath for the read
+  and write timeouts the code relies on. TLS is `rustls` with the `ring`
+  provider and the `webpki-roots` certificate list, both already in the
+  tree through `ureq`. Not `rustls-platform-verifier`: on Android it needs
+  JNI set-up the phone does not do, and a relay's certificate comes from
+  Let's Encrypt, which `webpki-roots` trusts.
 - `relay_link.rs`: Join, the control socket and its `incoming` →
   accepted connection, dialling through the relay, sending `group`.
 - The server takes connections from the LAN listener and from the relay
@@ -335,6 +343,7 @@ everything. The README links to it.
 - The relay's port (4128) and its limits (10 s, 32 and 256 sockets, 5
   wrong passwords for 15 minutes).
 - `forget` deletes the account's group but keeps the account.
-- The relay accepts a newer group copy from any live member, not only the
-  main: it does not know which member is the main, and this matches the
-  group's rule that a trusted device can do what a trusted device can.
+- The relay treats the Maya holding the control socket as the main for
+  group copies (whole copies from it, removals only from the others), as
+  every Maya treats its main.
+- TLS trusts `webpki-roots`, not the OS store (see section 4).
