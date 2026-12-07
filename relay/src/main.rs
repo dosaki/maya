@@ -1,9 +1,12 @@
 use maya_relay::accounts::Accounts;
 use std::path::PathBuf;
 
+/// Where the relay keeps its data when `--data` is not given.
 const DEFAULT_DATA: &str = "/var/lib/maya-relay";
+/// The address `serve` listens on when `--listen` is not given.
 const DEFAULT_LISTEN: &str = "127.0.0.1:4128";
 
+/// The text shown for a wrong command line.
 fn usage() -> String {
     "Usage:\n  maya-relay serve [--listen ADDR] [--data DIR]\n  maya-relay account add|password|remove <name> [--data DIR]\n  maya-relay account list [--data DIR]".into()
 }
@@ -24,6 +27,7 @@ fn options(args: &[String]) -> Result<(Vec<String>, PathBuf, String), String> {
     Ok((rest, data, listen))
 }
 
+/// Asks for a password twice and checks it is long enough.
 fn new_password() -> Result<String, String> {
     let first = rpassword::prompt_password("Password: ").map_err(|e| format!("Could not read the password: {e}"))?;
     let again = rpassword::prompt_password("Again: ").map_err(|e| format!("Could not read the password: {e}"))?;
@@ -36,6 +40,7 @@ fn new_password() -> Result<String, String> {
     Ok(first)
 }
 
+/// Runs one `account` subcommand against the accounts file in `data`.
 fn account(args: &[String], data: PathBuf) -> Result<(), String> {
     let path = data.join("accounts.json");
     let mut accounts = Accounts::load(&path)?;
@@ -65,6 +70,7 @@ fn account(args: &[String], data: PathBuf) -> Result<(), String> {
     }
 }
 
+/// Parses the command line and runs it.
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (rest, data, _listen) = options(&args)?;
@@ -75,6 +81,7 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// Runs the command and exits 1 with its message on an error.
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");

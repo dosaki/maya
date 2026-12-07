@@ -10,12 +10,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Wrong passwords in a row that lock an account.
 const MAX_WRONG: u32 = 5;
+/// How long a locked account refuses every login.
 const LOCK_FOR: Duration = Duration::from_secs(15 * 60);
 
+/// One account: its password hash and the group copy its Mayas share.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Account {
+    /// The Argon2id hash of the password, never the password.
     pub hash: String,
+    /// The group the account's Mayas share, once one has logged in.
     #[serde(default)]
     pub group: Option<GroupCopy>,
 }
@@ -26,14 +31,19 @@ impl std::fmt::Debug for Account {
     }
 }
 
+/// Why a login was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoginError {
+    /// The name or the password is wrong.
     Wrong,
+    /// Too many wrong passwords: the account is locked for a while.
     Locked,
 }
 
+/// The accounts file as it is stored.
 #[derive(Serialize, Deserialize, Default)]
 struct Stored {
+    /// The accounts, by name.
     #[serde(default)]
     accounts: BTreeMap<String, Account>,
 }
@@ -41,13 +51,18 @@ struct Stored {
 /// Wrong-password counts, by account name. Never persisted.
 #[derive(Default)]
 struct Lockouts {
+    /// Per account name: wrong passwords in a row, and when a lock ends.
     by_name: BTreeMap<String, (u32, Option<Instant>)>,
 }
 
+/// The accounts in memory, with the lockout counters beside them.
 #[derive(Default)]
 pub struct Accounts {
+    /// The accounts file this was loaded from.
     path: PathBuf,
+    /// The accounts, by name.
     accounts: BTreeMap<String, Account>,
+    /// Wrong-password counts; not stored.
     lockouts: Lockouts,
 }
 
@@ -57,6 +72,7 @@ impl std::fmt::Debug for Accounts {
     }
 }
 
+/// Hashes a password with Argon2id and a fresh salt.
 fn hash_password(password: &str) -> Result<String, String> {
     let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
     Argon2::default()
@@ -86,6 +102,7 @@ impl Accounts {
         self.lockouts.by_name.retain(|n, _| names.contains(n));
     }
 
+    /// Writes the accounts file, readable by its owner only.
     pub fn save(&self) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&Stored { accounts: self.accounts.clone() })
             .map_err(|e| format!("Could not write the accounts: {e}"))?;
@@ -102,6 +119,7 @@ impl Accounts {
         })
     }
 
+    /// Adds an account; refuses a name that is taken.
     pub fn add(&mut self, name: &str, password: &str) -> Result<(), String> {
         if self.accounts.contains_key(name) {
             return Err("That account already exists.".into());
@@ -111,6 +129,7 @@ impl Accounts {
         Ok(())
     }
 
+    /// Gives an existing account a new password and clears its lockout.
     pub fn set_password(&mut self, name: &str, password: &str) -> Result<(), String> {
         let hash = hash_password(password)?;
         let a = self.accounts.get_mut(name).ok_or("There is no such account.")?;
@@ -119,15 +138,18 @@ impl Accounts {
         Ok(())
     }
 
+    /// Removes an account and its group copy.
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
         self.lockouts.by_name.remove(name);
         self.accounts.remove(name).map(|_| ()).ok_or_else(|| "There is no such account.".to_string())
     }
 
+    /// The account names, in order.
     pub fn list(&self) -> Vec<String> {
         self.accounts.keys().cloned().collect()
     }
 
+    /// Checks a password, counting wrong ones and locking after five.
     pub fn login(&mut self, name: &str, password: &str, now: Instant) -> Result<(), LoginError> {
         let Some(account) = self.accounts.get(name) else { return Err(LoginError::Wrong) };
         let entry = self.lockouts.by_name.entry(name.to_string()).or_default();
@@ -151,10 +173,12 @@ impl Accounts {
         Err(LoginError::Wrong)
     }
 
+    /// The group copy of an account, if it has one.
     pub fn group(&self, name: &str) -> Option<&GroupCopy> {
         self.accounts.get(name).and_then(|a| a.group.as_ref())
     }
 
+    /// Sets the whole group copy of an account.
     pub fn set_group(&mut self, name: &str, copy: GroupCopy) {
         if let Some(a) = self.accounts.get_mut(name) {
             a.group = Some(copy);
@@ -169,6 +193,7 @@ impl Accounts {
         }
     }
 
+    /// Drops the group copy of an account.
     pub fn forget_group(&mut self, name: &str) {
         if let Some(a) = self.accounts.get_mut(name) {
             a.group = None;
@@ -181,6 +206,7 @@ impl Accounts {
     }
 }
 
+/// Writes a file that only its owner can read.
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -189,6 +215,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.write_all(bytes)
 }
 
+/// Writes a file that only its owner can read.
 #[cfg(not(unix))]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
