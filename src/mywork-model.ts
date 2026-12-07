@@ -22,6 +22,8 @@ export interface TodoRow {
   tickHint?: string;
   review?: ReviewMark;
   link?: string;
+  /** An action item's detail; what a search also looks through. */
+  detail?: string;
   actionId?: string;
   pr?: ReviewPr;
   run?: DeploymentRun;
@@ -29,6 +31,9 @@ export interface TodoRow {
   /** The agent session an action item came from; what `openSession` reads. */
   source?: ActionSource;
 }
+
+/** Each row's coloured type label. */
+export const TODO_TYPE: Record<TodoKind, string> = { action: "Action item", review: "Review", myPr: "Your PR", deployment: "Deployment" };
 
 export const TICK_HINT = {
   review: "Ticks itself when you submit your review",
@@ -75,6 +80,7 @@ function actionRow(a: ActionItem, now: number): TodoRow | null {
   if (h) line.push(h);
   const row: TodoRow = { key: `action:${a.id}`, kind: "action", title: a.title, line, age: done ? done.at : a.createdAt, done, tickable: true, actionId: a.id };
   if (a.link) row.link = a.link;
+  if (a.detail?.trim()) row.detail = a.detail;
   if (a.source) row.source = a.source;
   return row;
 }

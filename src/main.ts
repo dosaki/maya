@@ -16,7 +16,7 @@ import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
 import { makePanes } from "./panes";
 import { makeTabs, type Tab } from "./tabs";
-import { renderMyWork, type MyWorkDeps } from "./mywork";
+import { myWorkCount, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { OpenTarget } from "./mywork-model";
 import { initSettings } from "./settings";
 import { showToast } from "./toast";
@@ -242,9 +242,21 @@ function paint(): void {
   }
 }
 
+/** The search box's "3 of 12", for the tab on screen. */
+function searchCount(): void {
+  if (!search) return;
+  if (tabs?.current() === "mywork") {
+    const host = document.getElementById("mywork");
+    const c = host ? myWorkCount(host) : null;
+    if (c) search.setCount(c.shown, c.total);
+    return;
+  }
+  search.setCount(countable(filterCards(boardCards(cards, debugMode), search.query())).length, countable(cards).length);
+}
+
 function paintBoard(): void {
   const counted = countable(cards);
-  search?.setCount(countable(filterCards(boardCards(cards, debugMode), search?.query() ?? "")).length, counted.length);
+  searchCount();
   // Option buttons rendered inside the open delay: repaint once it has elapsed.
   const delay = nextEnableDelay(cards, Date.now());
   if (enableTimer) clearTimeout(enableTimer);
@@ -333,7 +345,8 @@ function drawMyWork(): void {
     if (!workRetry) workRetry = setTimeout(() => { workRetry = undefined; panes.paint("mywork"); }, 200);
     return;
   }
-  paintUnder(workGuard, workPointer, () => renderMyWork(host, work, boardCards(cards, debugMode), Date.now(), myWorkDeps));
+  paintUnder(workGuard, workPointer, () => renderMyWork(host, work, boardCards(cards, debugMode), Date.now(), myWorkDeps, { query: search?.query() ?? "" }));
+  searchCount();
 }
 
 /**
@@ -482,17 +495,20 @@ async function start(): Promise<void> {
   if (searchHost) search = makeSessionSearch(searchHost, () => paint());
   const rememberedHost = document.getElementById("remembered");
   if (rememberedHost) initRemembered(rememberedHost);
-  // The search box and the banner belong to Sessions but sit outside the board pane.
+  // The search box serves Sessions and My Work, and the banner Sessions; both sit outside the panes.
   tabs = makeTabs((tab) => {
-    if (searchHost) searchHost.hidden = tab !== "sessions";
+    if (searchHost) searchHost.hidden = tab !== "sessions" && tab !== "mywork";
+    if (tab === "sessions" || tab === "mywork") search?.setTab(tab);
     if (rememberedHost) rememberedHost.hidden = tab !== "sessions";
     panes.shown(tab);
+    searchCount();
   });
   void loadDebugMode();
   window.addEventListener("maya:config-changed", () => void loadDebugMode());
-  // Cmd+F (Ctrl+F) finds a session, unless a dialog is open over the board.
+  // Cmd+F (Ctrl+F) searches Sessions or My Work, unless a dialog is open over them.
   window.addEventListener("keydown", (ev) => {
-    if (ev.key.toLowerCase() === "f" && (ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && tabs?.current() === "sessions" && !document.getElementById("modal-host")?.childElementCount) {
+    const tab = tabs?.current();
+    if (ev.key.toLowerCase() === "f" && (ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && (tab === "sessions" || tab === "mywork") && !document.getElementById("modal-host")?.childElementCount) {
       ev.preventDefault();
       search?.focus();
     }
