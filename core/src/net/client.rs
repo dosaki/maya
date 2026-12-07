@@ -783,12 +783,12 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
 #[allow(clippy::too_many_arguments)]
 fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, lane: &Option<Arc<RequestLane>>, tx: &Sender<Up>, leaving: &Arc<AtomicBool>, config: &NetworkConfig, key: &str, main: &str, seen: &mut Option<GroupCopy>, streams: &mut Streams) -> Result<(), String> {
     match down {
-        Down::Command { id, kind: CommandKind::Promote { list, summary, removed, version } } => {
+        Down::Command { id, kind: CommandKind::Promote { list, summary, removed, version, relay } } => {
             log::line("network", format!("command {id} promote"));
             let (notify, out, leaving) = (notify.clone(), tx.clone(), leaving.clone());
             // On its own thread, as every command: becoming the main starts a server.
             let spawned = std::thread::Builder::new().name("net-promote".into()).spawn(move || {
-                match notify.promoted(GroupCopy { version, members: list, removed, relay: None }, summary) {
+                match notify.promoted(GroupCopy { version, members: list, removed, relay }, summary) {
                     Ok(port) => {
                         let _ = out.send(Up::Result { id, ok: true, error: None, data: Some(serde_json::json!({ "port": port })) });
                         leaving.store(true, Ordering::SeqCst);

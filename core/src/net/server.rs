@@ -2177,12 +2177,12 @@ impl ServerHandle {
             let to = HandoverTo { label: label.clone(), brain_dormant_since: peer.and_then(|p| p.brain_dormant_since) };
             (label, entry.address, entry.key, group, to)
         };
-        let super::group::GroupCopy { version, members: list, removed, .. } = handed;
+        let super::group::GroupCopy { version, members: list, removed, relay } = handed;
         let _turn = HandoverTurn(&self.shared);
         self.ctx.announce();
         let summary = summary(&to);
         log::line("network", format!("{label}: handing over the main role ({} assistants{})", list.len(), if summary.is_some() { ", with a summary" } else { "" }));
-        let data = send_command_to(&self.shared, id, CommandKind::Promote { list, summary, removed, version }, timeout).map_err(|e| {
+        let data = send_command_to(&self.shared, id, CommandKind::Promote { list, summary, removed, version, relay }, timeout).map_err(|e| {
             // A dropped connection leaves the same doubt as silence: G may already be a main.
             if e.ends_with(NO_ANSWER) || e.ends_with(LEFT_BEFORE_ANSWER) {
                 format!("{label} did not answer; it may have become a main on its own. Check it before trying again.")
@@ -2719,7 +2719,7 @@ mod tests {
         assert!(matches!(recv(&mut phone), Down::Response { id: 3, ok: true, .. }));
         let seen: Vec<Option<String>> = counter.requests.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
         assert_eq!(seen, [None, None, Some("laptop".to_string())], "the main's own name means the main");
-        send(&mut phone, &Up::Request { id: 4, machine: None, request: Request::Command(CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 0 }) });
+        send(&mut phone, &Up::Request { id: 4, machine: None, request: Request::Command(CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 0, relay: None }) });
         assert_eq!(recv(&mut phone), Down::Response { id: 4, ok: false, error: Some("That cannot be requested.".into()), data: None });
         handle.stop();
     }
@@ -3161,6 +3161,19 @@ mod tests {
         let names: Vec<String> = handle.status().assistants.iter().map(|s| s.name.clone()).collect();
         assert!(names.iter().all(|n| n.contains("127.0.0.1")), "{names:?}");
         handle.stop();
+    }
+
+    #[test]
+    fn a_server_keeps_the_groups_relay_through_stored_wire_and_set_group() {
+        let info = crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() };
+        let mut s = Server::new(GroupCopy { version: 2, relay: Some(info.clone()), ..Default::default() }, group::me(&NetworkConfig::default(), "bWFpbg=="), "desk".into());
+        assert_eq!(s.stored().relay, Some(info.clone()));
+        assert_eq!(s.wire().relay, Some(info.clone()));
+        let other = crate::net::relay_proto::RelayInfo { address: "r:2".into(), account: "b".into() };
+        s.set_group(GroupCopy { version: 3, relay: Some(other.clone()), ..Default::default() });
+        assert_eq!(s.stored().relay, Some(other));
+        s.set_group(GroupCopy { version: 4, ..Default::default() });
+        assert_eq!(s.wire().relay, None);
     }
 
     #[test]

@@ -284,6 +284,9 @@ pub enum CommandKind {
         /// The version of the group this list belongs to.
         #[serde(default)]
         version: u64,
+        /// The group's relay, so the new main keeps it (absent from older mains).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<super::relay_proto::RelayInfo>,
     },
     /// Answer this question from this machine's brain notes.
     AskBrain { question: String },
@@ -589,7 +592,7 @@ mod tests {
         assert!(s.contains(r#""type":"move""#) && s.contains(r#""key":"a2V5""#), "{s}");
         assert_eq!(decode_down(&s).unwrap(), mv);
         let entry = crate::config::PairedAssistant { id: "a1".into(), name: "laptop".into(), hostname: "h".into(), platform: "macos".into(), key: "a2V5".into(), address: String::new(), last_seen: None, mirror: false, generation: 0 };
-        let p = Down::Command { id: 3, kind: CommandKind::Promote { list: vec![entry], summary: None, removed: vec![], version: 0 } };
+        let p = Down::Command { id: 3, kind: CommandKind::Promote { list: vec![entry], summary: None, removed: vec![], version: 0, relay: None } };
         let s = encode(&p);
         assert!(s.contains(r#""kind":"promote""#) && s.contains(r#""key":"a2V5""#) && !s.contains("token"), "{s}");
         assert_eq!(decode_down(&s).unwrap(), p);
@@ -597,15 +600,15 @@ mod tests {
 
     #[test]
     fn promote_carries_a_summary_only_when_there_is_one_and_an_old_promote_has_none() {
-        let with = Down::Command { id: 3, kind: CommandKind::Promote { list: vec![], summary: Some("User asked for #52; done.".into()), removed: vec![], version: 0 } };
+        let with = Down::Command { id: 3, kind: CommandKind::Promote { list: vec![], summary: Some("User asked for #52; done.".into()), removed: vec![], version: 0, relay: None } };
         let s = encode(&with);
         assert!(s.contains(r#""summary":"User asked for #52; done.""#), "{s}");
         assert_eq!(decode_down(&s).unwrap(), with);
-        let without = Down::Command { id: 4, kind: CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 0 } };
+        let without = Down::Command { id: 4, kind: CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 0, relay: None } };
         assert!(!encode(&without).contains("summary"), "no summary, no field");
         assert_eq!(decode_down(&encode(&without)).unwrap(), without);
         let old = r#"{"type":"command","id":5,"kind":"promote","list":[]}"#;
-        assert_eq!(decode_down(old).unwrap(), Down::Command { id: 5, kind: CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 0 } });
+        assert_eq!(decode_down(old).unwrap(), Down::Command { id: 5, kind: CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 0, relay: None } });
     }
 
     #[test]
@@ -649,6 +652,16 @@ mod tests {
         let Down::Command { kind: CommandKind::Promote { removed, version, .. }, .. } = decode_down(old).unwrap() else { panic!() };
         assert!(removed.is_empty());
         assert_eq!(version, 0);
+    }
+
+    #[test]
+    fn a_promote_with_a_relay_round_trips_and_one_without_still_decodes() {
+        let relay = Some(super::super::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() });
+        let with = Down::Command { id: 3, kind: CommandKind::Promote { list: vec![], summary: None, removed: vec![], version: 2, relay: relay.clone() } };
+        assert_eq!(decode_down(&encode(&with)).unwrap(), with);
+        let old = r#"{"type":"command","id":5,"kind":"promote","list":[],"version":2}"#;
+        let Down::Command { kind: CommandKind::Promote { relay, .. }, .. } = decode_down(old).unwrap() else { panic!() };
+        assert_eq!(relay, None);
     }
 
     #[test]
