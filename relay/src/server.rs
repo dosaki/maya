@@ -816,7 +816,8 @@ fn admitted(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
 /// tombstones are applied to it again, so a removal the relay already took
 /// from another member is never undone; the relay's copy may have moved
 /// past the main's by taking such removals, and the main's next member
-/// must still get in. Any other copy gives only its removals. The sender must still be a live
+/// must still get in. Any other copy gives only its removals, never the
+/// main's. The sender must still be a live
 /// member once the file is read again: a removed Maya's copy, sent before it
 /// learned of its removal, must not bring it back. The refusal to send, if
 /// any.
@@ -841,6 +842,11 @@ fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool)
                 }
                 changed
             } else {
+                // Only the main removes the main: a lost device must not shut it out.
+                let mut copy = copy;
+                if let Some(main) = a.main(account) {
+                    copy.removed.retain(|r| r.key != main);
+                }
                 a.merge_removals(account, &copy)
             };
             (Ok(changed.then(|| a.group(account).map_or(0, |g| g.version))), changed)
@@ -1529,6 +1535,19 @@ mod tests {
         assert!(stored.is_member(ACCOUNT, &k[0]) && stored.is_member(ACCOUNT, &k[1]));
         assert!(ends(&mut gone_socket), "a removed member's socket is closed");
         assert_eq!(hello(r.addr(), &gone).1, refused("not a member"));
+    }
+
+    #[test]
+    fn a_member_cannot_remove_the_main() {
+        let (main, device, other) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device, &other], quick());
+        let _control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        let k = keys(&[&main, &device, &other]);
+        send(&mut dev, &RelayMsg::Group { copy: copy(&[&k[1]], &[&k[0], &k[2]], 9) });
+        wait_until("the other removal is taken", || !r.stored().is_member(ACCOUNT, &k[2]));
+        assert!(r.stored().is_member(ACCOUNT, &k[0]), "the main stays a member");
+        assert!(r.handle.reachable(ACCOUNT, &k[0]), "and stays reachable");
     }
 
     #[test]

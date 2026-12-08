@@ -135,7 +135,7 @@ live member of the account's group (not a tombstone). The main sends
 relay's; devices do not send it. The relay applies the rules every Maya
 applies: a copy from the main's control socket replaces its copy, and a
 copy from any other member would contribute its removals only
-(`group::merge_copy`). A device removed on any Maya reaches the main
+(`group::merge_copy`), never the main's: only the main removes the main. A device removed on any Maya reaches the main
 through the group sync, and the relay through the main: it is shut out
 once the main sends the newer copy, and no member but the main can add
 one.
@@ -375,6 +375,6 @@ everything. The README links to it.
 - `forget` deletes the account's group but keeps the account.
 - The relay records the main's key: the joiner, then whoever the main
   hands over to with `main {key}`. Only the main may be reachable, have
-  its group copy taken whole (removals only from the others, as every
-  Maya treats its main), hand over or `forget`.
+  its group copy taken whole (removals only from the others, and never
+  of the main), hand over or `forget`.
 - TLS trusts `webpki-roots`, not the OS store (see section 4).
