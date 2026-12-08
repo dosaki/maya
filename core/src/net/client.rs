@@ -491,10 +491,10 @@ fn port_of(config: &NetworkConfig) -> u16 {
     }
 }
 
-/// Looks `host` up, giving up after `DNS_TIMEOUT`.
-fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+/// Looks `host` up, giving up after `timeout`.
+fn resolve(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, String> {
     let name = host.to_string();
-    resolve_with(host, DNS_TIMEOUT, move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()))
+    resolve_with(host, timeout, move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()))
 }
 
 /// Runs `lookup` on a helper thread and waits at most `timeout` for it: the
@@ -536,9 +536,12 @@ fn address_wait(whole: Option<Instant>, each: Duration, now: Instant) -> Option<
 /// the relay. When both fail the error is the relay's; with no relay tried,
 /// the LAN's.
 fn connect(config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant, pairing: bool) -> Result<(Ws, bool), String> {
-    let lan = connect_lan(config, stop, deadline);
+    let falls_back = config.relay.is_some() && !pairing && !config.main_key.trim().is_empty();
+    // With the relay to fall back on, the whole LAN attempt (lookup,
+    // addresses, upgrade) gets `lan_timeout`.
+    let lan = if falls_back { connect_lan(config, stop, deadline.min(Instant::now() + lan_timeout(config)), true) } else { connect_lan(config, stop, deadline, false) };
     let (Err(_), Some(info), false) = (&lan, &config.relay, pairing) else { return lan.map(|ws| (ws, false)) };
-    if config.main_key.trim().is_empty() || stopped(stop) {
+    if !falls_back || stopped(stop) {
         return lan.map(|ws| (ws, false));
     }
     let main = config.assistants.iter().find(|a| a.key == config.main_key).map(|a| display_name(&a.name, &a.hostname)).unwrap_or_else(|| relay_link::THE_MAIN.to_string());
@@ -550,18 +553,19 @@ fn connect(config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadli
 }
 
 /// Opens the TCP connection and the WebSocket handshake, by `deadline`.
-fn connect_lan(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant) -> Result<Ws, String> {
+/// `whole`: `deadline` bounds the lookup and every address too, else they
+/// get their own timeouts.
+fn connect_lan(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant, whole: bool) -> Result<Ws, String> {
     let host = config.main_host.trim();
     if host.is_empty() {
         return Err("Type the main Maya's host first.".into());
     }
     let port = port_of(config);
-    let addrs = resolve(host, port)?;
+    let lookup = if whole { DNS_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())) } else { DNS_TIMEOUT };
+    let addrs = resolve(host, port, lookup)?;
     let mut stream = None;
     let mut last = String::from("no address");
-    // With a relay to fall back on, the whole LAN attempt gets `lan_timeout`,
-    // however many addresses the name has; without one, each address does.
-    let whole = config.relay.is_some().then(|| Instant::now() + lan_timeout(config));
+    let whole = whole.then_some(deadline);
     for a in addrs {
         if stopped(stop) {
             return Err("stopped".into());
@@ -1101,7 +1105,7 @@ mod tests {
             ws
         });
         let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, ..Default::default() };
-        let mut ws = connect_lan(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5)).unwrap();
+        let mut ws = connect_lan(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5), false).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         let err = loop {
             match ws.read() {
@@ -1124,7 +1128,7 @@ mod tests {
             tungstenite::accept(stream).map(drop)
         });
         let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, ..Default::default() };
-        assert!(connect_lan(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5)).is_ok(), "the upgrade completed");
+        assert!(connect_lan(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5), false).is_ok(), "the upgrade completed");
         main.join().unwrap().unwrap();
     }
 
@@ -1135,6 +1139,20 @@ mod tests {
         assert_eq!(lan_timeout(&config), Duration::from_secs(5), "no relay: the LAN gets 5 s as before");
         config.relay = Some(relay);
         assert_eq!(lan_timeout(&config), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_lan_main_that_stalls_its_upgrade_hands_over_to_the_relay_after_three_seconds() {
+        // Takes the connection and never answers the upgrade.
+        let lan = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = lan.local_addr().unwrap().port();
+        let relay = super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, main_key: encode_key(&[7; 32]), relay: Some(relay), ..Default::default() };
+        let t = Instant::now();
+        let out = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false);
+        assert!(out.is_err());
+        assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not at the 15 s deadline: {:?}", t.elapsed());
+        drop(lan);
     }
 
     #[test]
@@ -1268,7 +1286,7 @@ mod tests {
 
     #[test]
     fn a_name_lookup_has_a_deadline() {
-        let addrs = resolve("127.0.0.1", 4127).unwrap();
+        let addrs = resolve("127.0.0.1", 4127, DNS_TIMEOUT).unwrap();
         assert_eq!(addrs, [SocketAddr::from(([127, 0, 0, 1], 4127))]);
         let began = Instant::now();
         let slow = resolve_with("desk.local", Duration::from_millis(50), || {

@@ -383,9 +383,11 @@ impl Drop for Slot {
 struct PreAuth(Arc<Ctx>);
 
 impl PreAuth {
-    fn new(ctx: &Arc<Ctx>) -> PreAuth {
-        ctx.pre_auth.fetch_add(1, Ordering::SeqCst);
-        PreAuth(ctx.clone())
+    /// A place among the `MAX_PRE_AUTH` sockets not yet admitted, taken in
+    /// one step so no two sockets can both get the last place.
+    fn take(ctx: &Arc<Ctx>) -> Option<PreAuth> {
+        ctx.pre_auth.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| (n < MAX_PRE_AUTH).then_some(n + 1)).ok()?;
+        Some(PreAuth(ctx.clone()))
     }
 }
 
@@ -499,11 +501,10 @@ fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
     while !ctx.stopped() {
         match listener.accept() {
             Ok((stream, _)) => {
-                if ctx.pre_auth.load(Ordering::SeqCst) >= MAX_PRE_AUTH {
+                let Some(pre) = PreAuth::take(&ctx) else {
                     log("refused a connection: too many logging in at once");
                     continue;
-                }
-                let pre = PreAuth::new(&ctx);
+                };
                 let c = ctx.clone();
                 if let Err(e) = std::thread::Builder::new().name("relay-conn".into()).spawn(move || serve(&c, stream, pre)) {
                     log(format!("no thread for a connection: {e}"));

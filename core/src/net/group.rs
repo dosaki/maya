@@ -185,6 +185,7 @@ pub fn start_afresh(n: &mut NetworkConfig) {
     n.main_host.clear();
     n.main_port = 0;
     n.pair_again = false;
+    n.relay = None;
     n.end_redirect();
 }
 
@@ -493,6 +494,7 @@ mod tests {
         n.removed.push(entry("B", "two"));
         (n.role, n.group_version, n.redirect_port, n.main_key, n.main_host, n.main_port, n.pair_again) = (NetworkRole::Assistant, 7, 9000, "A".into(), "h".into(), 5001, true);
         n.name = "desk".into();
+        n.relay = Some(crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() });
         start_afresh(&mut n);
         assert_eq!(n, NetworkConfig { name: "desk".into(), ..Default::default() }, "only the name stays");
     }

@@ -1148,9 +1148,11 @@ fn network_relay_forget(state: TauriState<AppState>) -> Result<NetworkStatus, St
     let Some(server) = server.filter(|_| main) else { return Err("Only the main Maya joins a relay.".into()) };
     let Some(info) = state.store.lock().unwrap().config.network.relay.clone() else { return Ok(network_status_of(&state)) };
     let me = net_app::identity_of(&state)?;
-    let asked = net::relay_link::forget(&info, &me, server.wire_group().version);
+    let version = server.wire_group().version;
+    // This Maya lets go first: a relay told to forget while the Maya kept it
+    // would leave the Maya retrying a group the relay no longer holds.
     server.set_relay(None)?;
-    match asked {
+    match net::relay_link::forget(&info, &me, version) {
         Ok(()) => Ok(network_status_of(&state)),
         Err(e) => Err(format!("The relay was not told to forget the group ({e}); it is no longer used here.")),
     }
