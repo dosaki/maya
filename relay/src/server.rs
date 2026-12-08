@@ -424,19 +424,29 @@ impl Write for Wire {
     fn flush(&mut self) -> std::io::Result<()> {
         if !self.out.is_empty() {
             let _turn = lock(&self.lock);
-            while !self.out.is_empty() {
-                match self.stream.write(&self.out) {
-                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                    Ok(n) => {
-                        self.out.drain(..n);
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
-                }
-            }
+            write_out(&mut self.out, &mut self.stream)?;
         }
         self.stream.flush()
     }
+}
+
+/// Writes `out` to `to`, partial writes and all, then drops what was
+/// written from `out` in one go; after an error `out` keeps what was not.
+fn write_out(out: &mut Vec<u8>, to: &mut impl Write) -> std::io::Result<()> {
+    let mut written = 0;
+    let end = loop {
+        if written == out.len() {
+            break Ok(());
+        }
+        match to.write(&out[written..]) {
+            Ok(0) => break Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    out.drain(..written);
+    end
 }
 
 type Ws = WebSocket<Wire>;
@@ -1862,6 +1872,43 @@ mod tests {
         assert_eq!(r.handle.total(), 0, "the slot is given back");
         let (_slot, version) = admit(ctx, ACCOUNT, &k[0], || {}).unwrap();
         assert_eq!(version, 4, "a member still gets in, with the version after the removal");
+    }
+
+    /// Takes at most three bytes a write, and fails after `ok` writes.
+    struct Dribble {
+        got: Vec<u8>,
+        ok: usize,
+    }
+
+    impl Write for Dribble {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.ok == 0 {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            self.ok -= 1;
+            let n = buf.len().min(3);
+            self.got.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn partial_writes_go_out_whole_and_an_error_keeps_the_rest() {
+        let bytes: Vec<u8> = (0..10).collect();
+        let mut out = bytes.clone();
+        let mut to = Dribble { got: Vec::new(), ok: usize::MAX };
+        write_out(&mut out, &mut to).unwrap();
+        assert_eq!(to.got, bytes);
+        assert!(out.is_empty());
+        let mut out = bytes.clone();
+        let mut to = Dribble { got: Vec::new(), ok: 2 };
+        assert!(write_out(&mut out, &mut to).is_err());
+        assert_eq!(to.got, bytes[..6]);
+        assert_eq!(out, bytes[6..], "the unwritten rest stays for the next flush");
     }
 
     #[test]
