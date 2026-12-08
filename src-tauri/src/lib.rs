@@ -1142,6 +1142,9 @@ fn network_relay_join(state: TauriState<AppState>, address: String, account: Str
             Err(f) => format!("{e} The relay still holds the group ({f}); join again, then stop using the relay."),
         });
     }
+    // Joining again (the same relay, so nothing above changed): the relay
+    // takes this Maya as the main now, so try it at once, not after the backoff.
+    server.retry_relay();
     Ok(network_status_of(&state))
 }
 

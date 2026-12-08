@@ -155,6 +155,24 @@ fn make_main_moves_the_control_socket() {
     drop(second);
 }
 
+#[test]
+fn joining_again_makes_a_refused_main_reachable_at_once() {
+    let r = relay(Limits::default());
+    let (a, b) = (Keypair::generate(), Keypair::generate());
+    join(&r, &a, vec![member(&b, "mini")], 1);
+    // The relay holds `a` as the main: `b` is refused, and backs off (tries at 0, 1 and 3 s, then waits 4 s).
+    let second = start_main(main_config("Mini", vec![member(&a, "Mac")], 1, Some(r.info.clone())), b.clone());
+    wait_until("the second main is told it is not the main", || second.notes.relay.lock().unwrap().iter().any(|s| s.error.as_deref() == Some(relay_link::NOT_THE_MAIN)));
+    std::thread::sleep(Duration::from_millis(3300));
+    // Join again from Settings: the join, then the nudge.
+    relay_link::join(&r.info, PW, &b, &GroupCopy { version: 1, members: vec![member(&a, "Mac")], removed: vec![], relay: None }).unwrap();
+    second.handle.retry_relay();
+    let since = Instant::now();
+    wait_until("the second main is reachable", || r.reachable(&b.public_b64()));
+    assert!(since.elapsed() < Duration::from_secs(2), "not after the backoff: {:?}", since.elapsed());
+    wait_until("the second main says it is connected", || second.notes.states().last() == Some(&RelayState::Connected));
+}
+
 /// An assistant that can lead: when promoted it starts a main with the
 /// group it was handed, as the app does.
 struct Leader {

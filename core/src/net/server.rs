@@ -553,6 +553,8 @@ struct Ctx {
     /// How long the relay may say nothing before the control socket is
     /// given up, in ms: `RELAY_SILENCE`, shorter in tests.
     relay_silence_ms: AtomicU64,
+    /// Set by `retry_relay`: the relay host tries again now, not after its backoff.
+    relay_retry: AtomicBool,
 }
 
 /// Where a connection comes from: a peer on the LAN, or a device the relay
@@ -730,6 +732,12 @@ impl ServerHandle {
         }
         self.ctx.notify.status_changed(status);
         Ok(())
+    }
+
+    /// Has the relay host try the relay again now, with its backoff from
+    /// the start: a join from Settings has just made this Maya the main there.
+    pub fn retry_relay(&self) {
+        self.ctx.relay_retry.store(true, Ordering::SeqCst);
     }
 
     pub fn port(&self) -> u16 {
@@ -937,7 +945,7 @@ fn start(notify: Arc<dyn Notify>, config_view: Arc<Mutex<NetworkConfig>>, port: 
     server.redirect = redirect;
     let shared = Arc::new(Mutex::new(server));
     let stop = Arc::new(AtomicBool::new(false));
-    let ctx = Arc::new(Ctx { shared: shared.clone(), notify, stop: stop.clone(), main_name, identity, live: AtomicUsize::new(0), pre_auth: Mutex::new(HandshakeSlots::default()), terms, relay_silence_ms: AtomicU64::new(RELAY_SILENCE.as_millis() as u64) });
+    let ctx = Arc::new(Ctx { shared: shared.clone(), notify, stop: stop.clone(), main_name, identity, live: AtomicUsize::new(0), pre_auth: Mutex::new(HandshakeSlots::default()), terms, relay_silence_ms: AtomicU64::new(RELAY_SILENCE.as_millis() as u64), relay_retry: AtomicBool::new(false) });
     let c = ctx.clone();
     std::thread::Builder::new().name("net-accept".into()).spawn(move || accept_loop(listener, c)).map_err(|e| e.to_string())?;
     // A redirect is no longer the main: it holds no control socket.
@@ -1047,6 +1055,8 @@ fn relay_host(ctx: Arc<Ctx>) {
             attempt = 0;
             report_relay(&ctx, Some(relay_status(&info, RelayState::Connecting, None)));
         }
+        // A retry asked for before this try is answered by it.
+        ctx.relay_retry.store(false, Ordering::SeqCst);
         let Err(e) = control_socket(&ctx, &info, &mut attempt) else { continue };
         if ctx.stopped() {
             break;
@@ -1059,8 +1069,11 @@ fn relay_host(ctx: Arc<Ctx>) {
         attempt = attempt.saturating_add(1);
         log::line("network", format!("relay {}: {e} Retrying in {} s.", info.address, wait / 1_000));
         let end = Instant::now() + Duration::from_millis(wait);
-        while Instant::now() < end && !ctx.stopped() && lock(&ctx.shared).relay.as_ref() == Some(&info) {
+        while Instant::now() < end && !ctx.stopped() && lock(&ctx.shared).relay.as_ref() == Some(&info) && !ctx.relay_retry.load(Ordering::SeqCst) {
             std::thread::sleep(TICK);
+        }
+        if ctx.relay_retry.load(Ordering::SeqCst) {
+            attempt = 0;
         }
     }
 }
