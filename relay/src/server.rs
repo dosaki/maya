@@ -238,13 +238,17 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 impl Store {
     /// Reads the file again if it changed since it was last read or
     /// written; the lockout counters stay, unless the account's password
-    /// changed. An error when it changed but cannot be read: nothing may be
+    /// changed. A file that is gone is no accounts: every key they let in
+    /// goes. An error when it changed but cannot be read: nothing may be
     /// saved over it then, or an account just added with the CLI would be
     /// lost.
     fn refresh(&mut self) -> Result<(), String> {
         let path = self.accounts.path().to_path_buf();
         let now = stamp(&path);
-        if now.is_none() || now == self.seen {
+        let gone = now.is_none() && matches!(std::fs::exists(&path), Ok(false));
+        // For a missing file `load` gives no accounts.
+        let unchanged = if gone { self.seen.is_none() && self.accounts.list().is_empty() } else { now.is_none() || now == self.seen };
+        if unchanged {
             return Ok(());
         }
         match Accounts::load(&path) {
@@ -2031,6 +2035,21 @@ mod tests {
         cli.save().unwrap();
         let handle = start_with("127.0.0.1:0".parse().unwrap(), loaded, quick()).unwrap();
         assert_eq!(hello(handle.addr, &device).1, refused("not a member"), "the removal on the disk counts");
+    }
+
+    #[test]
+    fn a_deleted_accounts_file_is_no_accounts() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        std::fs::remove_file(&r.path).unwrap();
+        // The next read of the file finds none: every socket of the account goes.
+        assert_eq!(hello(r.addr(), &main).1, refused("not a member"));
+        assert!(ends(&mut control) && ends(&mut dev));
+        // Nothing the relay does brings the account back.
+        assert_eq!(login(r.addr(), &main, ACCOUNT, PW, copy(&[], &[], 9)), refused("wrong login"));
+        assert!(!r.path.exists(), "no file is written");
     }
 
     #[test]
