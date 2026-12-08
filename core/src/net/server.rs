@@ -1051,6 +1051,8 @@ fn relay_host(ctx: Arc<Ctx>) {
         if ctx.stopped() {
             break;
         }
+        // "Not the main" stays retryable: right after Make main the new main
+        // may ask before the old main's hand-over reaches the relay.
         let state = if e == relay_link::NOT_IN_RELAY_GROUP || e == relay_link::LOGIN_REFUSED { RelayState::LoginInvalid } else { RelayState::Unreachable };
         report_relay(&ctx, Some(relay_status(&info, state, Some(e.clone()))));
         let wait = super::client::backoff_ms(attempt);
@@ -2470,6 +2472,22 @@ impl ServerHandle {
         self.promote_inner(id, timeout, |_| None)
     }
 
+    /// Tells the group's relay that the Maya with `new_main` is the main
+    /// now, on a thread of its own: best effort, the promotion stands
+    /// either way. The new main's control socket, refused until this lands,
+    /// retries with its backoff; if it never lands, the new main says so and
+    /// joining the relay again from it fixes it.
+    fn hand_over_relay(&self, info: RelayInfo, version: u64, new_main: &str, label: &str) {
+        let (me, new_main, label) = (self.ctx.identity.clone(), new_main.to_string(), label.to_string());
+        let spawned = std::thread::Builder::new().name("relay-hand-over".into()).spawn(move || match relay_link::hand_over(&info, &me, version, &new_main) {
+            Ok(()) => log::line("network", format!("relay {}: {label} is the main there now", info.address)),
+            Err(e) => log::line("network", format!("relay {}: could not hand the main role to {label}: {e}", info.address)),
+        });
+        if let Err(e) = spawned {
+            log::line("network", format!("no thread to hand the relay over: {e}"));
+        }
+    }
+
     fn promote_inner(&self, id: &str, timeout: Duration, summary: impl FnOnce(&HandoverTo) -> Option<String>) -> Result<Promotion, String> {
         let (label, host, main_key, handed, to) = {
             let mut s = lock(&self.shared);
@@ -2503,6 +2521,7 @@ impl ServerHandle {
             (label, entry.address, entry.key, group, to)
         };
         let super::group::GroupCopy { version, members: list, removed, relay } = handed;
+        let group_relay = relay.clone();
         let _turn = HandoverTurn(&self.shared);
         self.ctx.announce();
         let summary = summary(&to);
@@ -2516,6 +2535,9 @@ impl ServerHandle {
             }
         })?;
         let port = data.as_ref().and_then(|d| d.get("port")).and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("{label} could not become the main: it did not say its port."))?;
+        if let Some(info) = group_relay {
+            self.hand_over_relay(info, version, &main_key, &label);
+        }
         let (mut moved, mut left_behind, mut moving) = (vec![], vec![], vec![]);
         {
             let s = lock(&self.shared);
@@ -3152,6 +3174,32 @@ mod tests {
         assert_eq!(out.moved, ["mini"]);
         assert_eq!(out.left_behind, ["old"], "a Maya without follow is not moved");
         assert!(!handle.status().assistants.iter().any(|a| a.id == b_id && a.connected), "a moved connection is closed");
+        handle.stop();
+    }
+
+    #[test]
+    fn promote_succeeds_when_the_relay_cannot_be_told() {
+        let (handle, port) = test_server();
+        let (mut g, g_id, _) = pair_with_caps(&handle, port, "laptop", &["follow", "lead"]);
+        let _ = recv_group(&mut g);
+        // Nothing listens there: the hand-over to the relay fails, the promotion stands.
+        let info = crate::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        handle.set_relay(Some(info.clone())).unwrap();
+        let h = handle.clone();
+        let t = std::thread::spawn(move || h.promote(&g_id));
+        let cmd = loop {
+            match recv(&mut g) {
+                Down::Command { id, kind: CommandKind::Promote { relay, .. } } => {
+                    assert_eq!(relay, Some(info.clone()), "the new main learns the relay");
+                    break id;
+                }
+                Down::Group(_) => {}
+                other => panic!("expected promote, got {other:?}"),
+            }
+        };
+        send(&mut g, &Up::Result { id: cmd, ok: true, error: None, data: Some(serde_json::json!({ "port": 5001 })) });
+        let out = t.join().unwrap().unwrap();
+        assert_eq!(out.port, 5001);
         handle.stop();
     }
 

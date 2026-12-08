@@ -1,5 +1,5 @@
-//! The relay's accounts: a name, an Argon2id hash and the group copy the
-//! account's Mayas share. Lockout counters live in memory only, apart from
+//! The relay's accounts: a name, an Argon2id hash, the group copy the
+//! account's Mayas share and which of them is the main. Lockout counters live in memory only, apart from
 //! the stored data, so a reload of the file does not reset them.
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
@@ -15,7 +15,8 @@ const MAX_WRONG: u32 = 5;
 /// How long a locked account refuses every login.
 const LOCK_FOR: Duration = Duration::from_secs(15 * 60);
 
-/// One account: its password hash and the group copy its Mayas share.
+/// One account: its password hash, the group copy its Mayas share and the
+/// key of their main.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Account {
     /// The Argon2id hash of the password, never the password.
@@ -23,11 +24,16 @@ pub struct Account {
     /// The group the account's Mayas share, once one has logged in.
     #[serde(default)]
     pub group: Option<GroupCopy>,
+    /// The main's key (base64, as the group holds it): the Maya that
+    /// joined, or the one the main handed over to. Only it may be
+    /// reachable, have its group copy taken whole, hand over or forget.
+    #[serde(default)]
+    pub main: Option<String>,
 }
 
 impl std::fmt::Debug for Account {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Account").field("group", &self.group).finish_non_exhaustive()
+        f.debug_struct("Account").field("group", &self.group).field("main", &self.main).finish_non_exhaustive()
     }
 }
 
@@ -49,14 +55,14 @@ struct Stored {
 }
 
 /// Wrong-password counts, by account name. Never persisted.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Lockouts {
     /// Per account name: wrong passwords in a row, and when a lock ends.
     by_name: BTreeMap<String, (u32, Option<Instant>)>,
 }
 
 /// The accounts in memory, with the lockout counters beside them.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Accounts {
     /// The accounts file this was loaded from.
     path: PathBuf,
@@ -165,7 +171,7 @@ impl Accounts {
             return Err("That account already exists.".into());
         }
         let hash = hash_password(password)?;
-        self.accounts.insert(name.to_string(), Account { hash, group: None });
+        self.accounts.insert(name.to_string(), Account { hash, group: None, main: None });
         Ok(())
     }
 
@@ -178,7 +184,7 @@ impl Accounts {
         Ok(())
     }
 
-    /// Removes an account and its group copy.
+    /// Removes an account, its group copy and its main.
     pub fn remove(&mut self, name: &str) -> Result<(), String> {
         self.lockouts.by_name.remove(name);
         self.accounts.remove(name).map(|_| ()).ok_or_else(|| "There is no such account.".to_string())
@@ -257,16 +263,34 @@ impl Accounts {
         }
     }
 
-    /// Drops the group copy of an account.
+    /// Drops the group copy of an account, and its main with it.
     pub fn forget_group(&mut self, name: &str) {
         if let Some(a) = self.accounts.get_mut(name) {
             a.group = None;
+            a.main = None;
         }
     }
 
     /// Whether `key` is a live member of the account's group.
     pub fn is_member(&self, name: &str, key: &str) -> bool {
         self.group(name).is_some_and(|g| g.members.iter().any(|m| m.key == key))
+    }
+
+    /// The key of the account's main, if it has one.
+    pub fn main(&self, name: &str) -> Option<&str> {
+        self.accounts.get(name).and_then(|a| a.main.as_deref())
+    }
+
+    /// Records `key` as the account's main.
+    pub fn set_main(&mut self, name: &str, key: &str) {
+        if let Some(a) = self.accounts.get_mut(name) {
+            a.main = Some(key.to_string());
+        }
+    }
+
+    /// Whether `key` is the account's main and still a live member.
+    pub fn is_main(&self, name: &str, key: &str) -> bool {
+        self.main(name) == Some(key) && self.is_member(name, key)
     }
 }
 
@@ -423,6 +447,37 @@ mod tests {
         assert!(!a.is_member("t", "B"));
         assert!(!a.is_member("t", "C"));
         assert!(!a.is_member("nobody", "A"));
+    }
+
+    #[test]
+    fn the_main_is_saved_reloaded_and_dropped_with_the_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add("t", PW).unwrap();
+        assert_eq!(a.main("t"), None);
+        a.set_group("t", copy(&["A", "B"], &[], 1));
+        a.set_main("t", "A");
+        a.save().unwrap();
+        let mut b = Accounts::load(&path).unwrap();
+        assert_eq!(b.main("t"), Some("A"));
+        assert!(b.is_main("t", "A"));
+        assert!(!b.is_main("t", "B"), "a member that is not the main");
+        b.set_group("t", copy(&["B"], &["A"], 2));
+        assert!(!b.is_main("t", "A"), "a removed main is no main");
+        b.forget_group("t");
+        assert_eq!(b.main("t"), None);
+        assert_eq!(b.main("nobody"), None);
+    }
+
+    #[test]
+    fn a_file_without_a_main_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        std::fs::write(&path, r#"{"accounts":{"t":{"hash":"x","group":null}}}"#).unwrap();
+        let a = Accounts::load(&path).unwrap();
+        assert_eq!(a.list(), vec!["t".to_string()]);
+        assert_eq!(a.main("t"), None);
     }
 
     #[test]

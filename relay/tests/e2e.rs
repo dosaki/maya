@@ -3,7 +3,8 @@
 
 mod support;
 
-use maya_core::net::client;
+use maya_core::config::{NetworkConfig, NetworkRole};
+use maya_core::net::client::{self, ClientNotify};
 use maya_core::net::group::GroupCopy;
 use maya_core::net::identity::Keypair;
 use maya_core::net::relay_link;
@@ -12,8 +13,8 @@ use maya_core::net::secure::{self, Fail};
 use maya_core::net::RelayState;
 use maya_relay::server::Limits;
 use std::net::TcpListener;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::*;
 use tungstenite::Message;
@@ -106,14 +107,76 @@ fn make_main_moves_the_control_socket() {
     join(&r, &a, vec![member(&b, "mini"), member(&phone, "phone")], 2);
     let first = start_main(main_config("Mac", vec![member(&b, "mini"), member(&phone, "phone")], 2, Some(r.info.clone())), a.clone());
     wait_until("the first main is reachable", || r.reachable(&a.public_b64()));
+    // Until the relay is handed over, it refuses another main, which keeps trying.
     let second = start_main(main_config("Mini", vec![member(&a, "Mac"), member(&phone, "phone")], 2, Some(r.info.clone())), b.clone());
+    wait_until("the second main is told it is not the main", || second.notes.relay.lock().unwrap().iter().any(|s| s.error.as_deref() == Some(relay_link::NOT_THE_MAIN)));
+    assert!(!r.reachable(&b.public_b64()));
+    assert!(second.notes.relay.lock().unwrap().iter().all(|s| s.state != RelayState::LoginInvalid), "a retry, not a login to redo");
+    relay_link::hand_over(&r.info, &a, 2, &b.public_b64()).unwrap();
+    assert_eq!(r.stored().main(ACCOUNT), Some(b.public_b64().as_str()));
+    wait_until("the first main's control socket is gone", || !r.reachable(&a.public_b64()));
     wait_until("the second main is reachable", || r.reachable(&b.public_b64()));
     let d = device(&r.info, &phone, &b).unwrap();
     assert_eq!(d.welcomed_by(), "Mini");
+    // The first main keeps asking, and is refused.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(!r.reachable(&a.public_b64()));
     first.handle.stop();
-    wait_until("the first main's control socket is gone", || !r.reachable(&a.public_b64()));
     assert!(r.reachable(&b.public_b64()));
     drop(second);
+}
+
+/// An assistant that can lead: when promoted it starts a main with the
+/// group it was handed, as the app does.
+struct Leader {
+    me: Keypair,
+    became: Mutex<Option<Main>>,
+}
+
+impl ClientNotify for Leader {
+    fn paired(&self, _: &str) {}
+    fn connected(&self, _: &str) {}
+    fn disconnected(&self, _: &str) {}
+    fn removed(&self) {}
+    fn caps(&self) -> Vec<String> {
+        vec!["follow".into(), "lead".into()]
+    }
+    fn promoted(&self, group: GroupCopy, _summary: Option<String>) -> Result<u16, String> {
+        let mine = self.me.public_b64();
+        let members = group.members.into_iter().filter(|m| m.key != mine).collect();
+        let main = start_main(main_config("Mini", members, group.version, group.relay), self.me.clone());
+        let port = main.handle.port();
+        *self.became.lock().unwrap() = Some(main);
+        Ok(port)
+    }
+}
+
+#[test]
+fn make_main_hands_the_relay_to_the_new_main() {
+    let r = relay(Limits::default());
+    let (a, b, phone) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+    let members = vec![member(&b, "mini"), member(&phone, "phone")];
+    join(&r, &a, members.clone(), 1);
+    let first = start_main(main_config("Mac", members, 1, Some(r.info.clone())), a.clone());
+    wait_until("the first main is reachable", || r.reachable(&a.public_b64()));
+    // The laptop is an assistant of the first main, on the LAN.
+    let leader = Arc::new(Leader { me: b.clone(), became: Mutex::new(None) });
+    let config = NetworkConfig { role: NetworkRole::Assistant, name: "mini".into(), main_host: "127.0.0.1".into(), main_port: first.handle.port(), main_key: a.public_b64(), group_version: 1, relay: Some(r.info.clone()), ..Default::default() };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (l, s, k) = (leader.clone(), stop.clone(), b.clone());
+    let run = std::thread::spawn(move || client::run_once(&config, &k, Arc::new(NoWork), l, &s, None));
+    wait_until("the laptop is connected and can lead", || first.handle.status().assistants.iter().any(|x| x.id == "id-mini" && x.connected && x.can_lead));
+    first.handle.promote("id-mini").unwrap();
+    wait_until("the relay knows the new main", || r.stored().main(ACCOUNT) == Some(b.public_b64().as_str()));
+    wait_until("the new main is reachable through the relay", || r.reachable(&b.public_b64()));
+    wait_until("the old main's control socket is gone", || !r.reachable(&a.public_b64()));
+    // The app stops the old main's server once it is an assistant.
+    first.handle.stop();
+    let d = device(&r.info, &phone, &b).unwrap();
+    assert_eq!(d.welcomed_by(), "Mini");
+    stop.store(true, Ordering::SeqCst);
+    let _ = run.join();
+    drop(leader.became.lock().unwrap().take());
 }
 
 #[test]

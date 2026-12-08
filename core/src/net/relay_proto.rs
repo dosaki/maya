@@ -43,6 +43,9 @@ pub enum RelayMsg {
     Accept { id: String },
     /// A Maya asks the relay to drop its group and account.
     Forget,
+    /// The main hands the main role on the relay to the member with this
+    /// public key (Make main).
+    Main { key: String },
     /// The relay accepted, and holds this version of the group.
     Ok { version: u64 },
     /// The relay refused, with a reason fit to show.
@@ -62,6 +65,7 @@ impl std::fmt::Debug for RelayMsg {
             RelayMsg::Incoming { id, key } => f.debug_struct("Incoming").field("id", id).field("key", key).finish(),
             RelayMsg::Accept { id } => f.debug_struct("Accept").field("id", id).finish(),
             RelayMsg::Forget => f.write_str("Forget"),
+            RelayMsg::Main { key } => f.debug_struct("Main").field("key", key).finish(),
             RelayMsg::Ok { version } => f.debug_struct("Ok").field("version", version).finish(),
             RelayMsg::Refused { reason } => f.debug_struct("Refused").field("reason", reason).finish(),
             RelayMsg::Ping => f.write_str("Ping"),
@@ -118,6 +122,7 @@ mod tests {
             RelayMsg::Incoming { id: "1".into(), key: "k".into() },
             RelayMsg::Accept { id: "1".into() },
             RelayMsg::Forget,
+            RelayMsg::Main { key: "k".into() },
             RelayMsg::Ok { version: 7 },
             RelayMsg::Refused { reason: "no".into() },
             RelayMsg::Ping,
@@ -154,6 +159,15 @@ mod tests {
         assert!(!wrapped.contains("hunter2"), "{wrapped}");
         assert_eq!(format!("{:?}", RelayMsg::Accept { id: "7".into() }), r#"Accept { id: "7" }"#);
         assert_eq!(format!("{:?}", RelayMsg::Ping), "Ping");
+        assert_eq!(format!("{:?}", RelayMsg::Main { key: "k".into() }), r#"Main { key: "k" }"#);
+    }
+
+    #[test]
+    fn main_goes_on_the_wire_with_its_key() {
+        let text = encode(&RelayMsg::Main { key: "k".into() });
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v, serde_json::json!({"relay": 1, "t": "main", "key": "k"}));
+        assert_eq!(decode(&text).unwrap(), RelayMsg::Main { key: "k".into() });
     }
 
     #[test]

@@ -17,7 +17,7 @@ use tungstenite::{Connector, HandshakeError, Message, WebSocket};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a join may take: the relay checks the password with Argon2.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a forget may take.
+/// How long a forget, or a hand-over of the main role, may take.
 const FORGET_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The relay refused the password or the account name.
@@ -27,6 +27,9 @@ pub const LOCKED: &str = "Too many wrong passwords; try again in 15 minutes.";
 /// This Maya's key is not a live member of the relay's group.
 pub const NOT_IN_RELAY_GROUP: &str = "This device isn't in the relay's group.";
 pub const TOO_MANY_SOCKETS: &str = "The relay has too many connections for this account.";
+/// This Maya's key is a member, but the relay holds another as the main:
+/// a Make main whose hand-over has not reached the relay (yet).
+pub const NOT_THE_MAIN: &str = "This Maya isn't the main on the relay. Join the relay again from Settings → Devices.";
 /// The relay speaks a newer relay protocol.
 pub const UPDATE_MAYA: &str = "Update Maya";
 /// The relay speaks an older relay protocol.
@@ -164,6 +167,7 @@ pub fn refusal_message(reason: &str) -> String {
         "update the relay" => UPDATE_RELAY.into(),
         "timed out" => TIMED_OUT.into(),
         "not reachable" => not_connected(THE_MAIN),
+        "not the main" => NOT_THE_MAIN.into(),
         other => format!("The relay refused: {}", other.chars().filter(|c| !c.is_control()).take(80).collect::<String>()),
     }
 }
@@ -296,6 +300,20 @@ pub fn forget(info: &RelayInfo, me: &Keypair, version: u64) -> Result<(), String
     })
 }
 
+/// Make main on the relay: the main `me` tells the relay that the member
+/// with `new_main` (base64) is the main now. The relay then lets only the
+/// new main be reachable and closes `me`'s control socket. `version` is
+/// `me`'s group version.
+pub fn hand_over(info: &RelayInfo, me: &Keypair, version: u64, new_main: &str) -> Result<(), String> {
+    let stop = AtomicBool::new(false);
+    let deadline = Instant::now() + FORGET_TIMEOUT;
+    with_socket(info, deadline, &stop, |ws| {
+        hello(ws, info, me, version, deadline, &stop)?;
+        say(ws, &RelayMsg::Main { key: new_main.into() }, &info.address)?;
+        answer(ws, deadline, &stop, &info.address).map(|_| ())
+    })
+}
+
 /// A device's socket to the main with `main_key` (base64) through the
 /// relay, ready for the protocol 2 handshake. The relay waits up to 10 s
 /// for the main to answer, so `deadline` should leave room for that.
@@ -387,6 +405,7 @@ mod tests {
         assert_eq!(read("update the relay"), "Update the relay");
         assert_eq!(read("timed out"), TIMED_OUT);
         assert_eq!(read("not reachable"), "The main Maya isn't connected to the relay right now.");
+        assert_eq!(read("not the main"), "This Maya isn't the main on the relay. Join the relay again from Settings → Devices.");
         assert_eq!(name_the_main(read("not reachable"), "Mac"), "Mac isn't connected to the relay right now.");
         assert_eq!(name_the_main(read("locked"), "Mac"), read("locked"));
         assert_eq!(read("odd\n\u{1b}[31m"), "The relay refused: odd[31m", "control characters are dropped");
