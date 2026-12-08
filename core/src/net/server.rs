@@ -1102,7 +1102,8 @@ fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), Strin
 }
 
 /// The control socket once open: `hello`, `reachable`, then a read each
-/// tick until it ends. The group goes to the relay once on every new
+/// tick until it ends. Only the relay's yes to `reachable` counts as
+/// connected and starts the backoff over: a refusal ends it before. The group goes to the relay once on every new
 /// control socket, then whenever this main's version differs from the one
 /// last sent, newer or not: the relay may have moved past it, or to the
 /// same version with other members, by taking a member's removals, and a
@@ -1113,7 +1114,7 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
     relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
     // No version yet: the first tick sends the group whatever the relay holds.
     let mut sent = None;
-    send_relay(ws, &RelayMsg::Reachable, info)?;
+    relay_link::reachable(ws, info, deadline, &ctx.stop)?;
     *attempt = 0;
     log::line("network", format!("reachable through the relay at {}", info.address));
     report_relay(ctx, Some(relay_status(info, RelayState::Connected, None)));

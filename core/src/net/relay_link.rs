@@ -244,6 +244,14 @@ pub fn hello(ws: &mut WebSocket<Stream>, info: &RelayInfo, me: &Keypair, version
     answer(ws, deadline, stop, &info.address)
 }
 
+/// Asks the relay, on a socket it let in, to make this main reachable, and
+/// waits for its yes by `deadline`. Returns the version of the group the
+/// relay holds; a refusal (another Maya is the main) as the user reads it.
+pub fn reachable(ws: &mut WebSocket<Stream>, info: &RelayInfo, deadline: Instant, stop: &AtomicBool) -> Result<u64, String> {
+    say(ws, &RelayMsg::Reachable, &info.address)?;
+    answer(ws, deadline, stop, &info.address)
+}
+
 /// Closes a socket to the relay, giving the relay a moment to agree.
 pub fn close(ws: &mut WebSocket<Stream>) {
     let _ = ws.close(None);

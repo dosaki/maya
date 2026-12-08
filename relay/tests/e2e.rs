@@ -112,6 +112,7 @@ fn make_main_moves_the_control_socket() {
     wait_until("the second main is told it is not the main", || second.notes.relay.lock().unwrap().iter().any(|s| s.error.as_deref() == Some(relay_link::NOT_THE_MAIN)));
     assert!(!r.reachable(&b.public_b64()));
     assert!(second.notes.relay.lock().unwrap().iter().all(|s| s.state != RelayState::LoginInvalid), "a retry, not a login to redo");
+    assert!(!second.notes.states().contains(&RelayState::Connected), "refused, so never shown as connected");
     relay_link::hand_over(&r.info, &a, 2, &b.public_b64()).unwrap();
     assert_eq!(r.stored().main(ACCOUNT), Some(b.public_b64().as_str()));
     wait_until("the first main's control socket is gone", || !r.reachable(&a.public_b64()));
@@ -247,6 +248,9 @@ fn silent_relay() -> RelayInfo {
                     return;
                 }
                 let _ = ws.send(Message::text(encode(&RelayMsg::Ok { version: 0 })));
+                let Ok(Message::Text(t)) = ws.read() else { return };
+                assert!(matches!(decode(&t), Ok(RelayMsg::Reachable)));
+                let _ = ws.send(Message::text(encode(&RelayMsg::Ok { version: 0 })));
                 // Silent from here on: reads what comes, sends nothing, not even pings.
                 while ws.read().is_ok() {}
             });
@@ -322,4 +326,46 @@ fn a_main_at_the_relays_version_with_other_members_still_sends_its_group() {
     wait_until("the relay learns the tablet", || r.has_member(&tablet.public_b64()));
     assert!(!r.has_member(&gone.public_b64()), "the removal the relay knew stays");
     drop(main);
+}
+
+/// A stand-in relay that lets a main in, then refuses its `reachable` as
+/// not the main's; returns it and when each `reachable` came.
+fn refusing_relay() -> (RelayInfo, Arc<Mutex<Vec<Instant>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy(l.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let a = asked.clone();
+    std::thread::spawn(move || {
+        while let Ok((tcp, _)) = l.accept() {
+            let a = a.clone();
+            std::thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(tcp) else { return };
+                let Ok(Message::Text(_)) = ws.read() else { return };
+                if secure::check_key(&mut ws, ACCOUNT, Instant::now() + Duration::from_secs(5), &|| false).is_err() {
+                    return;
+                }
+                let _ = ws.send(Message::text(encode(&RelayMsg::Ok { version: 0 })));
+                let Ok(Message::Text(t)) = ws.read() else { return };
+                if matches!(decode(&t), Ok(RelayMsg::Reachable)) {
+                    a.lock().unwrap().push(Instant::now());
+                    let _ = ws.send(Message::text(encode(&RelayMsg::Refused { reason: "not the main".into() })));
+                }
+                let _ = ws.close(None);
+                while ws.read().is_ok() {}
+            });
+        }
+    });
+    (RelayInfo { address: format!("localhost:{port}"), account: ACCOUNT.into() }, asked)
+}
+
+#[test]
+fn a_main_the_relay_refuses_is_never_connected_and_backs_off() {
+    let (info, asked) = refusing_relay();
+    let main = start_main(main_config("Mac", vec![], 1, Some(info)), Keypair::generate());
+    wait_until("the main asked three times", || asked.lock().unwrap().len() >= 3);
+    let times = asked.lock().unwrap().clone();
+    // 1 s after the first refusal, 2 s after the second: not every second.
+    assert!(times[2] - times[1] >= Duration::from_millis(1800), "{:?}", times[2] - times[1]);
+    assert!(!main.notes.states().contains(&RelayState::Connected), "{:?}", main.notes.states());
+    assert!(main.notes.relay.lock().unwrap().iter().any(|s| s.error.as_deref() == Some(relay_link::NOT_THE_MAIN)));
 }

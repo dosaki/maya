@@ -914,9 +914,10 @@ fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool)
     Ok(())
 }
 
-/// The main's control socket: `incoming`s go out on it, pings keep it,
-/// silence drops it. A newer one for the same key replaces it. Only the
-/// main's key may hold one.
+/// The main's control socket: answered with `ok` and the group's version
+/// once held, then `incoming`s go out on it, pings keep it, silence drops
+/// it. A newer one for the same key replaces it. Only the main's key may
+/// hold one.
 fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
     let (tx, rx) = mpsc::channel();
     // Marked as a control socket before the check, so a hand-over that
@@ -924,13 +925,11 @@ fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
     if let Some(e) = lock(&ctx.live).sockets.get_mut(&slot.id) {
         e.to = Some(tx);
     }
-    let main = with_store(ctx, |s| {
+    let version = with_store(ctx, |s| {
         let _ = s.refresh();
-        s.accounts.is_main(&slot.account, &slot.key)
+        s.accounts.is_main(&slot.account, &slot.key).then(|| s.accounts.group(&slot.account).map_or(0, |g| g.version))
     });
-    if !main {
-        return refuse(&mut ws, who, NOT_THE_MAIN);
-    }
+    let Some(version) = version else { return refuse(&mut ws, who, NOT_THE_MAIN) };
     let older = {
         let mut live = lock(&ctx.live);
         let older = live.control.insert((slot.account.clone(), slot.key.clone()), slot.id);
@@ -941,6 +940,11 @@ fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
         log(format!("{who}: reachable, replacing an older control socket"));
     } else {
         log(format!("{who}: reachable"));
+    }
+    // The main counts itself reachable only on this answer. It goes before
+    // anything else: an `incoming` waits in `rx` until the loop below.
+    if !say(&mut ws, &RelayMsg::Ok { version }) {
+        return log(format!("{who}: control socket lost"));
     }
     let mut heard = Instant::now();
     let mut pinged = Instant::now();
@@ -1399,7 +1403,9 @@ mod tests {
     fn reachable(r: &Relay, main: &Keypair) -> Client {
         let mut c = admitted(r.addr(), main);
         send(&mut c, &RelayMsg::Reachable);
-        wait_until("the control socket is held", || r.handle.reachable(ACCOUNT, &main.public_b64()));
+        // The relay says yes before anything else, once it holds the socket.
+        assert!(matches!(recv(&mut c), RelayMsg::Ok { .. }), "reachable is answered first");
+        assert!(r.handle.reachable(ACCOUNT, &main.public_b64()));
         c
     }
 
@@ -1698,6 +1704,18 @@ mod tests {
         // Now it says nothing.
         wait_until("a silent main is dropped", || r.handle.sockets(ACCOUNT) == 0);
         assert!(!r.handle.reachable(ACCOUNT, &main.public_b64()));
+    }
+
+    #[test]
+    fn reachable_is_answered_with_the_groups_version_before_any_incoming() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut control = admitted(r.addr(), &main);
+        send(&mut control, &RelayMsg::Reachable);
+        assert_eq!(recv(&mut control), RelayMsg::Ok { version: 3 });
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Connect { key: main.public_b64() });
+        assert!(matches!(recv_skipping_pings(&mut control), RelayMsg::Incoming { .. }));
     }
 
     #[test]
