@@ -2052,10 +2052,13 @@ fn keep_backend_owned(before: &Config, config: &mut Config) {
     config.network.assistants = before.network.assistants.clone();
     config.network.main_key = before.network.main_key.clone();
     config.network.pair_again = before.network.pair_again;
-    // So do the group's tombstones and version, and the redirect a
-    // handover left; switching the role by hand ends that.
+    // So do the group's tombstones, version and relay (a join or Stop
+    // using the relay sets it, and the main's group brings it to a
+    // device), and the redirect a handover left; switching the role by
+    // hand ends that.
     config.network.removed = before.network.removed.clone();
     config.network.group_version = before.network.group_version;
+    config.network.relay = before.network.relay.clone();
     config.network.redirect_port = before.network.redirect_port;
     // Mute belongs to the top-bar button, which may have saved it after
     // the page fetched this config.
@@ -2591,6 +2594,21 @@ mod route_tests {
         keep_backend_owned(&before, &mut config);
         assert_eq!(config.last_shown_version.as_deref(), Some("0.50.0"));
         assert_eq!(config.network.group_version, 7);
+    }
+
+    #[test]
+    fn a_settings_save_keeps_the_groups_relay() {
+        let mut before = Config::default();
+        before.network.relay = Some(net::relay_proto::RelayInfo { address: "relay.example.com".into(), account: "team".into() });
+        // A page that fetched its config before the join holds no relay.
+        let mut config = Config::default();
+        keep_backend_owned(&before, &mut config);
+        assert_eq!(config.network.relay, before.network.relay);
+        // Nor may a page set one: only a join does.
+        let mut config = Config::default();
+        config.network.relay = Some(net::relay_proto::RelayInfo { address: "elsewhere.example.com".into(), account: "x".into() });
+        keep_backend_owned(&Config::default(), &mut config);
+        assert_eq!(config.network.relay, None);
     }
 
     #[test]
