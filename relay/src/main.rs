@@ -1,4 +1,4 @@
-use maya_relay::accounts::Accounts;
+use maya_relay::accounts::{lock_file, Accounts};
 use maya_relay::server;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -49,8 +49,8 @@ fn has_account(path: &Path, name: &str) -> Result<bool, String> {
 
 /// Runs one `account` subcommand against the accounts file in `data`. A
 /// password is asked for before the file is read for the change, and the
-/// change is saved at once, so a save the running relay makes while the
-/// prompt waits is not undone.
+/// file is read, changed and saved under its lock, so no save the running
+/// relay makes is undone.
 fn account(args: &[String], data: PathBuf) -> Result<(), String> {
     let path = data.join("accounts.json");
     let name = args.get(1).map(String::as_str);
@@ -66,6 +66,7 @@ fn account(args: &[String], data: PathBuf) -> Result<(), String> {
                 return Err("That account already exists.".into());
             }
             let pw = new_password()?;
+            let _lock = lock_file(&path)?;
             let mut accounts = Accounts::load(&path)?;
             accounts.add(n, &pw)?;
             accounts.save()
@@ -75,11 +76,13 @@ fn account(args: &[String], data: PathBuf) -> Result<(), String> {
                 return Err("There is no such account.".into());
             }
             let pw = new_password()?;
+            let _lock = lock_file(&path)?;
             let mut accounts = Accounts::load(&path)?;
             accounts.set_password(n, &pw)?;
             accounts.save()
         }
         (Some("remove"), Some(n)) => {
+            let _lock = lock_file(&path)?;
             let mut accounts = Accounts::load(&path)?;
             accounts.remove(n)?;
             accounts.save()

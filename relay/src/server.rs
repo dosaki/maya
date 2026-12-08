@@ -6,7 +6,7 @@
 //! that answers it are spliced: every WebSocket message is copied
 //! unchanged until either side closes.
 
-use crate::accounts::{Accounts, LoginError};
+use crate::accounts::{lock_file, Accounts, LoginError};
 use maya_core::config::PairedAssistant;
 use maya_core::net::group::{merge_copy, GroupCopy};
 use maya_core::net::identity::encode_key;
@@ -262,10 +262,12 @@ impl Store {
     }
 
     /// `refresh`, then `change`, then writes the file if `change` says it
-    /// changed something. Nothing is changed or written when the file could
-    /// not be read again, and a change that cannot be written is undone, so
-    /// the relay never acts on what is not on the disk.
+    /// changed something, all under the file's lock, so `maya-relay
+    /// account` cannot write in between. Nothing is changed or written when
+    /// the file could not be read again, and a change that cannot be written
+    /// is undone, so the relay never acts on what is not on the disk.
     fn change<R>(&mut self, change: impl FnOnce(&mut Accounts) -> (R, bool)) -> Result<R, String> {
+        let _lock = lock_file(self.accounts.path())?;
         self.refresh()?;
         let before = self.accounts.clone();
         let (r, changed) = change(&mut self.accounts);

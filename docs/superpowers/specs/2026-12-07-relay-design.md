@@ -248,7 +248,9 @@ After `accept`, the relay sends nothing of its own on either socket.
 
 **Storage.** `/var/lib/maya-relay/accounts.json`, mode 0600, written to a
 temporary file and renamed. A change that cannot be saved is undone in
-memory too, so the relay never acts on what is not on the disk. Live
+memory too, so the relay never acts on what is not on the disk. The relay
+and `maya-relay account` read, change and write the file under a lock
+(`accounts.json.lock`), so neither writes over the other's change. Live
 sockets are in memory only.
 
 **Limits:**

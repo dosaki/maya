@@ -294,6 +294,42 @@ impl Accounts {
     }
 }
 
+/// An exclusive lock on an accounts file, held while it is read, changed
+/// and written again, so the running relay and `maya-relay account` never
+/// write over each other's change. Released when dropped.
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+/// Waits for, then takes, the lock on the accounts file at `path`: a
+/// `.lock` file beside it, since the file itself is replaced on each save.
+pub fn lock_file(path: &Path) -> Result<FileLock, String> {
+    let lock = lock_path(path);
+    if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+    }
+    let f = open_lock(&lock).map_err(|e| format!("Could not open {}: {e}", lock.display()))?;
+    f.lock().map_err(|e| format!("Could not lock {}: {e}", lock.display()))?;
+    Ok(FileLock { _file: f })
+}
+
+fn lock_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "accounts.json".into());
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+}
+
 /// Writes a file that only its owner can read, and syncs it to the disk.
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -341,6 +377,18 @@ mod tests {
             removed: removed.iter().map(|k| member(k)).collect(),
             relay: None,
         }
+    }
+
+    #[test]
+    fn the_file_lock_keeps_a_second_writer_waiting_until_it_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let held = lock_file(&path).unwrap();
+        let other = open_lock(&lock_path(&path)).unwrap();
+        assert!(matches!(other.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "a second writer waits");
+        drop(held);
+        assert!(other.try_lock().is_ok(), "and gets it once the first lets go");
+        assert!(dir.path().join("accounts.json.lock").exists());
     }
 
     #[test]
