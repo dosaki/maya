@@ -1,6 +1,6 @@
 //! Maya's link to a relay: the TLS WebSocket (this part), and the relay
 //! client built on it.
-use super::client::TIMED_OUT;
+use super::client::{resolve_with, TIMED_OUT};
 use super::group::GroupCopy;
 use super::identity::Keypair;
 use super::protocol::PRE_AUTH_FRAME;
@@ -71,13 +71,20 @@ pub fn open(address: &str, deadline: Instant, stop: &AtomicBool) -> Result<WebSo
 
 fn open_with(address: &str, deadline: Instant, stop: &AtomicBool, roots: Arc<rustls::RootCertStore>) -> Result<WebSocket<Stream>, String> {
     let unreachable = || format!("Can't reach {address}");
-    let addrs = with_port(address).to_socket_addrs().map_err(|_| unreachable())?;
+    // Looked up on a helper thread, so a stuck resolver cannot outlast `deadline`.
+    let target = with_port(address);
+    let lookup = CONNECT_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
+    let addrs = resolve_with(address, lookup, move || target.to_socket_addrs().map(|a| a.collect())).map_err(|_| unreachable())?;
     let mut tcp = None;
     for a in addrs {
         if stop.load(Ordering::Relaxed) {
             return Err("stopped".into());
         }
-        if let Ok(s) = TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        if let Ok(s) = TcpStream::connect_timeout(&a, CONNECT_TIMEOUT.min(left)) {
             tcp = Some(s);
             break;
         }
@@ -407,7 +414,8 @@ mod tests {
         assert!(e.contains("certificate"), "{e}");
     }
 
-    /// A server that takes the TCP connection and never says a word.
+    /// A server that takes the TCP connection and never says a word. Tests
+    /// reach it as 127.0.0.1: Windows takes 2 s to refuse `localhost`'s ::1.
     fn silent_server() -> (u16, TcpListener) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         (l.local_addr().unwrap().port(), l)
@@ -417,7 +425,7 @@ mod tests {
     fn a_relay_that_never_answers_ends_at_the_deadline() {
         let (port, _l) = silent_server();
         let t = Instant::now();
-        let e = open(&format!("localhost:{port}"), Instant::now() + Duration::from_millis(500), &AtomicBool::new(false)).unwrap_err();
+        let e = open(&format!("127.0.0.1:{port}"), Instant::now() + Duration::from_millis(500), &AtomicBool::new(false)).unwrap_err();
         assert!(e.contains("did not answer"), "{e}");
         assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
     }
@@ -432,7 +440,7 @@ mod tests {
             s2.store(true, Ordering::Relaxed);
         });
         let t = Instant::now();
-        let e = open(&format!("localhost:{port}"), Instant::now() + Duration::from_secs(30), &stop).unwrap_err();
+        let e = open(&format!("127.0.0.1:{port}"), Instant::now() + Duration::from_secs(30), &stop).unwrap_err();
         assert_eq!(e, "stopped");
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }

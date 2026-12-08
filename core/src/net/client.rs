@@ -501,7 +501,7 @@ fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
 /// system resolver has no deadline of its own, and a stuck lookup would
 /// otherwise hold the connection thread, and a stop, as long as it likes.
 /// A lookup that times out finishes on its own and is ignored.
-fn resolve_with(host: &str, timeout: Duration, lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static) -> Result<Vec<SocketAddr>, String> {
+pub(super) fn resolve_with(host: &str, timeout: Duration, lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static) -> Result<Vec<SocketAddr>, String> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("net-dns".into())
@@ -516,9 +516,19 @@ fn resolve_with(host: &str, timeout: Duration, lookup: impl FnOnce() -> std::io:
     }
 }
 
-/// How long one LAN address gets before the relay is tried.
+/// How long the LAN gets before the relay is tried: all of its addresses
+/// together when a relay is set, else each address.
 fn lan_timeout(config: &NetworkConfig) -> Duration {
     if config.relay.is_some() { CONNECT_TIMEOUT_WITH_RELAY } else { CONNECT_TIMEOUT }
+}
+
+/// How long the next LAN address may take: what is left of `whole` when
+/// the attempt has one (`None` once it is spent), else `each`.
+fn address_wait(whole: Option<Instant>, each: Duration, now: Instant) -> Option<Duration> {
+    match whole {
+        Some(until) => Some(until.saturating_duration_since(now)).filter(|d| !d.is_zero()),
+        None => Some(each),
+    }
 }
 
 /// The socket to the main: the LAN first, then (when a relay is set, a main
@@ -549,11 +559,15 @@ fn connect_lan(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant) -> 
     let addrs = resolve(host, port)?;
     let mut stream = None;
     let mut last = String::from("no address");
+    // With a relay to fall back on, the whole LAN attempt gets `lan_timeout`,
+    // however many addresses the name has; without one, each address does.
+    let whole = config.relay.is_some().then(|| Instant::now() + lan_timeout(config));
     for a in addrs {
         if stopped(stop) {
             return Err("stopped".into());
         }
-        match TcpStream::connect_timeout(&a, lan_timeout(config)) {
+        let Some(wait) = address_wait(whole, lan_timeout(config), Instant::now()) else { break };
+        match TcpStream::connect_timeout(&a, wait) {
             Ok(s) => {
                 stream = Some(s);
                 break;
@@ -1122,6 +1136,18 @@ mod tests {
         config.relay = Some(relay);
         assert_eq!(lan_timeout(&config), Duration::from_secs(3));
     }
+
+    #[test]
+    fn with_a_relay_the_lan_gets_one_deadline_for_every_address() {
+        let now = Instant::now();
+        let each = Duration::from_secs(5);
+        assert_eq!(address_wait(None, each, now), Some(each), "no relay: each address gets its own wait");
+        let until = now + Duration::from_secs(3);
+        assert_eq!(address_wait(Some(until), each, now), Some(Duration::from_secs(3)));
+        assert_eq!(address_wait(Some(until), each, now + Duration::from_secs(2)), Some(Duration::from_secs(1)), "the second address gets what is left");
+        assert_eq!(address_wait(Some(until), each, now + Duration::from_secs(3)), None, "then the relay is tried");
+    }
+
 
     /// A black-hole address drops the connection attempt, so the LAN takes
     /// its whole limit before the relay (here one that refuses at once) is
