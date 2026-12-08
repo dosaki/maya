@@ -132,10 +132,14 @@ impl Accounts {
 
     /// Takes the stored data of a freshly loaded copy, keeping the lockout
     /// counters of this one (the server calls this when the file changes).
+    /// An account that is gone, or whose password changed, loses its
+    /// counters: a new password set with `account password` unlocks it.
     pub fn reload_from(&mut self, fresh: Accounts) {
-        self.accounts = fresh.accounts;
-        let names: Vec<String> = self.accounts.keys().cloned().collect();
-        self.lockouts.by_name.retain(|n, _| names.contains(n));
+        let old = std::mem::replace(&mut self.accounts, fresh.accounts);
+        let accounts = &self.accounts;
+        self.lockouts
+            .by_name
+            .retain(|n, _| matches!((old.get(n), accounts.get(n)), (Some(o), Some(f)) if o.hash == f.hash));
     }
 
     /// Writes the accounts file, readable by its owner only: a temporary
@@ -464,6 +468,24 @@ mod tests {
         }
         a.reload_from(Accounts::load(&path).unwrap());
         assert_eq!(a.login("t", PW, now), Err(LoginError::Locked));
+    }
+
+    #[test]
+    fn a_reload_with_a_new_password_clears_the_lockout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add("t", PW).unwrap();
+        a.save().unwrap();
+        let now = Instant::now();
+        for _ in 0..5 {
+            let _ = a.login("t", "wrong wrong wrong", now);
+        }
+        let mut cli = Accounts::load(&path).unwrap();
+        cli.set_password("t", "a brand new password").unwrap();
+        cli.save().unwrap();
+        a.reload_from(Accounts::load(&path).unwrap());
+        assert_eq!(a.login("t", "a brand new password", now), Ok(()));
     }
 
     #[test]

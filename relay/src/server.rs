@@ -237,9 +237,10 @@ fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
 
 impl Store {
     /// Reads the file again if it changed since it was last read or
-    /// written; the lockout counters stay. An error when it changed but
-    /// cannot be read: nothing may be saved over it then, or an account
-    /// just added with the CLI would be lost.
+    /// written; the lockout counters stay, unless the account's password
+    /// changed. An error when it changed but cannot be read: nothing may be
+    /// saved over it then, or an account just added with the CLI would be
+    /// lost.
     fn refresh(&mut self) -> Result<(), String> {
         let path = self.accounts.path().to_path_buf();
         let now = stamp(&path);

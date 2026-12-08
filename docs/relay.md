@@ -159,7 +159,9 @@ your login to the relay; Maya asks for it once, in step 7. Other commands:
     sudo -u maya-relay maya-relay account remove <name>
 
 (Run them as `maya-relay` with `sudo -u`, so that the file stays readable
-to the relay.) Other people can share your relay: give each their own
+to the relay.) After five wrong passwords an account is locked for 15
+minutes; `account password` gives it a new password and unlocks it at
+once. Other people can share your relay: give each their own
 account. Each account has its own group, and nobody sees another's
 devices or traffic.
 
@@ -172,7 +174,7 @@ the password from step 6, and choose **Join**.
 Maya does not keep the password. From then on the main stays connected to
 the relay, and your devices learn the relay's address on their own. In
 Settings › Devices, a device now shows "Through relay.example.com when
-away", and on a device, the link line reads "Connected to <main's name>
+away", and on a device, the link line reads "Connected to \<main's name\>
 via relay" when it is not at home. Each time, a device tries the home
 network first and the relay second.
 
