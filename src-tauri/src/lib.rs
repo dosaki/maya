@@ -1131,14 +1131,22 @@ fn network_relay_join(state: TauriState<AppState>, address: String, account: Str
         return Err("Type the relay's address, account and password.".into());
     }
     let me = net_app::identity_of(&state)?;
-    net::relay_link::join(&info, &password, &me, &server.wire_group())?;
+    let group = server.wire_group();
+    net::relay_link::join(&info, &password, &me, &group)?;
     log::line("network", format!("joined the relay at {}", info.address));
-    server.set_relay(Some(info))?;
+    // The relay holds the group now: a Maya that cannot save the relay asks
+    // it to forget the group again, so it holds nothing this Maya does not use.
+    if let Err(e) = server.set_relay(Some(info.clone())) {
+        return Err(match net::relay_link::forget(&info, &me, group.version) {
+            Ok(()) => e,
+            Err(f) => format!("{e} The relay still holds the group ({f}); join again, then stop using the relay."),
+        });
+    }
     Ok(network_status_of(&state))
 }
 
-/// Stops using the relay: asks it to forget the group, then clears the
-/// relay here. When the relay cannot be asked the relay is still cleared
+/// Stops using the relay: clears the relay here, then asks it to forget
+/// the group. When the relay cannot be asked the relay is still cleared
 /// here, and the error text comes back as the command's error (the page
 /// then reads the status again).
 #[tauri::command(async)]

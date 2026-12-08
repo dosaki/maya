@@ -1012,7 +1012,13 @@ fn who_key(key: &str) -> String {
 }
 
 /// The main's data socket for incoming `id`: handed to the waiting device.
+/// Only the account's main may take one.
 fn accept(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str, id: &str) {
+    // A main that has handed over takes no request asked of it before.
+    if !with_store(ctx, |s| s.accounts.is_main(&slot.account, &slot.key)) {
+        lock(&ctx.live).pending.retain(|_, p| !(p.account == slot.account && p.main == slot.key));
+        return refuse(&mut ws, who, NOT_THE_MAIN);
+    }
     let pending = {
         let mut live = lock(&ctx.live);
         let ours = live.pending.get(id).is_some_and(|p| p.account == slot.account && p.main == slot.key);
@@ -1804,12 +1810,29 @@ mod tests {
         let RelayMsg::Incoming { id, .. } = recv_skipping_pings(&mut control) else { panic!("no incoming") };
         let mut thief = admitted(r.addr(), &other);
         send(&mut thief, &RelayMsg::Accept { id: id.clone() });
-        assert_eq!(recv(&mut thief), refused("timed out"));
+        assert_eq!(recv(&mut thief), refused("not the main"));
         // The main the incoming was for can still take it.
         let mut data = admitted(r.addr(), &main);
         send(&mut data, &RelayMsg::Accept { id });
         assert_eq!(recv(&mut data), RelayMsg::Ok { version: 3 });
         assert_eq!(recv(&mut dev), RelayMsg::Ok { version: 3 });
+    }
+
+    #[test]
+    fn a_main_that_handed_over_may_not_take_an_older_incoming() {
+        let (main, device, next) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device, &next], quick());
+        let mut control = reachable(&r, &main);
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Connect { key: main.public_b64() });
+        let RelayMsg::Incoming { id, .. } = recv_skipping_pings(&mut control) else { panic!("no incoming") };
+        let mut h = admitted(r.addr(), &main);
+        send(&mut h, &RelayMsg::Main { key: next.public_b64() });
+        assert!(matches!(recv(&mut h), RelayMsg::Ok { .. }));
+        let mut data = admitted(r.addr(), &main);
+        send(&mut data, &RelayMsg::Accept { id });
+        assert_eq!(recv(&mut data), refused("not the main"));
+        assert_eq!(recv_skipping_pings(&mut dev), refused("not reachable"), "the device is told");
     }
 
     #[test]
