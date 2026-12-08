@@ -978,7 +978,7 @@ mod tests {
         assert_eq!(e, "Couldn't tell the relay to drop the old key (Can't reach 127.0.0.1:1). Try again, or stop using the relay first.");
         let told = RefCell::new(Vec::new());
         assert_eq!(drop_old_key(&net, |_| Ok(()), |i| told.borrow_mut().push(i.clone())), Ok(true));
-        assert_eq!(*told.borrow(), [info.clone()]);
+        assert_eq!(*told.borrow(), std::slice::from_ref(&info));
         // Without a relay to ask, the old key is never even read.
         for (role, relay) in [(NetworkRole::Assistant, Some(info.clone())), (NetworkRole::Off, Some(info.clone())), (NetworkRole::Main, None)] {
             net.role = role;
@@ -1007,7 +1007,7 @@ mod tests {
         told.borrow_mut().clear();
         let e = drop_old_key(&net, |i| if *i == other { Err("Can't reach other.example.com".into()) } else { Ok(()) }, |i| told.borrow_mut().push(i.clone())).unwrap_err();
         assert_eq!(e, "Couldn't tell the relay at other.example.com, which this Maya used before, to drop the old key (Can't reach other.example.com). Try again once it can be reached.");
-        assert_eq!(*told.borrow(), [old.clone()]);
+        assert_eq!(*told.borrow(), std::slice::from_ref(&old));
         // The group's relay on a main comes last, once.
         net.role = NetworkRole::Main;
         net.relay = Some(old.clone());
