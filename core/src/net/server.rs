@@ -207,6 +207,10 @@ pub struct Server {
     version: u64,
     /// The group's relay, if it has one.
     relay: Option<RelayInfo>,
+    /// Raised whenever `set_relay` changes the relay: a socket the relay
+    /// put through carries the one it came under, and is let in only while
+    /// it is still current.
+    relay_gen: u64,
     /// How this main's link to that relay stands; `None` without one.
     relay_status: Option<RelayStatus>,
     /// This main's own entry, which the group it sends carries.
@@ -287,7 +291,7 @@ struct MirrorBoard {
 
 impl Server {
     fn new(group: GroupCopy, own: PairedAssistant, main_name: String) -> Server {
-        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, relay: group.relay, relay_status: None, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None }
+        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, relay: group.relay, relay_gen: 0, relay_status: None, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None }
     }
 
     /// The group as it is saved: no entry for this main.
@@ -725,9 +729,11 @@ impl ServerHandle {
             }
             self.ctx.notify.paired_list_changed(&after)?;
             s.set_group(after);
+            s.relay_gen += 1;
             s.send_group_to_all();
             // The connections through the old relay end here, whether or
             // not that relay is ever told: after the group, so they know.
+            // One still in its handshake is refused when it registers.
             for c in s.conns.values().filter(|c| c.relayed) {
                 let _ = c.tx.send(Down::Bye { reason: RELAY_LEFT.into() });
             }
@@ -1053,7 +1059,11 @@ const RELAY_PING_EVERY: Duration = Duration::from_secs(30);
 fn relay_host(ctx: Arc<Ctx>) {
     let mut attempt = 0u32;
     while !ctx.stopped() {
-        let Some(info) = lock(&ctx.shared).relay.clone() else {
+        let current = {
+            let s = lock(&ctx.shared);
+            s.relay.clone().map(|info| (info, s.relay_gen))
+        };
+        let Some((info, gen)) = current else {
             report_relay(&ctx, None);
             attempt = 0;
             std::thread::sleep(TICK);
@@ -1067,7 +1077,7 @@ fn relay_host(ctx: Arc<Ctx>) {
         }
         // A retry asked for before this try is answered by it.
         ctx.relay_retry.store(false, Ordering::SeqCst);
-        let Err(e) = control_socket(&ctx, &info, &mut attempt) else { continue };
+        let Err(e) = control_socket(&ctx, &info, gen, &mut attempt) else { continue };
         if ctx.stopped() {
             break;
         }
@@ -1109,13 +1119,14 @@ fn report_relay(ctx: &Ctx, status: Option<RelayStatus>) {
     ctx.announce();
 }
 
-/// One control socket to `info`'s relay: `Ok` once the server stops or the
-/// group's relay changes, else why it failed or ended.
-fn control_socket(ctx: &Arc<Ctx>, info: &RelayInfo, attempt: &mut u32) -> Result<(), String> {
+/// One control socket to `info`'s relay, the group's relay at `gen`: `Ok`
+/// once the server stops or the group's relay changes, else why it failed
+/// or ended.
+fn control_socket(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, attempt: &mut u32) -> Result<(), String> {
     let deadline = Instant::now() + RELAY_DEADLINE;
     let version = lock(&ctx.shared).version;
     let mut ws = relay_link::open(&info.address, deadline, &ctx.stop)?;
-    let out = hold_control(ctx, info, &mut ws, version, deadline, attempt);
+    let out = hold_control(ctx, info, gen, &mut ws, version, deadline, attempt);
     relay_link::close(&mut ws);
     out
 }
@@ -1133,7 +1144,8 @@ fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), Strin
 /// member this main adds must still get in. A relay silent for
 /// `RELAY_SILENCE` (half-open, or gone without a word) ends it, and so does
 /// a WebSocket ping, sent every `RELAY_PING_EVERY`, that cannot be written.
-fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
     relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
     // No version yet: the first tick sends the group whatever the relay holds.
     let mut sent = None;
@@ -1160,7 +1172,7 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
         }
         let changed = {
             let s = lock(&ctx.shared);
-            if s.relay.as_ref() != Some(info) {
+            if s.relay.as_ref() != Some(info) || s.relay_gen != gen {
                 return Ok(());
             }
             (sent != Some(s.version)).then(|| s.wire())
@@ -1176,7 +1188,7 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
         match got {
             Ok(Message::Text(t)) => match decode_relay(&t) {
                 Ok(RelayMsg::Ping) => send_relay(ws, &RelayMsg::Ping, info)?,
-                Ok(RelayMsg::Incoming { id, key }) => incoming(ctx, info, id, key),
+                Ok(RelayMsg::Incoming { id, key }) => incoming(ctx, info, gen, id, key),
                 Ok(RelayMsg::Refused { reason }) => return Err(relay_link::refusal_message(&reason)),
                 Ok(_) => {}
                 Err(Decoded::OtherVersion(v)) => return Err(relay_link::version_message(v)),
@@ -1197,7 +1209,8 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
 
 /// The relay's `incoming` from the device with `key`: a data socket on a
 /// thread of its own, counted and capped as a LAN connection is, per key.
-fn incoming(ctx: &Arc<Ctx>, info: &RelayInfo, id: String, key: String) {
+/// `gen` is the group's relay the control socket was opened for.
+fn incoming(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, id: String, key: String) {
     let source = Source::Relayed(key);
     let who = source.who();
     if ctx.live.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
@@ -1211,7 +1224,7 @@ fn incoming(ctx: &Arc<Ctx>, info: &RelayInfo, id: String, key: String) {
     ctx.live.fetch_add(1, Ordering::SeqCst);
     let (c, info, s) = (ctx.clone(), info.clone(), source.clone());
     let spawned = std::thread::Builder::new().name("net-relayed".into()).spawn(move || {
-        data_socket(&c, &info, &id, s);
+        data_socket(&c, &info, gen, &id, s);
         c.live.fetch_sub(1, Ordering::SeqCst);
     });
     if let Err(e) = spawned {
@@ -1223,20 +1236,21 @@ fn incoming(ctx: &Arc<Ctx>, info: &RelayInfo, id: String, key: String) {
 
 /// Opens the data socket for incoming `id` and serves the device on it.
 /// `source`'s handshake slot is taken; it is freed however this ends.
-fn data_socket(ctx: &Ctx, info: &RelayInfo, id: &str, source: Source) {
+fn data_socket(ctx: &Ctx, info: &RelayInfo, gen: u64, id: &str, source: Source) {
     let pre_auth = PreAuth(ctx, source);
     let deadline = Instant::now() + PRE_AUTH_DEADLINE;
     let version = lock(&ctx.shared).version;
     match relay_link::accept(info, &ctx.identity, id, version, deadline, &ctx.stop) {
-        Ok(ws) => serve_relayed(ctx, ws, pre_auth, deadline),
+        Ok(ws) => serve_relayed(ctx, ws, pre_auth, deadline, gen),
         Err(e) => log::line("network", format!("{}: no data socket from the relay: {e}", pre_auth.1.who())),
     }
 }
 
 /// A device's connection the relay put through: from here on exactly as
-/// a LAN connection after its upgrade, capped per key and never pairing.
-fn serve_relayed(ctx: &Ctx, ws: Ws, pre_auth: PreAuth, deadline: Instant) {
-    serve_ws(ctx, ws, pre_auth, deadline);
+/// a LAN connection after its upgrade, capped per key and never pairing,
+/// and let in only while the group's relay is still the one at `gen`.
+fn serve_relayed(ctx: &Ctx, ws: Ws, pre_auth: PreAuth, deadline: Instant, gen: u64) {
+    serve_ws(ctx, ws, pre_auth, deadline, Some(gen));
 }
 
 fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
@@ -1404,13 +1418,13 @@ fn serve(ctx: &Ctx, stream: TcpStream, addr: SocketAddr) {
             return;
         }
     };
-    serve_ws(ctx, ws, pre_auth, deadline);
+    serve_ws(ctx, ws, pre_auth, deadline, None);
 }
 
 /// A connection after its WebSocket upgrade, from the LAN (`serve`) or
 /// through the relay (`serve_relayed`), as `pre_auth` says: the handshake,
 /// `hello`, then its frames until it ends.
-fn serve_ws(ctx: &Ctx, mut ws: Ws, pre_auth: PreAuth, deadline: Instant) {
+fn serve_ws(ctx: &Ctx, mut ws: Ws, pre_auth: PreAuth, deadline: Instant, relay_gen: Option<u64>) {
     let source = pre_auth.1.clone();
     let ip = source.who();
     let mut took_try = false;
@@ -1440,7 +1454,7 @@ fn serve_ws(ctx: &Ctx, mut ws: Ws, pre_auth: PreAuth, deadline: Instant) {
         }
     };
     let mut ch = Channel::new(ws, noise);
-    let admitted = admit(ctx, &mut ch, &source, &accepted, deadline);
+    let admitted = admit(ctx, &mut ch, &source, relay_gen, &accepted, deadline);
     if admitted.is_none() && took_try {
         pairing_failed(ctx, &ip);
     }
@@ -1539,7 +1553,7 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(64).collect()
 }
 
-fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, accepted: &secure::Accepted, deadline: Instant) -> Option<Link> {
+fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, relay_gen: Option<u64>, accepted: &secure::Accepted, deadline: Instant) -> Option<Link> {
     let ip = source.who();
     let hello = match read_up(ctx, ch, &ip, deadline) {
         Ok(up) => up,
@@ -1610,12 +1624,15 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, accepted: &secure::Accepted,
     };
     let (tx, rx) = channel();
     // `Err(None)`: no longer paired; `Err(Some(e))`: a fresh pairing that
-    // could not be saved.
+    // could not be saved, or `RELAY_LEFT` for a socket through a relay the
+    // group no longer uses (checked under the lock that registers it).
     let registered: Result<Registered, Option<String>> = {
         let mut s = lock(&ctx.shared);
         // Registered or refused below: either way no longer in flight.
         s.pairings_in_flight.remove(&id);
-        if s.is_paired(&id) {
+        if relay_gen.is_some_and(|g| g != s.relay_gen) {
+            Err(Some(RELAY_LEFT.into()))
+        } else if s.is_paired(&id) {
             // The entry follows the machine: its address, and the names it just gave.
             let now = now_ms();
             s.refresh_entry(&id, source.address().as_deref(), &name, &hostname, &platform, now);
@@ -1662,6 +1679,11 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, accepted: &secure::Accepted,
         Ok(r) => r,
         Err(None) => {
             bye(ch, "removed");
+            return None;
+        }
+        Err(Some(e)) if e == RELAY_LEFT => {
+            log::line("network", format!("{name}: refused, {RELAY_LEFT}"));
+            bye(ch, RELAY_LEFT);
             return None;
         }
         Err(Some(e)) => {
@@ -5427,6 +5449,12 @@ mod tests {
     /// relay: the main serves a loopback socket as a relayed one. Returns
     /// the device's run, which ends when its connection does.
     fn relayed_device(handle: &ServerHandle, me: &Keypair) -> std::thread::JoinHandle<Result<(), String>> {
+        let gen = lock(&handle.shared).relay_gen;
+        relayed_device_of(handle, me, gen)
+    }
+
+    /// `relayed_device`, for a socket opened while the group's relay was at `gen`.
+    fn relayed_device_of(handle: &ServerHandle, me: &Keypair, gen: u64) -> std::thread::JoinHandle<Result<(), String>> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let device = std::thread::spawn(move || {
@@ -5440,7 +5468,7 @@ mod tests {
         let source = Source::Relayed(me.public_b64());
         lock(&handle.ctx.pre_auth).take(&source).unwrap();
         let ctx = handle.ctx.clone();
-        std::thread::spawn(move || serve_relayed(&ctx, ws, PreAuth(&ctx, source), Instant::now() + PRE_AUTH_DEADLINE));
+        std::thread::spawn(move || serve_relayed(&ctx, ws, PreAuth(&ctx, source), Instant::now() + PRE_AUTH_DEADLINE, gen));
         let ws = device.join().unwrap();
         let config = NetworkConfig { role: NetworkRole::Assistant, main_key: key_of(&handle.ctx.identity), ..Default::default() };
         let me = me.clone();
@@ -5468,6 +5496,33 @@ mod tests {
         // The LAN connection stays.
         let _ = recv_group(&mut b);
         assert!(handle.status().assistants.iter().any(|x| x.name == "desk" && x.connected));
+        handle.stop();
+    }
+
+    #[test]
+    fn a_relayed_socket_opened_before_the_relay_changed_is_not_let_in() {
+        let (handle, port) = test_server();
+        let (lan, _, a_kp) = pair_client(&handle, port, "laptop");
+        drop(lan);
+        let info = crate::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        handle.set_relay(Some(info.clone())).unwrap();
+        let opened = lock(&handle.shared).relay_gen;
+        // Stop using the relay, then use it again: either way the socket's relay is gone.
+        handle.set_relay(None).unwrap();
+        handle.set_relay(Some(info)).unwrap();
+        assert!(lock(&handle.shared).relay_gen > opened);
+        // A socket the old relay put through finishes its handshake only now.
+        let run = relayed_device_of(&handle, &a_kp, opened);
+        let end = Instant::now() + Duration::from_secs(5);
+        while !run.is_finished() {
+            assert!(Instant::now() < end, "the socket of the old relay got in");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(run.join().unwrap(), Err("The main Maya closed the connection (the group no longer uses that relay).".into()));
+        assert!(!handle.status().assistants.iter().any(|x| x.connected), "never counted as connected");
+        // One opened under the current relay gets in.
+        let _run = relayed_device(&handle, &a_kp);
+        wait_until(|| handle.status().assistants.iter().any(|x| x.connected));
         handle.stop();
     }
 
