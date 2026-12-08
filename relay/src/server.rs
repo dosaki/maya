@@ -696,7 +696,9 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
         Err(LoginError::Locked) => return refuse(&mut ws, &who, LOCKED),
         Err(LoginError::Wrong) => return refuse(&mut ws, &who, WRONG_LOGIN),
     };
-    // The group follows the password check, which took its own time.
+    // The group follows the password check, which took its own time, and
+    // may be as large as a member's.
+    widen(&mut ws);
     let deadline = Instant::now() + ctx.limits.pre_auth;
     let copy = loop {
         if ctx.stopped() || Instant::now() > deadline {
@@ -736,6 +738,16 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
     log(format!("{who}: joined, group version {version}"));
     let _ = say(&mut ws, &RelayMsg::Ok { version });
     finish(&mut ws);
+}
+
+/// Lets a socket that proved its place (a member's key, or the account's
+/// password) send messages as large as the protocol allows; until then
+/// they are kept to `PRE_AUTH_FRAME`.
+fn widen(ws: &mut Ws) {
+    ws.set_config(|c| {
+        c.max_message_size = Some(MAX_FRAME + MAX_FRAME / 1024);
+        c.max_frame_size = Some(MAX_FRAME + MAX_FRAME / 1024);
+    });
 }
 
 /// What one read of an admitted socket gave.
@@ -780,10 +792,7 @@ fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreA
     if !say(&mut ws, &RelayMsg::Ok { version }) {
         return;
     }
-    ws.set_config(|c| {
-        c.max_message_size = Some(MAX_FRAME + MAX_FRAME / 1024);
-        c.max_frame_size = Some(MAX_FRAME + MAX_FRAME / 1024);
-    });
+    widen(&mut ws);
     log(format!("{who}: admitted"));
     admitted(ctx, ws, slot, &who);
 }
@@ -1485,6 +1494,16 @@ mod tests {
                 assert_eq!(stored.main(ACCOUNT), Some(main.public_b64().as_str()), "and so is the main");
             }
         }
+    }
+
+    #[test]
+    fn a_login_may_send_a_group_larger_than_a_pre_auth_frame() {
+        let r = relay(None, quick());
+        let mut big = copy(&[], &[], 2);
+        big.members = (0..200).map(|i| PairedAssistant { name: format!("{i}{}", "x".repeat(500)), ..member(&format!("key{i}"), 1) }).collect();
+        assert!(encode(&RelayMsg::Group { copy: big.clone() }).len() > PRE_AUTH_FRAME);
+        assert_eq!(login(r.addr(), &Keypair::generate(), ACCOUNT, PW, big), RelayMsg::Ok { version: 2 });
+        assert_eq!(r.stored().group(ACCOUNT).unwrap().members.len(), 201);
     }
 
     #[test]
