@@ -44,10 +44,12 @@ pub fn identity_from(load: impl FnOnce() -> Result<Option<String>, String>, stor
     }
 }
 
-/// A new key pair for New key: `clear` drops the pairings, then the key is
-/// saved with `store`. A failed `clear` changes nothing; a failed `store`
-/// keeps the old key and `restore` puts the pairings back.
-pub fn new_key_with(clear: impl FnOnce() -> Result<(), String>, store: impl FnOnce(&str) -> Result<(), String>, restore: impl FnOnce()) -> Result<Keypair, String> {
+/// A new key pair for New key: `drop_old` has the relay let the old key
+/// go (`drop_old_key_from_relay`), `clear` drops the pairings, then the key
+/// is saved with `store`. A failed `drop_old` or `clear` changes nothing; a
+/// failed `store` keeps the old key and `restore` puts the pairings back.
+pub fn new_key_with(drop_old: impl FnOnce() -> Result<(), String>, clear: impl FnOnce() -> Result<(), String>, store: impl FnOnce(&str) -> Result<(), String>, restore: impl FnOnce()) -> Result<Keypair, String> {
+    drop_old()?;
     clear()?;
     let k = Keypair::generate();
     if let Err(e) = store(&k.to_secret()) {
@@ -55,6 +57,15 @@ pub fn new_key_with(clear: impl FnOnce() -> Result<(), String>, store: impl FnOn
         return Err(format!("{KEY_STORE}{e}"));
     }
     Ok(k)
+}
+
+/// Before New key on a main whose group uses a relay: `forget` asks the
+/// relay, with the old key, to drop the group, so the old key gets in there
+/// no more. When it cannot, the key must stay, so this is the error New key
+/// shows. Nothing to do on any other role, or without a relay.
+pub fn drop_old_key_from_relay(net: &config::NetworkConfig, forget: impl FnOnce(&maya_core::net::relay_proto::RelayInfo) -> Result<(), String>) -> Result<(), String> {
+    let Some(info) = net.relay.as_ref().filter(|_| net.role == NetworkRole::Main) else { return Ok(()) };
+    forget(info).map_err(|e| format!("Couldn't tell the relay to drop the old key ({}). Try again, or stop using the relay first.", e.trim_end_matches('.')))
 }
 
 /// This Maya's key pair, read once and kept for the app's life.
@@ -861,6 +872,7 @@ mod tests {
         let stored = RefCell::new(None);
         let made = new_key_with(
             || Ok(()),
+            || Ok(()),
             |s| {
                 *stored.borrow_mut() = Some(s.to_string());
                 Ok(())
@@ -871,12 +883,47 @@ mod tests {
         assert_eq!(Keypair::from_secret(stored.borrow().as_ref().unwrap()).unwrap().public, made.public);
 
         let restored = RefCell::new(false);
-        let out = new_key_with(|| Ok(()), |_| Err("the keyring is locked".into()), || *restored.borrow_mut() = true);
+        let out = new_key_with(|| Ok(()), || Ok(()), |_| Err("the keyring is locked".into()), || *restored.borrow_mut() = true);
         assert_eq!(out.unwrap_err(), "Could not reach the key store: the keyring is locked");
         assert!(*restored.borrow(), "the pairings come back");
 
-        let out = new_key_with(|| Err("Could not save the settings.".into()), |_| panic!("no key made"), || panic!("nothing changed"));
+        let out = new_key_with(|| Ok(()), || Err("Could not save the settings.".into()), |_| panic!("no key made"), || panic!("nothing changed"));
         assert_eq!(out.unwrap_err(), "Could not save the settings.");
+    }
+
+    #[test]
+    fn new_key_tells_the_relay_first_and_keeps_the_old_key_when_it_cannot() {
+        let steps = RefCell::new(Vec::new());
+        let step = |name: &'static str| {
+            steps.borrow_mut().push(name);
+            Ok(())
+        };
+        new_key_with(|| step("relay"), || step("clear"), |_| step("store"), || panic!("nothing to put back")).unwrap();
+        assert_eq!(*steps.borrow(), ["relay", "clear", "store"]);
+        let out = new_key_with(|| Err("Couldn't tell the relay".into()), || panic!("the pairings stay"), |_| panic!("the old key stays"), || panic!("nothing changed"));
+        assert_eq!(out.unwrap_err(), "Couldn't tell the relay");
+    }
+
+    #[test]
+    fn only_a_main_with_a_relay_asks_it_to_drop_the_old_key() {
+        let info = maya_core::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        let mut net = config::NetworkConfig { role: NetworkRole::Main, relay: Some(info.clone()), ..Default::default() };
+        // A relay nobody answers at: the old key stays, and the person is told why.
+        let me = Keypair::generate();
+        let e = drop_old_key_from_relay(&net, |i| maya_core::net::relay_link::forget(i, &me, 1)).unwrap_err();
+        assert_eq!(e, "Couldn't tell the relay to drop the old key (Can't reach 127.0.0.1:1). Try again, or stop using the relay first.");
+        let asked = RefCell::new(None);
+        drop_old_key_from_relay(&net, |i| {
+            *asked.borrow_mut() = Some(i.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*asked.borrow(), Some(info.clone()));
+        for (role, relay) in [(NetworkRole::Assistant, Some(info.clone())), (NetworkRole::Off, Some(info.clone())), (NetworkRole::Main, None)] {
+            net.role = role;
+            net.relay = relay;
+            drop_old_key_from_relay(&net, |_| panic!("not asked")).unwrap();
+        }
     }
 
     #[test]

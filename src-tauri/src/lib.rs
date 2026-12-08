@@ -1210,7 +1210,13 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
     // The pairings go first; if the new key cannot be stored, they come
     // back and the old key stays, so nothing changes.
     let before = state.store.lock().unwrap().config.clone();
+    let version = state.network.lock().unwrap().server.clone().map_or(before.network.group_version, |s| s.wire_group().version);
+    let old = net_app::identity_of(&state)?;
+    let network = before.network.clone();
     let k = net_app::new_key_with(
+        // A main whose group uses a relay has it drop the old key first;
+        // when it cannot be told, nothing changes.
+        || net_app::drop_old_key_from_relay(&network, |info| net::relay_link::forget(info, &old, version)),
         || {
             update_config(&app, |c| net::group::start_afresh(&mut c.network)).map(|_| ())
         },
