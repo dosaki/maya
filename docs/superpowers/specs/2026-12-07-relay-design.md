@@ -51,7 +51,8 @@ the main through the relay or use the relay at all.
 
 - **The relay never sees inside a connection.** It copies sealed frames.
   It holds each account's password hash and the group copy's public keys,
-  with each member's name, hostname, last LAN address and last-seen time;
+  with each member's name, hostname, last LAN address and last-seen time,
+  and which key is the main;
   it sees the account password once, at Join, and never stores it. No
   Maya secret, and no account password, is kept on any Maya.
 - **No shared secret on devices.** Devices get into the relay by proving
@@ -95,10 +96,11 @@ Where to run it:
 
 ### 1. Accounts, and how the relay joins a group
 
-**On the relay.** An account has a name, an argon2 password hash and the
+**On the relay.** An account has a name, an argon2 password hash, the
 account's copy of the group: `GroupCopy` (version, members' public keys
 with each member's name, hostname, last LAN address and last-seen time,
-tombstones) from `core/src/net/group.rs`. No Maya secret. The relay sees
+tombstones) from `core/src/net/group.rs`, and the **main**: the key of
+the Maya that is the main. No Maya secret. The relay sees
 the account password once, in the `login` of a Join, and never stores it.
 
 The operator manages accounts on the server:
@@ -122,7 +124,8 @@ address (`relay.example.com`), account, password, **Join**. The main:
    takes every copy with the sender's own key added as a member.
 
 The relay checks the password, then stores the group under the account,
-replacing any group it held. The password is not stored on the main.
+replacing any group it held, and records the joiner's key as the main.
+The password is not stored on the main.
 Joining again (a new login after a reset) works the same way.
 
 **Keeping it in step.** Every later connection proves a key the same way
@@ -130,12 +133,18 @@ and states its group version. The relay lets it in only if the key is a
 live member of the account's group (not a tombstone). The main sends
 `group` on its control socket whenever its version differs from the
 relay's; devices do not send it. The relay applies the rules every Maya
-applies: a copy from the Maya holding the control socket (the main)
-replaces its copy, and a copy from any other member would contribute its
-removals only (`group::merge_copy`). A device removed on any Maya reaches
-the main through the group sync, and the relay through the main: it is
-shut out once the main sends the newer copy, and no member but the main
-can add one.
+applies: a copy from the main's control socket replaces its copy, and a
+copy from any other member would contribute its removals only
+(`group::merge_copy`). A device removed on any Maya reaches the main
+through the group sync, and the relay through the main: it is shut out
+once the main sends the newer copy, and no member but the main can add
+one.
+
+**Only the main.** Only the main's key may send `reachable` (so only it
+holds a control socket and has its copy taken whole), `main` and
+`forget`. Any other member is refused with "not the main". A stolen
+phone can still remove members, as on any Maya, but it cannot drop the
+group or take the main's place.
 
 **Telling the devices.** `NetworkConfig` gains `relay: Option<RelayInfo
 { address, account }>`, and the group sync carries it (a new field on
@@ -144,16 +153,25 @@ version, so it reaches every device as any change does. Older Mayas
 ignore the field and keep working on the LAN.
 
 **Leaving.** **Stop using the relay** on the main sends `forget` (the
-relay deletes the account's group; the account and its password stay)
-and clears `relay`, which reaches every device.
+relay deletes the account's group and its main; the account and its
+password stay) and clears `relay`, which reaches every device.
 
 ### 2. A connection through the relay
 
 **The main stays reachable.** While a Maya is the main and its group has
 a relay, it holds a **control socket**: TLS, prove its key, `reachable`.
 The relay keeps one reachable Maya per key per account; a newer control
-socket for the same key replaces the older. After Make main, the new
-main opens its control socket and the old one closes its own.
+socket for the same key replaces the older.
+
+**Make main.** Once the new main has taken the role, the old main sends
+`main {key}` with the new main's key on a socket of its own. The relay
+records that key as the main, answers `ok`, and closes the old main's
+control socket. The new main opens its control socket; one it opens
+before the hand-over lands is refused with "not the main", and it tries
+again with its backoff. The hand-over is best effort: if the old main
+cannot reach the relay, the promotion still stands, and the new main
+shows "This Maya isn't the main on the relay. Join the relay again from
+Settings → Devices." Joining again makes it the main.
 
 **A device connects:**
 
@@ -180,7 +198,9 @@ from one address, so relay connections skip the per-address limits and
 are capped per key instead; the relay has already checked the key.
 
 **Keepalive.** The control socket pings every 30 s; the relay drops a
-main silent for 90 s; the main reconnects with the client's backoff.
+main silent for 90 s; the main reconnects with the client's backoff. On
+each ping the relay also reads its accounts file again if it changed, so
+`maya-relay account remove` closes the account's sockets within 30 s.
 
 **What the user sees:**
 
@@ -217,13 +237,16 @@ Caddy faces the internet.
 | device | `connect {key}` | Join me to the Maya with this key |
 | relay | `incoming {id, key}` | On the control socket |
 | main | `accept {id}` | This socket is the data socket for `id` |
+| main | `main {key}` | The main is now the member with this key |
 | main | `forget` | Delete the account's group |
 | relay | `ok {version}` / `refused {reason}` | The answer to each step (`version`: the relay's group version) |
 
 After `accept`, the relay sends nothing of its own on either socket.
 
 **Storage.** `/var/lib/maya-relay/accounts.json`, mode 0600, written to a
-temporary file and renamed. Live sockets are in memory only.
+temporary file and renamed. A change that cannot be saved is undone in
+memory too, so the relay never acts on what is not on the disk. Live
+sockets are in memory only.
 
 **Limits:**
 
@@ -331,7 +354,8 @@ everything. The README links to it.
 - **Core, end to end:** an in-process relay, a main and a client whose
   LAN address is dead: the client falls back to the relay, Noise runs
   inside, a command goes and comes back. A removed member is refused;
-  Make main moves the control socket; the per-key cap holds.
+  Make main hands the relay over and moves the control socket; the
+  per-key cap holds.
 - **Tamper:** a relay that flips one byte is caught by Noise
   (`core/src/net/tamper_tests.rs`).
 - **TLS `Link`:** against a local rustls server with a test certificate.
@@ -349,7 +373,8 @@ everything. The README links to it.
 - The relay's port (4128) and its limits (10 s, 32 and 256 sockets, 5
   wrong passwords for 15 minutes).
 - `forget` deletes the account's group but keeps the account.
-- The relay treats the Maya holding the control socket as the main for
-  group copies (whole copies from it, removals only from the others), as
-  every Maya treats its main.
+- The relay records the main's key: the joiner, then whoever the main
+  hands over to with `main {key}`. Only the main may be reachable, have
+  its group copy taken whole (removals only from the others, as every
+  Maya treats its main), hand over or `forget`.
 - TLS trusts `webpki-roots`, not the OS store (see section 4).

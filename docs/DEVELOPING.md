@@ -688,7 +688,9 @@ Three workflows in `.github/workflows/`:
   depends on `maya_core`, no Tauri.
 - `relay/` — `maya-relay`: the server that joins a main and its devices
   when they are not on the same network (`accounts.rs`, `server.rs`; see
-  [docs/relay.md](relay.md)); depends on no other crate here. CI builds it
+  [docs/relay.md](relay.md)); depends on `maya_core` (`../core`) and
+  reuses its networking types: the key proof, the group and the relay
+  messages, so the relay and Maya cannot disagree on them. CI builds it
   for musl beside the CLI and releases it as `maya-relay-linux-<arch>`.
   `relay/deploy/` holds `install.sh` (also released, as
   `maya-relay-install.sh`), and a copy of the systemd unit it writes.

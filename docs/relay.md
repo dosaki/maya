@@ -16,7 +16,7 @@ What the relay can and cannot do:
   themselves (Noise, end to end); the relay only copies sealed bytes. It
   keeps your account's password hash and a copy of your group: each
   Maya's public key, name, hostname, last address on your home network
-  and when it was last seen. It sees your account's password once, when
+  and when it was last seen, and which Maya is the main. It sees your account's password once, when
   your main joins, and does not keep it. It holds no private key, no
   session text and no password of any Maya.
 - It **can drop or delay** traffic, or go down. Then your devices work on
@@ -181,6 +181,15 @@ network first and the relay second.
 - **Pair new devices at home.** Pairing a new device still happens on the
   local network, as before. Once paired, it works through the relay.
 - **Removing a device** in Settings › Devices shuts it out of the relay too.
+- **Only the main runs the relay.** The relay knows which Maya is the
+  main: the one that joined. Only the main stays reachable through it,
+  changes the group on it, or stops using it. A stolen phone cannot drop
+  your group from the relay.
+- **Make main** works away from home too. The old main tells the relay
+  which Maya is the main now, and the new main connects to the relay by
+  itself. If the old main could not reach the relay then, the new main
+  says "This Maya isn't the main on the relay." Join the relay again from
+  the new main's Settings › Devices.
 - **Idle connections.** A stranger who finds your relay can open many idle
   connections and slow down logins: the relay lets 64 connections be in
   the middle of logging in at once. If logins stall, restart it:
@@ -210,7 +219,7 @@ Check both run: `systemctl is-active maya-relay caddy` prints `active` twice.
 ## Deleting everything
 
 This stops the bill and removes the relay and its accounts. In Maya, use
-**Stop using the relay** on the Relay row first if you want the main to stop trying.
+**Stop using the relay** on the main's Relay row first if you want the main to stop trying.
 
 **Console:** on the instance's **Networking** tab, choose **Detach** on the
 static IP, then delete the static IP; then open the instance's menu and
