@@ -134,6 +134,8 @@ struct Conn {
     /// The encoded `Down::Work` last sent on this connection; None before
     /// any, and always for a Maya without `CAP_WORK`.
     work_sent: Option<Arc<str>>,
+    /// It came through the relay: it ends when the group's relay changes.
+    relayed: bool,
 }
 
 struct Pending {
@@ -724,6 +726,11 @@ impl ServerHandle {
             self.ctx.notify.paired_list_changed(&after)?;
             s.set_group(after);
             s.send_group_to_all();
+            // The connections through the old relay end here, whether or
+            // not that relay is ever told: after the group, so they know.
+            for c in s.conns.values().filter(|c| c.relayed) {
+                let _ = c.tx.send(Down::Bye { reason: RELAY_LEFT.into() });
+            }
             s.status(now_ms())
         };
         match &relay {
@@ -1637,7 +1644,7 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, accepted: &secure::Accepted,
                     // Sent after `welcome`; a change from now on is queued behind it.
                     let work = s.work.clone().filter(|_| wants_work);
                     // A newer connection replaces an older one; dropping its sender ends it.
-                    s.conns.insert(id.clone(), Conn { tx, serial, work_sent: work.as_ref().map(|w| w.1.clone()) });
+                    s.conns.insert(id.clone(), Conn { tx, serial, work_sent: work.as_ref().map(|w| w.1.clone()), relayed: matches!(source, Source::Relayed(_)) });
                     if let Some(b) = s.by_id.get_mut(&id) {
                         b.connected = true;
                     }
@@ -1779,6 +1786,9 @@ fn pair(ctx: &Ctx, ch: &mut Chan, key: &str, ip: &str, name: &str, hostname: &st
     Some(NewPairing { entry, previous, tomb })
 }
 
+/// The `bye` of a connection through a relay the group no longer uses.
+const RELAY_LEFT: &str = "the group no longer uses that relay";
+
 /// Why a connection ends when the main no longer counts it: a newer
 /// connection replaced it, or the assistant was removed (`bye` queued).
 const NOT_CURRENT: &str = "replaced by a newer connection";
@@ -1804,13 +1814,17 @@ fn send_queued(ch: &mut Chan, link: &Link) -> Option<String> {
                         }
                     }
                 }
-                let last = matches!(down, Down::Bye { .. } | Down::Move { .. });
-                let why = if matches!(down, Down::Move { .. }) { "moved" } else { "removed" };
+                let why = match &down {
+                    Down::Move { .. } => Some("moved".to_string()),
+                    Down::Bye { reason } if reason == RELAY_LEFT => Some(RELAY_LEFT.to_string()),
+                    Down::Bye { .. } => Some("removed".to_string()),
+                    _ => None,
+                };
                 if let Err(e) = send_down(ch, &down) {
                     return Some(e);
                 }
-                if last {
-                    return Some(why.into());
+                if why.is_some() {
+                    return why;
                 }
             }
             Err(TryRecvError::Empty) => return None,
@@ -5213,7 +5227,7 @@ mod tests {
         let (tx, rx) = channel();
         let mut s = Server::new(GroupCopy::default(), group::me(&NetworkConfig::default(), "bWFpbg=="), "main".into());
         // The assistant's new connection is in; the old one, the relay's, has not left yet.
-        s.conns.insert("a".into(), Conn { tx, serial: 2, work_sent: None });
+        s.conns.insert("a".into(), Conn { tx, serial: 2, work_sent: None, relayed: false });
         s.relays.insert(7, Relay { assistant: "a".into(), assistant_serial: 1, to: RelayTo::Page(Arc::new(Mutex::new(page().0))) });
         let shared = Arc::new(Mutex::new(s));
         assert_eq!(term_input(&shared, 7, "aGk=".into()), Ok(()), "not an error: that would end the view");
@@ -5406,6 +5420,54 @@ mod tests {
                 assert!(!matches!(decode_down(&t).unwrap(), Down::Group(_)), "a group that was never saved went out");
             }
         }
+        handle.stop();
+    }
+
+    /// `me`, paired with the test main, connected to it as if through the
+    /// relay: the main serves a loopback socket as a relayed one. Returns
+    /// the device's run, which ends when its connection does.
+    fn relayed_device(handle: &ServerHandle, me: &Keypair) -> std::thread::JoinHandle<Result<(), String>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let device = std::thread::spawn(move || {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(TICK)).unwrap();
+            tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(stream)).unwrap().0
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TICK)).unwrap();
+        let ws = tungstenite::accept(Stream::Plain(stream)).unwrap();
+        let source = Source::Relayed(me.public_b64());
+        lock(&handle.ctx.pre_auth).take(&source).unwrap();
+        let ctx = handle.ctx.clone();
+        std::thread::spawn(move || serve_relayed(&ctx, ws, PreAuth(&ctx, source), Instant::now() + PRE_AUTH_DEADLINE));
+        let ws = device.join().unwrap();
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_key: key_of(&handle.ctx.identity), ..Default::default() };
+        let me = me.clone();
+        std::thread::spawn(move || client::run_once_over(ws, &config, &me, Arc::new(FakeExec::default()), Arc::new(FakeClientNotify::default()), &AtomicBool::new(false)))
+    }
+
+    #[test]
+    fn clearing_the_relay_ends_the_connections_that_came_through_it() {
+        let (handle, port) = test_server();
+        let (lan, _, a_kp) = pair_client(&handle, port, "laptop");
+        drop(lan);
+        let (mut b, _, _) = pair_client(&handle, port, "desk");
+        wait_until(|| handle.status().assistants.iter().filter(|x| x.connected).count() == 1);
+        let info = crate::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        handle.set_relay(Some(info)).unwrap();
+        let run = relayed_device(&handle, &a_kp);
+        wait_until(|| handle.status().assistants.iter().filter(|x| x.connected).count() == 2);
+        handle.set_relay(None).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !run.is_finished() {
+            assert!(Instant::now() < end, "the relayed connection is still up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(run.join().unwrap(), Err("The main Maya closed the connection (the group no longer uses that relay).".into()), "the main closed it, and the device tries again");
+        // The LAN connection stays.
+        let _ = recv_group(&mut b);
+        assert!(handle.status().assistants.iter().any(|x| x.name == "desk" && x.connected));
         handle.stop();
     }
 
