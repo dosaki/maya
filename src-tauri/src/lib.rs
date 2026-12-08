@@ -1132,20 +1132,31 @@ fn network_relay_join(state: TauriState<AppState>, address: String, account: Str
     }
     let me = net_app::identity_of(&state)?;
     let group = server.wire_group();
+    let rejoin = group.relay.as_ref() == Some(&info);
     net::relay_link::join(&info, &password, &me, &group)?;
     log::line("network", format!("joined the relay at {}", info.address));
-    // The relay holds the group now: a Maya that cannot save the relay asks
-    // it to forget the group again, so it holds nothing this Maya does not use.
     if let Err(e) = server.set_relay(Some(info.clone())) {
-        return Err(match net::relay_link::forget(&info, &me, group.version) {
-            Ok(()) => e,
-            Err(f) => format!("{e} The relay still holds the group ({f}); join again, then stop using the relay."),
-        });
+        return Err(unsaved_join(e, rejoin, || net::relay_link::forget(&info, &me, group.version)));
     }
     // Joining again (the same relay, so nothing above changed): the relay
     // takes this Maya as the main now, so try it at once, not after the backoff.
     server.retry_relay();
     Ok(network_status_of(&state))
+}
+
+/// The error of a join the relay took but this Maya could not save. A
+/// fresh join (the group used no relay, or another) has the relay forget
+/// the group again with `forget`, so it holds nothing this Maya does not
+/// use. Joining again a relay the group already uses never does: the
+/// group is in use there.
+fn unsaved_join(e: String, rejoin: bool, forget: impl FnOnce() -> Result<(), String>) -> String {
+    if rejoin {
+        return e;
+    }
+    match forget() {
+        Ok(()) => e,
+        Err(f) => format!("{e} The relay still holds the group ({f}); join again, then stop using the relay."),
+    }
 }
 
 /// Stops using the relay: clears the relay here, then asks it to forget
@@ -2603,6 +2614,13 @@ mod route_tests {
         keep_backend_owned(&before, &mut config);
         assert_eq!(config.last_shown_version.as_deref(), Some("0.50.0"));
         assert_eq!(config.network.group_version, 7);
+    }
+
+    #[test]
+    fn a_join_that_cannot_be_saved_has_the_relay_forget_only_a_fresh_group() {
+        assert_eq!(unsaved_join("disk full".into(), true, || panic!("a group in use is never forgotten")), "disk full");
+        assert_eq!(unsaved_join("disk full".into(), false, || Ok(())), "disk full");
+        assert_eq!(unsaved_join("disk full".into(), false, || Err("Can't reach relay.example.com".into())), "disk full The relay still holds the group (Can't reach relay.example.com); join again, then stop using the relay.");
     }
 
     #[test]
