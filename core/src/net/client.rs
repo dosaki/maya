@@ -37,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use snow::TransportState;
 use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::WebSocket;
@@ -531,24 +532,55 @@ fn address_wait(whole: Option<Instant>, each: Duration, now: Instant) -> Option<
     }
 }
 
+/// A socket to the main, and how it was reached.
+struct Opened {
+    ws: Ws,
+    /// It goes through the relay.
+    via_relay: bool,
+    /// The handshake, when it was done already: on the LAN with a relay to
+    /// fall back on, the main proves its key before the LAN is kept.
+    noise: Option<TransportState>,
+}
+
 /// The socket to the main: the LAN first, then (when a relay is set, a main
-/// is pinned and this is no pairing) the relay. `true` when it went through
-/// the relay. When both fail the error is the relay's; with no relay tried,
+/// is pinned and this is no pairing) the relay. With the relay to fall back
+/// on, whatever answers at the main's address must also prove it holds the
+/// pinned key within the LAN's time: another device at that address (on
+/// another network) sends this Maya to the relay, not to a refusal on every
+/// retry. When both fail the error is the relay's; with no relay tried,
 /// the LAN's.
-fn connect(config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant, pairing: bool) -> Result<(Ws, bool), String> {
-    let falls_back = config.relay.is_some() && !pairing && !config.main_key.trim().is_empty();
-    // With the relay to fall back on, the whole LAN attempt (lookup,
-    // addresses, upgrade) gets `lan_timeout`.
-    let lan = if falls_back { connect_lan(config, stop, deadline.min(Instant::now() + lan_timeout(config)), true) } else { connect_lan(config, stop, deadline, false) };
-    let (Err(_), Some(info), false) = (&lan, &config.relay, pairing) else { return lan.map(|ws| (ws, false)) };
-    if !falls_back || stopped(stop) {
-        return lan.map(|ws| (ws, false));
+fn connect(config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant, pairing: bool) -> Result<Opened, String> {
+    let relay = config.relay.as_ref().filter(|_| !pairing && !config.main_key.trim().is_empty());
+    let Some(info) = relay else {
+        return connect_lan(config, stop, deadline, false).map(|ws| Opened { ws, via_relay: false, noise: None });
+    };
+    // The whole LAN attempt (lookup, addresses, upgrade, handshake) gets `lan_timeout`.
+    let lan_deadline = deadline.min(Instant::now() + lan_timeout(config));
+    match connect_lan(config, stop, lan_deadline, true).and_then(|ws| prove_main(ws, config, identity, stop, lan_deadline)) {
+        Ok((ws, noise)) => return Ok(Opened { ws, via_relay: false, noise: Some(noise) }),
+        Err(e) if stopped(stop) => return Err(e),
+        Err(e) => log::line("network", format!("{e} Trying the relay.")),
     }
     let main = config.assistants.iter().find(|a| a.key == config.main_key).map(|a| display_name(&a.name, &a.hostname)).unwrap_or_else(|| relay_link::THE_MAIN.to_string());
     let until = Instant::now() + RELAY_WAIT;
     match relay_link::connect_to(info, identity, &config.main_key, config.group_version, until, stop) {
-        Ok(ws) => Ok((ws, true)),
+        Ok(ws) => Ok(Opened { ws, via_relay: true, noise: None }),
         Err(e) => Err(relay_link::name_the_main(e, &main)),
+    }
+}
+
+/// The handshake on `ws` by `deadline`: the main proves it holds the pinned
+/// key. Else the socket is closed, without waiting for whatever answered
+/// to agree, and the error is what the person would read.
+fn prove_main(mut ws: Ws, config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant) -> Result<(Ws, TransportState), String> {
+    let key = decode_key(&config.main_key).map_err(|_| NOT_PAIRED.to_string())?;
+    match secure::connect(&mut ws, identity, &key, deadline, &|| stopped(stop)) {
+        Ok(noise) => Ok((ws, noise)),
+        Err(f) => {
+            let _ = ws.close(None);
+            let _ = ws.flush();
+            Err(fail_message(&f, false))
+        }
     }
 }
 
@@ -667,7 +699,7 @@ pub fn run_once(config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Execut
 /// relay): connects with the pinned main key, never pairs.
 pub fn run_once_over(ws: Ws, config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Executor>, notify: Arc<dyn ClientNotify>, stop: &AtomicBool) -> Result<(), String> {
     let out = match decode_key(&config.main_key) {
-        Ok(k) => over(ws, true, config, identity, &exec, &notify, stop, None, Some(k), Instant::now() + SILENCE),
+        Ok(k) => over(ws, true, None, config, identity, &exec, &notify, stop, None, Some(k), Instant::now() + SILENCE),
         Err(_) => Err(NOT_PAIRED.to_string()),
     };
     ended(out, &*notify, stop)
@@ -694,22 +726,23 @@ fn connection(config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executo
         Some(_) => None,
         None => Some(decode_key(&config.main_key).map_err(|_| NOT_PAIRED.to_string())?),
     };
-    let (ws, via_relay) = connect(config, identity, stop, Instant::now() + SILENCE, code.is_some())?;
+    let opened = connect(config, identity, stop, Instant::now() + SILENCE, code.is_some())?;
     // The handshake gets its own time, whatever the LAN attempt used up.
     let deadline = Instant::now() + SILENCE;
-    over(ws, via_relay, config, identity, exec, notify, stop, code, main_key, deadline)
+    over(opened.ws, opened.via_relay, opened.noise, config, identity, exec, notify, stop, code, main_key, deadline)
 }
 
 /// One connection over `ws`, open to the main: the handshake by `deadline`
-/// (pairing with `code`, else connecting with `main_key`), then `hello`,
-/// boards and commands until it drops.
+/// (pairing with `code`, else connecting with `main_key`) unless `proven`
+/// holds it done already, then `hello`, boards and commands until it drops.
 #[allow(clippy::too_many_arguments)]
-fn over(mut ws: Ws, via_relay: bool, config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, stop: &AtomicBool, code: Option<&str>, main_key: Option<[u8; 32]>, deadline: Instant) -> Result<(), String> {
+fn over(mut ws: Ws, via_relay: bool, proven: Option<TransportState>, config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, stop: &AtomicBool, code: Option<&str>, main_key: Option<[u8; 32]>, deadline: Instant) -> Result<(), String> {
     let quit = || stopped(stop);
-    let shook = match (code, main_key) {
-        (Some(code), _) => secure::pair(&mut ws, identity, code, deadline, &quit).map(|(t, k)| (t, Some(k))),
-        (None, Some(k)) => secure::connect(&mut ws, identity, &k, deadline, &quit).map(|t| (t, None)),
-        (None, None) => unreachable!("a main key or a code"),
+    let shook = match (proven, code, main_key) {
+        (Some(noise), None, _) => Ok((noise, None)),
+        (_, Some(code), _) => secure::pair(&mut ws, identity, code, deadline, &quit).map(|(t, k)| (t, Some(k))),
+        (_, None, Some(k)) => secure::connect(&mut ws, identity, &k, deadline, &quit).map(|t| (t, None)),
+        (None, None, None) => unreachable!("a main key or a code"),
     };
     let (noise, learned) = match shook {
         Ok(done) => done,
@@ -1155,6 +1188,59 @@ mod tests {
         drop(lan);
     }
 
+    /// A LAN Maya that finishes the WebSocket upgrade, then does `then` with
+    /// the socket for its one connection; returns its port.
+    fn lan_maya(then: impl FnOnce(&mut WebSocket<TcpStream>) + Send + 'static) -> u16 {
+        let lan = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = lan.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = lan.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            then(&mut ws);
+        });
+        port
+    }
+
+    /// A relay nobody answers at: the relay's error is "Can't reach" it.
+    fn dead_relay() -> super::super::relay_proto::RelayInfo {
+        super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() }
+    }
+
+    #[test]
+    fn a_lan_maya_that_stalls_the_handshake_hands_over_to_the_relay_after_three_seconds() {
+        // Upgrades, then reads the handshake's first message and never answers it.
+        let port = lan_maya(|ws| {
+            let _ = ws.read();
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, main_key: encode_key(&[7; 32]), relay: Some(dead_relay()), ..Default::default() };
+        let t = Instant::now();
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
+        assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
+        assert!(t.elapsed() < Duration::from_millis(4500), "the LAN gave up at 3 s: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_lan_maya_with_another_key_hands_over_to_the_relay_or_says_the_key_changed() {
+        let other = || {
+            lan_maya(|ws| {
+                let impostor = Keypair::generate();
+                let _ = secure::accept(ws, &impostor, Instant::now() + Duration::from_secs(5), &|| false, &mut || Err("no code".into()));
+                let _ = ws.read();
+            })
+        };
+        let pinned = Keypair::generate();
+        let mut config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: other(), main_key: pinned.public_b64(), relay: Some(dead_relay()), ..Default::default() };
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
+        assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
+        // With no relay to try, the person is told the key changed, as before.
+        config.relay = None;
+        config.main_port = other();
+        let out = run_once(&config, &Keypair::generate(), Arc::new(Hosting(None)), Arc::new(Silent), &AtomicBool::new(false), None);
+        assert_eq!(out, Err(KEY_CHANGED.to_string()));
+    }
+
     #[test]
     fn with_a_relay_the_lan_gets_one_deadline_for_every_address() {
         let now = Instant::now();
@@ -1179,7 +1265,7 @@ mod tests {
         let relay = super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
         let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "10.255.255.1".into(), main_port: 4127, main_key: encode_key(&[7; 32]), relay: Some(relay), ..Default::default() };
         let t = Instant::now();
-        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + SILENCE, false).expect_err("both fail");
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + SILENCE, false).err().expect("both fail");
         let took = t.elapsed();
         assert!(took >= Duration::from_millis(2500) && took < Duration::from_secs(4), "{took:?}");
         assert!(!err.contains("10.255.255.1"), "the relay's error, not the LAN's: {err}");

@@ -59,6 +59,34 @@ fn a_reconnect_prefers_the_lan_when_it_answers() {
     assert_eq!(*d.notes.via.lock().unwrap(), vec![true]);
 }
 
+/// A Maya at the main's LAN address that is not the main: it upgrades,
+/// then answers the handshake with a key of its own.
+fn impostor() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((tcp, _)) = l.accept() {
+            std::thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(tcp) else { return };
+                let _ = secure::accept(&mut ws, &Keypair::generate(), Instant::now() + Duration::from_secs(5), &|| false, &mut || Err("no code".into()));
+                let _ = ws.read();
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn a_lan_maya_that_cannot_prove_the_mains_key_sends_the_device_to_the_relay() {
+    let phone = Keypair::generate();
+    let (r, main) = joined(Limits::default(), &phone);
+    let mut config = device_config(&main.key, &r.info);
+    config.main_port = impostor();
+    let d = dial(&phone, config);
+    assert_eq!(d.welcomed_by(), "Mac");
+    assert_eq!(*d.notes.via.lock().unwrap(), vec![true]);
+}
+
 #[test]
 fn the_device_says_the_main_is_not_on_the_relay() {
     let r = relay(Limits::default());
