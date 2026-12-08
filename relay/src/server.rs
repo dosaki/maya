@@ -723,6 +723,7 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
             }
             a.set_group(account, copy);
             a.set_main(account, &key);
+            a.set_main_copy(account, version);
             (true, true)
         })
     });
@@ -873,7 +874,9 @@ fn admitted(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
 /// A member's group copy. From the main's control socket at most
 /// `MAX_STEP` ahead (older and equal included) it is taken whole, then the relay's own
 /// tombstones are applied to it again, so a removal the relay already took
-/// from another member is never undone; the relay's copy may have moved
+/// from another member is never undone by a copy the main made before it
+/// knew; a key the main paired again since its copy the relay last took
+/// (`Account::main_copy`) stays, so pairing again lets it back in. The relay's copy may have moved
 /// past the main's by taking such removals, and the main's next member
 /// must still get in. Any other copy gives only its removals, never the
 /// main's. The sender must still be a live
@@ -891,13 +894,24 @@ fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool)
             let held = a.group(account).map_or(0, |g| g.version);
             let whole = control && a.is_main(account, &slot.key) && copy.version <= held.saturating_add(MAX_STEP);
             let changed = if whole {
+                let sent = copy.version;
+                let base = a.main_copy(account);
                 let mut new = copy;
                 if let Some(old) = a.group(account) {
-                    merge_copy(&mut new, old);
+                    let mut old = old.clone();
+                    // A member the main paired after its copy the relay last
+                    // took (a newer generation) is the main's newer word: a
+                    // relay tombstone for that key, taken from another
+                    // member meanwhile, does not take it out again.
+                    if let Some(base) = base {
+                        old.removed.retain(|t| !new.members.iter().any(|m| m.key == t.key && m.generation > base));
+                    }
+                    merge_copy(&mut new, &old);
                 }
-                let changed = a.group(account) != Some(&new);
+                let changed = a.group(account) != Some(&new) || base != Some(sent);
                 if changed {
                     a.set_group(account, new);
+                    a.set_main_copy(account, sent);
                 }
                 changed
             } else {
@@ -1876,6 +1890,32 @@ mod tests {
         assert!(!stored.is_member(ACCOUNT, &k[2]), "the removal the relay knew stays");
         assert!(stored.is_member(ACCOUNT, &k[0]) && stored.is_member(ACCOUNT, &k[1]));
         assert!(stored.group(ACCOUNT).unwrap().removed.iter().any(|t| t.key == k[2]));
+    }
+
+    #[test]
+    fn a_key_the_main_pairs_again_after_a_members_removal_gets_back_in() {
+        let (main, device, k) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay(None, quick());
+        let keys = keys(&[&main, &device, &k]);
+        // The main joins at version 1 with `device` and `k`.
+        assert_eq!(login(r.addr(), &main, ACCOUNT, PW, copy(&[&keys[1], &keys[2]], &[], 1)), RelayMsg::Ok { version: 1 });
+        // A member's copy removes `k`: the relay moves to 2, the main does not know.
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Group { copy: copy(&[&keys[1]], &[&keys[2]], 1) });
+        wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &keys[2]));
+        assert_eq!(r.stored().group(ACCOUNT).unwrap().version, 2);
+        // The main's copy from before it knew still lists `k`: the removal stays.
+        let mut control = reachable(&r, &main);
+        send(&mut control, &RelayMsg::Group { copy: copy(&[&keys[1], &keys[2]], &[], 1) });
+        send(&mut control, &RelayMsg::Ping);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!r.stored().is_member(ACCOUNT, &keys[2]), "a stale copy does not undo the removal");
+        // Then the main pairs `k` again (version 2, `k` at generation 2): that pairing stands.
+        let mut mains = copy(&[&keys[1]], &[], 2);
+        mains.members.push(member(&keys[2], 2));
+        send(&mut control, &RelayMsg::Group { copy: mains });
+        wait_until("k is a member again", || r.stored().is_member(ACCOUNT, &keys[2]));
+        assert_eq!(hello(r.addr(), &k).1, RelayMsg::Ok { version: r.stored().group(ACCOUNT).unwrap().version });
     }
 
     #[test]

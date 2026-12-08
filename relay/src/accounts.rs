@@ -29,11 +29,17 @@ pub struct Account {
     /// reachable, have its group copy taken whole, hand over or forget.
     #[serde(default)]
     pub main: Option<String>,
+    /// The version of the main's own copy the relay last took whole (the
+    /// join's included), before the relay's tombstones went on it. A member
+    /// the main lists with a newer generation was paired after that copy:
+    /// no tombstone the relay holds takes it out again.
+    #[serde(default)]
+    pub main_copy: Option<u64>,
 }
 
 impl std::fmt::Debug for Account {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Account").field("group", &self.group).field("main", &self.main).finish_non_exhaustive()
+        f.debug_struct("Account").field("group", &self.group).field("main", &self.main).field("main_copy", &self.main_copy).finish_non_exhaustive()
     }
 }
 
@@ -175,7 +181,7 @@ impl Accounts {
             return Err("That account already exists.".into());
         }
         let hash = hash_password(password)?;
-        self.accounts.insert(name.to_string(), Account { hash, group: None, main: None });
+        self.accounts.insert(name.to_string(), Account { hash, group: None, main: None, main_copy: None });
         Ok(())
     }
 
@@ -277,6 +283,19 @@ impl Accounts {
         if let Some(a) = self.accounts.get_mut(name) {
             a.group = None;
             a.main = None;
+            a.main_copy = None;
+        }
+    }
+
+    /// The version of the main's copy last taken whole, if one was.
+    pub fn main_copy(&self, name: &str) -> Option<u64> {
+        self.accounts.get(name).and_then(|a| a.main_copy)
+    }
+
+    /// Records the version of the main's copy just taken whole.
+    pub fn set_main_copy(&mut self, name: &str, version: u64) {
+        if let Some(a) = self.accounts.get_mut(name) {
+            a.main_copy = Some(version);
         }
     }
 
