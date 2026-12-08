@@ -1218,7 +1218,8 @@ mod tests {
         let t = Instant::now();
         let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
         assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
-        assert!(t.elapsed() < Duration::from_millis(4500), "the LAN gave up at 3 s: {:?}", t.elapsed());
+        // Windows takes about 2 s to refuse the dead relay's port.
+        assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not at the 15 s deadline: {:?}", t.elapsed());
     }
 
     #[test]
