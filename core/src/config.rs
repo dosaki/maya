@@ -68,6 +68,11 @@ pub struct NetworkConfig {
     pub redirect_port: u16,
     /// The relay the group reaches its members through, if any.
     pub relay: Option<crate::net::relay_proto::RelayInfo>,
+    /// Relays the group left (Stop using the relay, or a Join of another)
+    /// that could not be told to forget the group. Each is asked again when
+    /// the main starts and at the next relay action, and New key asks them
+    /// all first: they may still let this Maya's key in.
+    pub relay_forget_pending: Vec<crate::net::relay_proto::RelayInfo>,
     /// A protocol 1 assistant's token: read only to tell a pairing that
     /// was dropped from a host typed but never paired; never written.
     #[serde(default, rename = "token", skip_serializing)]

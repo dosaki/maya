@@ -194,6 +194,11 @@ pub struct AppState {
     pub sessions_sent: Mutex<last_sent::LastSent>,
     /// This Maya's network key pair, read from the key store at first use.
     pub identity: Mutex<Option<std::sync::Arc<maya_core::net::identity::Keypair>>>,
+    /// Held by Join, Join again, Stop using the relay, New key, Make main
+    /// and the retry of owed forgets, across their calls to the relay and
+    /// their config changes, so they run one at a time. Lock rule: taken
+    /// first, before any other lock, and held across network calls.
+    pub relay_ops: Mutex<()>,
     /// The assistant's requests to the main (Remove a device); the client
     /// attaches its connection to it. Holds its own mutex briefly.
     pub lane: std::sync::Arc<net::client::RequestLane>,
@@ -1121,8 +1126,11 @@ fn network_remove_member(state: TauriState<AppState>, key: String) -> Result<Net
 /// the group, then saves the relay in the group. The password is used for
 /// this one call and kept nowhere (not stored, not logged).
 #[tauri::command(async)]
-fn network_relay_join(state: TauriState<AppState>, address: String, account: String, password: String) -> Result<NetworkStatus, String> {
-    // The handle is cloned out: no lock is held while the relay answers.
+fn network_relay_join(app: AppHandle, state: TauriState<AppState>, address: String, account: String, password: String) -> Result<NetworkStatus, String> {
+    // One relay action at a time; whether this is still the main is read
+    // once it is this one's turn. The handle is cloned out: no other lock
+    // is held while the relay answers.
+    let _turn = relay_turn(&state);
     let server = state.network.lock().unwrap().server.clone();
     let main = state.store.lock().unwrap().config.network.role == config::NetworkRole::Main;
     let Some(server) = server.filter(|_| main) else { return Err("Only the main Maya joins a relay.".into()) };
@@ -1131,6 +1139,7 @@ fn network_relay_join(state: TauriState<AppState>, address: String, account: Str
         return Err("Type the relay's address, account and password.".into());
     }
     let me = net_app::identity_of(&state)?;
+    retry_owed_forgets(&app, Some(&info));
     let group = server.wire_group();
     let rejoin = group.relay.as_ref() == Some(&info);
     net::relay_link::join(&info, &password, &me, &group)?;
@@ -1138,10 +1147,48 @@ fn network_relay_join(state: TauriState<AppState>, address: String, account: Str
     if let Err(e) = server.set_relay(Some(info.clone())) {
         return Err(unsaved_join(e, rejoin, || net::relay_link::forget(&info, &me, group.version)));
     }
+    // The group uses this relay again: it is owed no forget. The relay it
+    // left, if another, is asked to forget the group, now or later.
+    let left = group.relay.clone().filter(|old| *old != info);
+    let failed = left.filter(|old| net_app::forgotten(net::relay_link::forget(old, &me, group.version)).is_err());
+    let _ = update_config(&app, |c| {
+        c.network.relay_forget_pending.retain(|p| *p != info);
+        if let Some(old) = &failed {
+            net_app::owe_forget(&mut c.network.relay_forget_pending, old);
+        }
+    });
     // Joining again (the same relay, so nothing above changed): the relay
     // takes this Maya as the main now, so try it at once, not after the backoff.
     server.retry_relay();
     Ok(network_status_of(&state))
+}
+
+/// This Maya's turn at a relay action (`AppState::relay_ops`).
+fn relay_turn(state: &AppState) -> std::sync::MutexGuard<'_, ()> {
+    state.relay_ops.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Asks each relay still owed a forget, but `keep` (about to be used
+/// again), to forget the group, and stops owing it to those that did. The
+/// caller holds `relay_ops`.
+fn retry_owed_forgets(app: &AppHandle, keep: Option<&net::relay_proto::RelayInfo>) {
+    let state = app.state::<AppState>();
+    let (owed, version) = {
+        let n = &state.store.lock().unwrap().config.network;
+        (n.relay_forget_pending.iter().filter(|p| Some(*p) != keep).cloned().collect::<Vec<_>>(), n.group_version)
+    };
+    if owed.is_empty() {
+        return;
+    }
+    let Ok(me) = net_app::identity_of(&state) else { return };
+    let left = net_app::retry_forgets(&owed, |info| net::relay_link::forget(info, &me, version));
+    let told: Vec<_> = owed.into_iter().filter(|o| !left.contains(o)).collect();
+    if !told.is_empty() {
+        for info in &told {
+            log::line("network", format!("the relay at {} forgot the group it was owed to", info.address));
+        }
+        let _ = update_config(app, |c| c.network.relay_forget_pending.retain(|p| !told.contains(p)));
+    }
 }
 
 /// The error of a join the relay took but this Maya could not save. A
@@ -1164,7 +1211,8 @@ fn unsaved_join(e: String, rejoin: bool, forget: impl FnOnce() -> Result<(), Str
 /// here, and the error text comes back as the command's error (the page
 /// then reads the status again).
 #[tauri::command(async)]
-fn network_relay_forget(state: TauriState<AppState>) -> Result<NetworkStatus, String> {
+fn network_relay_forget(app: AppHandle, state: TauriState<AppState>) -> Result<NetworkStatus, String> {
+    let _turn = relay_turn(&state);
     let server = state.network.lock().unwrap().server.clone();
     let main = state.store.lock().unwrap().config.network.role == config::NetworkRole::Main;
     let Some(server) = server.filter(|_| main) else { return Err("Only the main Maya joins a relay.".into()) };
@@ -1174,9 +1222,15 @@ fn network_relay_forget(state: TauriState<AppState>) -> Result<NetworkStatus, St
     // This Maya lets go first: a relay told to forget while the Maya kept it
     // would leave the Maya retrying a group the relay no longer holds.
     server.set_relay(None)?;
-    match net::relay_link::forget(&info, &me, version) {
+    retry_owed_forgets(&app, Some(&info));
+    match net_app::forgotten(net::relay_link::forget(&info, &me, version)) {
         Ok(()) => Ok(network_status_of(&state)),
-        Err(e) => Err(format!("The relay was not told to forget the group ({e}); it is no longer used here.")),
+        Err(e) => {
+            // Owed: asked again when the main starts, at the next relay
+            // action and by New key, which it stops until it is told.
+            let _ = update_config(&app, |c| net_app::owe_forget(&mut c.network.relay_forget_pending, &info));
+            Err(format!("The relay was not told to forget the group ({e}); it is no longer used here, and Maya will ask it again."))
+        }
     }
 }
 
@@ -1200,6 +1254,8 @@ fn network_join(app: AppHandle, state: TauriState<AppState>, key: String, host: 
 /// puts her brain to sleep.
 #[tauri::command(async)]
 fn network_promote(app: AppHandle, state: TauriState<AppState>, id: String) -> Result<NetworkStatus, String> {
+    // Make main hands the relay over: never at once with a Join or New key.
+    let _turn = relay_turn(&state);
     let server = state.network.lock().unwrap().server.clone().ok_or("Turn on \"Act as main Maya\" first.")?;
     let mut new_main = None;
     let out = server.promote_with_summary(&id, |to| {
@@ -1218,16 +1274,27 @@ fn network_promote(app: AppHandle, state: TauriState<AppState>, id: String) -> R
 /// leaked. The role goes Off; the user turns Main or Assistant on again.
 #[tauri::command(async)]
 fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<NetworkStatus, String> {
-    // The pairings go first; if the new key cannot be stored, they come
-    // back and the old key stays, so nothing changes.
+    // The relays that may still let the old key in drop it first; then the
+    // pairings go; if the new key cannot be stored, they come back and the
+    // old key stays.
+    let _turn = relay_turn(&state);
     let before = state.store.lock().unwrap().config.clone();
-    let version = state.network.lock().unwrap().server.clone().map_or(before.network.group_version, |s| s.wire_group().version);
-    let old = net_app::identity_of(&state)?;
+    let server = state.network.lock().unwrap().server.clone();
+    let version = server.as_ref().map_or(before.network.group_version, |s| s.wire_group().version);
     let network = before.network.clone();
     let k = net_app::new_key_with(
-        // A main whose group uses a relay has it drop the old key first;
-        // when it cannot be told, nothing changes.
-        || net_app::drop_old_key_from_relay(&network, |info| net::relay_link::forget(info, &old, version)),
+        // The old key is read only when a relay is asked: a stored key that
+        // cannot be read must not stop New key, which replaces it.
+        || {
+            net_app::drop_old_key(
+                &network,
+                |info| net::relay_link::forget(info, &*net_app::identity_of(&state)?, version),
+                |told| {
+                    let told = told.clone();
+                    let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| *p != told));
+                },
+            )
+        },
         || {
             update_config(&app, |c| net::group::start_afresh(&mut c.network)).map(|_| ())
         },
@@ -1241,8 +1308,19 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
             *held = Some(std::sync::Arc::new(maya_core::net::identity::Keypair::from_secret(secret)?));
             Ok(())
         },
+        |relay_dropped| {
+            let _ = update_config(&app, |c| {
+                *c = before;
+                // The relay dropped the group: it is no longer used here.
+                if relay_dropped {
+                    c.network.relay = None;
+                }
+            });
+        },
         || {
-            let _ = update_config(&app, |c| *c = before);
+            if let Some(s) = &server {
+                let _ = s.set_relay(None);
+            }
         },
     )?;
     log::line("network", format!("new key {} made; every pairing dropped", k.public_b64()));
@@ -1354,6 +1432,14 @@ fn start_main(app: &AppHandle, show_code: bool) {
             }
             // The new server sends the To do lists to each Maya that asks.
             work_app::refresh(app);
+            // Relays the group left that were never told to forget it are
+            // asked again, off this thread: each may take seconds.
+            let a = app.clone();
+            let _ = std::thread::Builder::new().name("relay-forgets".into()).spawn(move || {
+                let state = a.state::<AppState>();
+                let _turn = relay_turn(&state);
+                retry_owed_forgets(&a, None);
+            });
             if show_code {
                 let server = app.state::<AppState>().network.lock().unwrap().server.clone();
                 if let Some(server) = server {
@@ -2079,6 +2165,7 @@ fn keep_backend_owned(before: &Config, config: &mut Config) {
     config.network.removed = before.network.removed.clone();
     config.network.group_version = before.network.group_version;
     config.network.relay = before.network.relay.clone();
+    config.network.relay_forget_pending = before.network.relay_forget_pending.clone();
     config.network.redirect_port = before.network.redirect_port;
     // Mute belongs to the top-bar button, which may have saved it after
     // the page fetched this config.
@@ -2227,7 +2314,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), sessions_sent: Mutex::new(last_sent::LastSent::default()), identity: Mutex::new(None), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
+        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), sessions_sent: Mutex::new(last_sent::LastSent::default()), identity: Mutex::new(None), relay_ops: Mutex::new(()), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
         .manage(updater::Pending::default())
         // Closing the window quits Maya, so it asks first too; "Quit
         // anyway" then exits the app.
@@ -2629,8 +2716,10 @@ mod route_tests {
         before.network.relay = Some(net::relay_proto::RelayInfo { address: "relay.example.com".into(), account: "team".into() });
         // A page that fetched its config before the join holds no relay.
         let mut config = Config::default();
+        before.network.relay_forget_pending = vec![net::relay_proto::RelayInfo { address: "old.example.com".into(), account: "team".into() }];
         keep_backend_owned(&before, &mut config);
         assert_eq!(config.network.relay, before.network.relay);
+        assert_eq!(config.network.relay_forget_pending, before.network.relay_forget_pending, "the forgets still owed stay too");
         // Nor may a page set one: only a join does.
         let mut config = Config::default();
         config.network.relay = Some(net::relay_proto::RelayInfo { address: "elsewhere.example.com".into(), account: "x".into() });
