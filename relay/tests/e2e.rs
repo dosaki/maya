@@ -173,6 +173,20 @@ fn joining_again_makes_a_refused_main_reachable_at_once() {
     wait_until("the second main says it is connected", || second.notes.states().last() == Some(&RelayState::Connected));
 }
 
+#[test]
+fn joining_again_sends_the_mains_current_group_after_the_login() {
+    let phone = Keypair::generate();
+    let (r, main) = joined(Limits::default(), &phone);
+    wait_until("the relay holds the main's group", || r.stored().group(ACCOUNT).is_some_and(|g| g.relay.is_some()));
+    let current = r.stored().group(ACCOUNT).unwrap().version;
+    // The join's login stores a copy taken before it: older, without the phone.
+    relay_link::join(&r.info, PW, &main.key, &GroupCopy { version: 1, members: vec![], removed: vec![], relay: None }).unwrap();
+    assert!(!r.has_member(&phone.public_b64()));
+    main.handle.retry_relay();
+    wait_until("the main's current group is back on the relay", || r.has_member(&phone.public_b64()));
+    assert!(r.stored().group(ACCOUNT).unwrap().version >= current);
+}
+
 /// An assistant that can lead: when promoted it starts a main with the
 /// group it was handed, as the app does.
 struct Leader {

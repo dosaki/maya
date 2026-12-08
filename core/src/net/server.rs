@@ -553,7 +553,7 @@ struct Ctx {
     /// How long the relay may say nothing before the control socket is
     /// given up, in ms: `RELAY_SILENCE`, shorter in tests.
     relay_silence_ms: AtomicU64,
-    /// Set by `retry_relay`: the relay host tries again now, not after its backoff.
+    /// Set by `retry_relay`: the relay host opens a new control socket now, not after its backoff.
     relay_retry: AtomicBool,
 }
 
@@ -734,8 +734,11 @@ impl ServerHandle {
         Ok(())
     }
 
-    /// Has the relay host try the relay again now, with its backoff from
-    /// the start: a join from Settings has just made this Maya the main there.
+    /// Has the relay host start afresh now: a join from Settings has just
+    /// made this Maya the main there, with a copy of the group taken before
+    /// the login. A held control socket is closed and a waiting retry cut
+    /// short, and the new control socket sends the current group, with the
+    /// backoff from the start.
     pub fn retry_relay(&self) {
         self.ctx.relay_retry.store(true, Ordering::SeqCst);
     }
@@ -1136,6 +1139,12 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
     let mut pinged = Instant::now();
     loop {
         if ctx.stopped() {
+            return Ok(());
+        }
+        // Joined again: the relay took the copy the join sent, which may be
+        // older than this main's. A new control socket sends the current one.
+        if ctx.relay_retry.load(Ordering::SeqCst) {
+            log::line("network", format!("relay {}: joined again; opening a new control socket", info.address));
             return Ok(());
         }
         if pinged.elapsed() >= RELAY_PING_EVERY {
