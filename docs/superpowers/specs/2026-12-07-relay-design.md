@@ -198,9 +198,10 @@ from one address, so relay connections skip the per-address limits and
 are capped per key instead; the relay has already checked the key.
 
 **Keepalive.** The control socket pings every 30 s; the relay drops a
-main silent for 90 s; the main reconnects with the client's backoff. On
-each ping the relay also reads its accounts file again if it changed, so
-`maya-relay account remove` closes the account's sockets within 30 s.
+main silent for 90 s; the main reconnects with the client's backoff.
+Every 30 s, whether or not a main is connected, the relay also reads its
+accounts file again if it changed, so `maya-relay account remove` closes
+all the account's sockets within 30 s.
 
 **What the user sees:**
 

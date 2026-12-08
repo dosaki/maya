@@ -498,7 +498,17 @@ pub fn start_with(listen: SocketAddr, accounts: Accounts, limits: Limits) -> Res
 }
 
 fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
+    let mut read = Instant::now();
     while !ctx.stopped() {
+        // Every `ping_every` the accounts file is read again if it changed
+        // (`maya-relay account remove`, say); the sweep after it closes
+        // the sockets of removed accounts and keys, whatever they are doing.
+        if read.elapsed() >= ctx.limits.ping_every {
+            read = Instant::now();
+            with_store(&ctx, |s| {
+                let _ = s.refresh();
+            });
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let Some(pre) = PreAuth::take(&ctx) else {
@@ -868,8 +878,7 @@ fn take_group(ctx: &Ctx, slot: &Slot, who: &str, copy: GroupCopy, control: bool)
 
 /// The main's control socket: `incoming`s go out on it, pings keep it,
 /// silence drops it. A newer one for the same key replaces it. Only the
-/// main's key may hold one. On each ping the accounts file is read again
-/// if it changed, so an account or key removed with the CLI is shut out.
+/// main's key may hold one.
 fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
     let (tx, rx) = mpsc::channel();
     // Marked as a control socket before the check, so a hand-over that
@@ -912,14 +921,6 @@ fn control(ctx: &Arc<Ctx>, mut ws: Ws, slot: Slot, who: &str) {
         }
         if pinged.elapsed() >= ctx.limits.ping_every {
             pinged = Instant::now();
-            // A file changed by the CLI is read again; the sweep after it
-            // closes the sockets of removed accounts and keys, this one too.
-            with_store(ctx, |s| {
-                let _ = s.refresh();
-            });
-            if slot.ended() {
-                return finish(&mut ws);
-            }
             // The WebSocket ping is answered by the Maya's WebSocket itself.
             if !say(&mut ws, &RelayMsg::Ping) || ws.send(Message::Ping(Default::default())).is_err() {
                 return log(format!("{who}: control socket lost"));
@@ -1908,9 +1909,22 @@ mod tests {
         let mut cli = r.stored();
         cli.remove(ACCOUNT).unwrap();
         cli.save().unwrap();
-        // No other socket touches the store: the control socket's own tick reads the file.
+        // No other socket touches the store: the relay's own tick reads the file.
         wait_until("every slot is free", || r.handle.total() == 0);
         assert!(ends(&mut control), "the control socket is closed");
+    }
+
+    #[test]
+    fn a_removal_from_the_file_closes_a_device_socket_with_no_main_connected() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], Limits { ping_every: Duration::from_millis(100), ..quick() });
+        let mut dev = admitted(r.addr(), &device);
+        let mut cli = r.stored();
+        cli.remove(ACCOUNT).unwrap();
+        cli.save().unwrap();
+        // No control socket and nothing else touching the store: the relay reads the file on its own.
+        wait_until("every slot is free", || r.handle.total() == 0);
+        assert!(ends(&mut dev), "the device's socket is closed");
     }
 
     #[cfg(unix)]
