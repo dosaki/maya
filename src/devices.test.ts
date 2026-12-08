@@ -324,7 +324,7 @@ describe("the Relay row", () => {
       const row = el.querySelector("[data-row=relay]")!;
       expect(row.textContent).toContain("relay.example.com · team");
       expect(row.querySelector(`.settings__state--${tone}`)!.textContent).toBe(text);
-      expect(row.querySelector("input")).toBeNull();
+      expect(!!row.querySelector("input"), state).toBe(state === "loginInvalid");
     }
     const el = renderDevices(mainStatus({ relayInfo: info, relay: { ...info, state: "connected" } }), model(), h, 1000);
     el.querySelector<HTMLButtonElement>("[data-action=relay-forget]")!.click();
@@ -404,6 +404,73 @@ describe("the Relay row", () => {
     const h = handlers();
     delete h.onRelayJoin;
     expect(renderDevices(mainStatus(), model(), h, 1000).querySelector("[data-row=relay]")).toBeNull();
+  });
+
+  it("waits while a Join runs: the fields and Join are disabled, and typing does not enable Join", () => {
+    const h = handlers();
+    const m = model({ relayBusy: true, relayDraft: { address: "relay.example.com", account: "team", hasPassword: true } });
+    const old = renderDevices(mainStatus(), m, h, 1000);
+    const join = () => old.querySelector<HTMLButtonElement>("[data-action=relay-join]")!;
+    for (const n of ["address", "account", "password"]) expect(old.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)!.disabled, n).toBe(true);
+    expect(join().disabled).toBe(true);
+    expect(join().textContent).toBe("Joining…");
+    type(old, "password", "s3cret");
+    expect(join().disabled, "still waiting").toBe(true);
+    join().click();
+    expect(h.onRelayJoin).not.toHaveBeenCalled();
+    // The Join ends (it failed): the form is back as it was.
+    m.relayBusy = false;
+    morph(old, renderDevices(mainStatus(), m, h, 2000));
+    for (const n of ["address", "account", "password"]) expect(old.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)!.disabled, n).toBe(false);
+    expect(join().disabled).toBe(false);
+    expect(join().textContent).toBe("Join");
+  });
+
+  describe("Join again", () => {
+    const info = { address: "relay.example.com", account: "team" };
+    const notTheMain = "This Maya isn't the main on the relay. Join the relay again from Settings → Devices.";
+    const cases: [string, NonNullable<NetworkStatus["relay"]>][] = [
+      ["the login is no longer valid", { ...info, state: "loginInvalid", error: "The relay refused the login." }],
+      ["the relay holds another Maya as the main", { ...info, state: "unreachable", error: notTheMain }],
+    ];
+    for (const [when, relay] of cases) {
+      it(`offers the join form beside Stop using the relay when ${when}`, () => {
+        const h = handlers();
+        const m = model();
+        const el = renderDevices(mainStatus({ relayInfo: info, relay }), m, h, 1000);
+        const row = el.querySelector("[data-row=relay]")!;
+        const field = (n: string) => row.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)!;
+        expect(field("address").value).toBe("relay.example.com");
+        expect(field("account").value).toBe("team");
+        expect(field("password").value).toBe("");
+        expect(field("password").type).toBe("password");
+        const again = row.querySelector<HTMLButtonElement>("[data-action=relay-join]")!;
+        expect(again.textContent).toBe("Join again");
+        expect(again.disabled, "until a password is typed").toBe(true);
+        expect([...row.querySelectorAll(".settings__assistant-actions button")].map((b) => b.textContent)).toEqual(["Join again", "Stop using the relay"]);
+        type(el, "password", "s3cret");
+        expect(again.disabled).toBe(false);
+        again.click();
+        expect(h.onRelayJoin).toHaveBeenCalledWith("relay.example.com", "team", "s3cret");
+        expect(JSON.stringify(m)).not.toContain("s3cret");
+      });
+    }
+
+    it("is not offered while the relay is connected, connecting or only out of reach", () => {
+      for (const relay of [{ ...info, state: "connected" as const }, { ...info, state: "connecting" as const }, { ...info, state: "unreachable" as const, error: "Can't reach relay.example.com" }]) {
+        const row = renderDevices(mainStatus({ relayInfo: info, relay }), model(), handlers(), 1000).querySelector("[data-row=relay]")!;
+        expect(row.querySelector("input"), relay.state).toBeNull();
+        expect(row.querySelector("[data-action=relay-join]"), relay.state).toBeNull();
+      }
+    });
+
+    it("is not offered on the phone, which has no join handler", () => {
+      const h = handlers();
+      delete h.onRelayJoin;
+      const row = renderDevices(mainStatus({ relayInfo: info, relay: { ...info, state: "loginInvalid" } }), model(), h, 1000).querySelector("[data-row=relay]")!;
+      expect(row.querySelector("input")).toBeNull();
+      expect(row.querySelector("[data-action=relay-forget]")).not.toBeNull();
+    });
   });
 
   it("shows why a Join or Stop failed in the row", () => {
