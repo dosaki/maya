@@ -674,16 +674,17 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
         let _ = s.refresh();
         s.accounts.begin_login(account, Instant::now())
     });
+    // The hash the password matched: the group is stored only while the account still has it.
     let done = check.and_then(|c| {
         let ok = c.verify(password);
-        with_store(ctx, |s| s.accounts.finish_login(account, ok, Instant::now()))
+        with_store(ctx, |s| s.accounts.finish_login(account, ok, Instant::now())).map(|()| c.hash().to_string())
     });
     drop(permit);
-    match done {
-        Ok(()) => {}
+    let verified = match done {
+        Ok(hash) => hash,
         Err(LoginError::Locked) => return refuse(&mut ws, &who, LOCKED),
         Err(LoginError::Wrong) => return refuse(&mut ws, &who, WRONG_LOGIN),
-    }
+    };
     // The group follows the password check, which took its own time.
     let deadline = Instant::now() + ctx.limits.pre_auth;
     let copy = loop {
@@ -702,15 +703,19 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
     let version = copy.version;
     let saved = with_store(ctx, |s| {
         s.change(|a| {
+            // Under the file's lock, read afresh: a password changed or an
+            // account removed (and added again) since the check is refused.
+            if a.hash(account) != Some(verified.as_str()) {
+                return (false, false);
+            }
             a.set_group(account, copy);
             a.set_main(account, &key);
-            let there = a.group(account).is_some();
-            (there, there)
+            (true, true)
         })
     });
     match saved {
         Ok(true) => {}
-        // The account went from the file while the login ran.
+        // The account went from the file, or its password changed, while the login ran.
         Ok(false) => return refuse(&mut ws, &who, WRONG_LOGIN),
         Err(e) => {
             log(format!("{who}: {e}"));
@@ -1401,6 +1406,48 @@ mod tests {
         // Joining again from another Maya makes it the main.
         assert_eq!(login(r.addr(), &other, ACCOUNT, PW, copy(&[&main.public_b64()], &[], 6)), RelayMsg::Ok { version: 6 });
         assert_eq!(r.stored().main(ACCOUNT), Some(other.public_b64().as_str()));
+    }
+
+    /// A login whose password check has passed and been counted, its group not yet sent.
+    fn logged_in(r: &Relay, me: &Keypair) -> Client {
+        let mut c = open(r.addr());
+        send(&mut c, &RelayMsg::Login { account: ACCOUNT.into(), password: PW.into() });
+        prove(&mut c, me, ACCOUNT);
+        // The Argon2 permit goes back only once the check is counted.
+        let gate = &r.handle.ctx.argon2;
+        wait_until("the password is checked", || gate.most.load(Ordering::SeqCst) >= 1 && *lock(&gate.held) == 0);
+        c
+    }
+
+    #[test]
+    fn a_login_whose_account_changed_after_its_password_check_is_refused() {
+        for readded in [false, true] {
+            let (joiner, main) = (Keypair::generate(), Keypair::generate());
+            let r = relay_of(&[&main], quick());
+            let mut c = logged_in(&r, &joiner);
+            // The operator changes the password, or removes and adds the account again, as the CLI does.
+            {
+                let _lock = lock_file(&r.path).unwrap();
+                let mut cli = Accounts::load(&r.path).unwrap();
+                if readded {
+                    cli.remove(ACCOUNT).unwrap();
+                    cli.add(ACCOUNT, PW).unwrap();
+                } else {
+                    cli.set_password(ACCOUNT, "a brand new password").unwrap();
+                }
+                cli.save().unwrap();
+            }
+            send(&mut c, &RelayMsg::Group { copy: copy(&[], &[], 9) });
+            assert_eq!(recv(&mut c), refused("wrong login"), "re-added: {readded}");
+            let stored = r.stored();
+            assert!(!stored.is_member(ACCOUNT, &joiner.public_b64()), "re-added: {readded}");
+            if readded {
+                assert!(stored.group(ACCOUNT).is_none() && stored.main(ACCOUNT).is_none(), "the new account stays empty");
+            } else {
+                assert_eq!(stored.group(ACCOUNT).unwrap().version, 3, "the group is unchanged");
+                assert_eq!(stored.main(ACCOUNT), Some(main.public_b64().as_str()), "and so is the main");
+            }
+        }
     }
 
     #[test]

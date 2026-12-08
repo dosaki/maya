@@ -194,6 +194,11 @@ impl Accounts {
         self.accounts.remove(name).map(|_| ()).ok_or_else(|| "There is no such account.".to_string())
     }
 
+    /// The account's Argon2id hash, if the account exists.
+    pub fn hash(&self, name: &str) -> Option<&str> {
+        self.accounts.get(name).map(|a| a.hash.as_str())
+    }
+
     /// The account names, in order.
     pub fn list(&self) -> Vec<String> {
         self.accounts.keys().cloned().collect()
