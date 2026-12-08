@@ -164,8 +164,15 @@ ignore the field and keep working on the LAN.
 relay deletes the account's group and its main; the account and its
 password stay) and clears `relay`, which reaches every device. The main
 ends the connections that came through the relay itself, whether or not
-the relay was told. **New key** on a main with a relay sends `forget`
-with the old key first; when the relay cannot be told, the key stays.
+the relay was told, and refuses a relayed socket still in its handshake
+(each carries the relay generation it came under). Joining another relay
+sends `forget` to the old one. A relay that cannot be told goes into
+`network.relay_forget_pending` and is asked again when the main starts
+and at each relay action. **New key** sends `forget` with the old key to
+each of those relays and then, on a main, to the group's relay; when one
+cannot be told, the key stays. A refusal with "not a member" counts as
+forgotten. If New key then fails on this Maya, the relay is no longer
+used here. Join, Stop, New key and Make main run one at a time.
 
 ### 2. A connection through the relay
 

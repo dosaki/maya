@@ -202,9 +202,14 @@ as the main.
 - **New key** on the main first tells the relay to drop the group, so the
   old key gets in there no more. If the relay cannot be reached, the key
   stays as it was: try again, or stop using the relay first. Then join the
-  relay again with the new key.
+  relay again with the new key. If New key fails on this Maya after the
+  relay dropped the group, Maya stops using the relay and says so: join it
+  again once the problem is fixed.
 - **Stop using the relay** ends the connections that came through it at
-  once, even when the relay cannot be told.
+  once, even when the relay cannot be told. Joining another relay asks the
+  old one to forget the group too. A relay that cannot be told is asked
+  again when the main starts and at the next relay action, and New key
+  waits until that relay can be told.
 - **Make main** works away from home too. The old main tells the relay
   which Maya is the main now, and the new main connects to the relay by
   itself. If the old main could not reach the relay then, the new main
