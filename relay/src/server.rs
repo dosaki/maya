@@ -496,9 +496,10 @@ pub fn start_with(listen: SocketAddr, accounts: Accounts, limits: Limits) -> Res
     let listener = TcpListener::bind(listen).map_err(|e| format!("Could not listen on {listen}: {e}"))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    let seen = stamp(accounts.path());
+    // Not stamped here: the file may have changed since `accounts` was
+    // read, so the first refresh reads it again.
     let ctx = Arc::new(Ctx {
-        store: Mutex::new(Store { accounts, seen, dirty: false }),
+        store: Mutex::new(Store { accounts, seen: None, dirty: false }),
         live: Mutex::new(Live::default()),
         limits,
         stop: AtomicBool::new(false),
@@ -1927,6 +1928,25 @@ mod tests {
         assert!(write_out(&mut out, &mut to).is_err());
         assert_eq!(to.got, bytes[..6]);
         assert_eq!(out, bytes[6..], "the unwritten rest stays for the next flush");
+    }
+
+    #[test]
+    fn a_change_to_the_file_before_the_relay_starts_is_read() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add(ACCOUNT, PW).unwrap();
+        a.set_group(ACCOUNT, copy(&[&main.public_b64(), &device.public_b64()], &[], 3));
+        a.set_main(ACCOUNT, &main.public_b64());
+        a.save().unwrap();
+        // `serve` loads the file; the CLI removes the account before the relay starts.
+        let loaded = Accounts::load(&path).unwrap();
+        let mut cli = Accounts::load(&path).unwrap();
+        cli.remove(ACCOUNT).unwrap();
+        cli.save().unwrap();
+        let handle = start_with("127.0.0.1:0".parse().unwrap(), loaded, quick()).unwrap();
+        assert_eq!(hello(handle.addr, &device).1, refused("not a member"), "the removal on the disk counts");
     }
 
     #[test]
