@@ -1919,6 +1919,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_mains_first_copy_cannot_bring_back_a_key_the_relay_removed() {
+        let (old, new, device, k) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+        let r = relay(None, quick());
+        let keys = keys(&[&old, &new, &device, &k]);
+        // The old main joins at version 1: its copy is the relay's baseline.
+        assert_eq!(login(r.addr(), &old, ACCOUNT, PW, copy(&[&keys[1], &keys[2], &keys[3]], &[], 1)), RelayMsg::Ok { version: 1 });
+        // A member's copy removes `k`: the relay moves to 2, its tombstone at generation 2.
+        let mut dev = admitted(r.addr(), &device);
+        send(&mut dev, &RelayMsg::Group { copy: copy(&[&keys[2]], &[&keys[3]], 1) });
+        wait_until("the removal is taken", || !r.stored().is_member(ACCOUNT, &keys[3]));
+        // The old main hands over to `new`.
+        let mut h = admitted(r.addr(), &old);
+        send(&mut h, &RelayMsg::Main { key: keys[1].clone() });
+        assert!(matches!(recv(&mut h), RelayMsg::Ok { .. }));
+        assert_eq!(r.stored().main_copy(ACCOUNT), None, "the old main's baseline goes with it");
+        // The new main's first copy lists `k` at a generation past the old baseline.
+        let mut control = reachable(&r, &new);
+        let mut theirs = copy(&[&keys[0], &keys[2]], &[], 2);
+        theirs.members.push(member(&keys[3], 2));
+        send(&mut control, &RelayMsg::Group { copy: theirs });
+        wait_until("the new main's copy is taken", || r.stored().main_copy(ACCOUNT) == Some(2));
+        assert!(!r.stored().is_member(ACCOUNT, &keys[3]), "the relay's removal stands");
+    }
+
+    #[test]
     fn removing_the_account_closes_its_sockets() {
         let (main, device, stranger) = (Keypair::generate(), Keypair::generate(), Keypair::generate());
         let r = relay_of(&[&main, &device], quick());

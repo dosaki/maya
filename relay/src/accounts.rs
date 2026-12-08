@@ -309,10 +309,13 @@ impl Accounts {
         self.accounts.get(name).and_then(|a| a.main.as_deref())
     }
 
-    /// Records `key` as the account's main.
+    /// Records `key` as the account's main. The last main's baseline
+    /// (`main_copy`) goes with it: the new main's copies are measured
+    /// against its own, so until one is taken every tombstone holds.
     pub fn set_main(&mut self, name: &str, key: &str) {
         if let Some(a) = self.accounts.get_mut(name) {
             a.main = Some(key.to_string());
+            a.main_copy = None;
         }
     }
 
