@@ -122,11 +122,41 @@ fi
 apt-get update -qq
 apt-get install -y -qq caddy
 
-cat > /etc/caddy/Caddyfile <<CADDY
-$address {
+# The Caddyfile is written only when it is missing, is this script's own
+# (its first line is CADDY_MARK, or it holds only the one site an earlier
+# run wrote), or is the one the caddy package ships. Any other Caddyfile
+# is the server owner's: it is left alone, and the site is printed to add.
+caddyfile=/etc/caddy/Caddyfile
+CADDY_MARK="# maya-relay: install.sh writes this file. Remove this line to keep your own changes."
+site="$address {
 	reverse_proxy 127.0.0.1:4128
+}"
+
+# What the Caddyfile is: none, ours, stock or other.
+caddyfile_kind() {
+  [ -s "$1" ] || { echo none; return; }
+  [ "$(head -n 1 "$1")" = "$CADDY_MARK" ] && { echo ours; return; }
+  # Its lines without comments, blank lines or indentation, joined by |.
+  body="$(sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$1" | grep -v '^$' | tr '\n' '|')"
+  case "$body" in
+    ':80 {|root * /usr/share/caddy|file_server|}|') echo stock ;;
+    *'|'*'|'*'|'*'|'*) echo other ;;
+    *' {|reverse_proxy 127.0.0.1:4128|}|') echo ours ;;
+    *) echo other ;;
+  esac
 }
-CADDY
+
+caddy_kind="$(caddyfile_kind "$caddyfile")"
+if [ "$caddy_kind" = other ]; then
+  say ""
+  say "$caddyfile already holds other sites, so it is left as it is."
+  say "Add this site to it, then run: sudo systemctl reload caddy"
+  say ""
+  say "$site"
+  say ""
+else
+  printf '%s\n%s\n' "$CADDY_MARK" "$site" > "$caddyfile"
+fi
 
 cat > /etc/systemd/system/maya-relay.service <<'UNIT'
 [Unit]
@@ -153,10 +183,15 @@ systemctl daemon-reload
 systemctl enable --now maya-relay
 systemctl restart maya-relay
 systemctl enable caddy
-systemctl restart caddy
-
-say ""
-say "The relay is installed and running at https://$address"
+if [ "$caddy_kind" = other ]; then
+  say ""
+  say "The relay is installed and running. It answers at https://$address once"
+  say "you add the site above to $caddyfile and reload Caddy."
+else
+  systemctl restart caddy
+  say ""
+  say "The relay is installed and running at https://$address"
+fi
 say ""
 say "Next, make an account (you pick its password; use 12 characters or more):"
 say "  sudo -u maya-relay maya-relay account add <name>"

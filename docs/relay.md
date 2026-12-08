@@ -145,6 +145,12 @@ gets the HTTPS certificate by itself and passes connections to the relay),
 creates a `maya-relay` system user and starts both. Its last lines say what
 to do next. To install a given release, add `--version X.Y.Z`.
 
+On a server that already runs Caddy for other sites, the script leaves
+your `/etc/caddy/Caddyfile` as it is. It prints the relay's site block
+instead: add it to the file, then run `sudo systemctl reload caddy`. The
+script writes the Caddyfile itself only when there is none, when it is
+the one Caddy comes with, or when the script wrote it before.
+
 ## Step 6. Create your account
 
 Still in the browser terminal:
