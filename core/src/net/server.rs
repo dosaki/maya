@@ -1102,14 +1102,17 @@ fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), Strin
 }
 
 /// The control socket once open: `hello`, `reachable`, then a read each
-/// tick until it ends. The group goes to the relay whenever this main's
-/// version differs from the one the relay holds or was last sent, newer or
-/// not: the relay may have moved past it by taking a member's removals,
-/// and a member this main adds must still get in. A relay silent for
+/// tick until it ends. The group goes to the relay once on every new
+/// control socket, then whenever this main's version differs from the one
+/// last sent, newer or not: the relay may have moved past it, or to the
+/// same version with other members, by taking a member's removals, and a
+/// member this main adds must still get in. A relay silent for
 /// `RELAY_SILENCE` (half-open, or gone without a word) ends it, and so does
 /// a WebSocket ping, sent every `RELAY_PING_EVERY`, that cannot be written.
 fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
-    let mut sent = relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
+    relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
+    // No version yet: the first tick sends the group whatever the relay holds.
+    let mut sent = None;
     send_relay(ws, &RelayMsg::Reachable, info)?;
     *attempt = 0;
     log::line("network", format!("reachable through the relay at {}", info.address));
@@ -1130,10 +1133,10 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, ws: &mut Ws, version: u64, dea
             if s.relay.as_ref() != Some(info) {
                 return Ok(());
             }
-            (s.version != sent).then(|| s.wire())
+            (sent != Some(s.version)).then(|| s.wire())
         };
         if let Some(copy) = changed {
-            sent = copy.version;
+            sent = Some(copy.version);
             send_relay(ws, &RelayMsg::Group { copy }, info)?;
         }
         let got = ws.read();

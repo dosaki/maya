@@ -131,8 +131,10 @@ Joining again (a new login after a reset) works the same way.
 **Keeping it in step.** Every later connection proves a key the same way
 and states its group version. The relay lets it in only if the key is a
 live member of the account's group (not a tombstone). The main sends
-`group` on its control socket whenever its version differs from the
-relay's; devices do not send it. The relay applies the rules every Maya
+`group` once on every new control socket, then whenever its version
+changes; devices do not send it. (Equal versions can hold different
+members: the relay may have taken a device's removal while the main
+paired someone.) The relay applies the rules every Maya
 applies: a copy from the main's control socket replaces its copy, and a
 copy from any other member would contribute its removals only
 (`group::merge_copy`), never the main's: only the main removes the main. A device removed on any Maya reaches the main

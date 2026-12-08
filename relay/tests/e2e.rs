@@ -299,3 +299,27 @@ fn a_member_the_main_pairs_gets_through_a_relay_whose_copy_is_ahead() {
     let d = device(&r.info, &tablet, &main.key).unwrap();
     assert_eq!(d.welcomed_by(), "Mac");
 }
+
+#[test]
+fn a_main_at_the_relays_version_with_other_members_still_sends_its_group() {
+    let r = relay(Limits::default());
+    let (main_kp, phone, gone, tablet) = (Keypair::generate(), Keypair::generate(), Keypair::generate(), Keypair::generate());
+    join(&r, &main_kp, vec![member(&phone, "phone"), member(&gone, "gone")], 1);
+    // The phone's copy removes `gone`: the relay moves to 2 without the main.
+    let stop = AtomicBool::new(false);
+    let soon = Instant::now() + Duration::from_secs(10);
+    let mut ws = relay_link::open(&r.info.address, soon, &stop).unwrap();
+    relay_link::hello(&mut ws, &r.info, &phone, 1, soon, &stop).unwrap();
+    let mut tomb = member(&gone, "gone");
+    tomb.generation = 1;
+    ws.send(Message::text(encode(&RelayMsg::Group { copy: GroupCopy { version: 1, members: vec![], removed: vec![tomb], relay: None } }))).unwrap();
+    wait_until("the relay takes the removal", || !r.has_member(&gone.public_b64()));
+    relay_link::close(&mut ws);
+    assert_eq!(r.stored().group(ACCOUNT).unwrap().version, 2);
+    // Meanwhile the main paired the tablet: also version 2, other members.
+    let members = vec![member(&phone, "phone"), member(&gone, "gone"), member(&tablet, "tablet")];
+    let main = start_main(main_config("Mac", members, 2, Some(r.info.clone())), main_kp);
+    wait_until("the relay learns the tablet", || r.has_member(&tablet.public_b64()));
+    assert!(!r.has_member(&gone.public_b64()), "the removal the relay knew stays");
+    drop(main);
+}
