@@ -411,10 +411,20 @@ struct Wire {
     stream: TcpStream,
     out: Vec<u8>,
     lock: Arc<Mutex<()>>,
+    /// Until the socket is admitted, the deadline no read may pass, even
+    /// while a frame is arriving a byte at a time.
+    until: Option<Instant>,
 }
 
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_read_timeout(Some(left.min(TICK)))?;
+        }
         self.stream.read(buf)
     }
 }
@@ -577,7 +587,7 @@ fn serve(ctx: &Arc<Ctx>, stream: TcpStream, pre: PreAuth) {
 fn upgrade(ctx: &Ctx, stream: TcpStream, deadline: Instant) -> Result<Ws, String> {
     stream.set_nonblocking(true).map_err(|e| e.to_string())?;
     let config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
-    let wire = Wire { stream, out: Vec::new(), lock: Arc::new(Mutex::new(())) };
+    let wire = Wire { stream, out: Vec::new(), lock: Arc::new(Mutex::new(())), until: Some(deadline) };
     let mut attempt = tungstenite::accept_with_config(wire, Some(config));
     loop {
         match attempt {
@@ -622,8 +632,11 @@ fn say(ws: &mut Ws, msg: &RelayMsg) -> bool {
 
 /// Closes the WebSocket, waiting a moment for the peer's close.
 fn finish(ws: &mut Ws) {
-    let _ = ws.close(None);
     let end = Instant::now() + CLOSE_GRACE;
+    // Bounded even while a frame arrives a byte at a time; a pre-auth
+    // deadline that has passed would end every read at once.
+    ws.get_mut().until = Some(end);
+    let _ = ws.close(None);
     while Instant::now() < end {
         match ws.read() {
             Ok(_) => {}
@@ -702,8 +715,8 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
     };
     // The group follows the password check, which took its own time, and
     // may be as large as a member's.
-    widen(&mut ws);
     let deadline = Instant::now() + ctx.limits.pre_auth;
+    widen(&mut ws, Some(deadline));
     let copy = loop {
         if ctx.stopped() || Instant::now() > deadline {
             return refuse(&mut ws, &who, TIMED_OUT);
@@ -747,8 +760,12 @@ fn login(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, password: &str, deadline: In
 
 /// Lets a socket that proved its place (a member's key, or the account's
 /// password) send messages as large as the protocol allows; until then
-/// they are kept to `PRE_AUTH_FRAME`.
-fn widen(ws: &mut Ws) {
+/// they are kept to `PRE_AUTH_FRAME`. Its reads now answer to `until`
+/// instead (`None`: no deadline, as for an admitted socket).
+fn widen(ws: &mut Ws, until: Option<Instant>) {
+    let w = ws.get_mut();
+    w.until = until;
+    let _ = w.stream.set_read_timeout(Some(TICK));
     ws.set_config(|c| {
         c.max_message_size = Some(MAX_FRAME + MAX_FRAME / 1024);
         c.max_frame_size = Some(MAX_FRAME + MAX_FRAME / 1024);
@@ -797,7 +814,7 @@ fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreA
     if !say(&mut ws, &RelayMsg::Ok { version }) {
         return;
     }
-    widen(&mut ws);
+    widen(&mut ws, None);
     log(format!("{who}: admitted"));
     admitted(ctx, ws, slot, &who);
 }
@@ -1201,7 +1218,7 @@ impl Pair {
 /// go out whole under the socket's write lock.
 fn writer_of(ws: &Ws) -> std::io::Result<Ws> {
     let w = ws.get_ref();
-    let wire = Wire { stream: w.stream.try_clone()?, out: Vec::new(), lock: w.lock.clone() };
+    let wire = Wire { stream: w.stream.try_clone()?, out: Vec::new(), lock: w.lock.clone(), until: None };
     let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME + MAX_FRAME / 1024)).max_frame_size(Some(MAX_FRAME + MAX_FRAME / 1024));
     Ok(WebSocket::from_raw_socket(wire, Role::Server, Some(config)))
 }
@@ -2050,6 +2067,29 @@ mod tests {
         // Nothing the relay does brings the account back.
         assert_eq!(login(r.addr(), &main, ACCOUNT, PW, copy(&[], &[], 9)), refused("wrong login"));
         assert!(!r.path.exists(), "no file is written");
+    }
+
+    #[test]
+    fn a_frame_dribbled_byte_by_byte_ends_at_the_pre_auth_deadline() {
+        let r = relay(None, Limits { pre_auth: Duration::from_millis(500), ..Limits::default() });
+        let mut c = open(r.addr());
+        let t = Instant::now();
+        // A masked text frame of 1000 bytes, then its bytes one at a time,
+        // each well within the read tick, for 20 s if let.
+        c.get_mut().write_all(&[0x81, 0x80 | 126, 0x03, 0xE8, 1, 2, 3, 4]).unwrap();
+        let mut s = c.get_mut().try_clone().unwrap();
+        let dribble = std::thread::spawn(move || {
+            for _ in 0..1000 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        wait_until("the socket is no longer counted as logging in", || r.handle.ctx.pre_auth.load(Ordering::SeqCst) == 0);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        drop(c);
+        let _ = dribble;
     }
 
     #[test]
