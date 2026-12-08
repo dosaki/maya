@@ -3,8 +3,8 @@
 ## New
 
 - You can reach your Mayas away from home through a relay that you host yourself. The guide in docs/relay.md sets one up on AWS Lightsail for about $5 a month. The relay cannot read anything that passes through it, and it lets in only your own devices.
-- On the main, Settings → Devices has a Relay row. Join with the relay's address, account and password. The row shows whether the main is connected to the relay, and "Stop using the relay" leaves it again.
-- Your phone and your other Mayas learn about the relay by themselves. Away from home they connect through it when the home network does not answer for 3 seconds, and the link line says "Connected to … via relay". Devices show "Through … when away".
+- On the main, Settings → Devices has a Relay row. Join with the relay's address, account and password. The row shows whether the main is connected to the relay, and "Stop using the relay" leaves it again. If the relay no longer takes the login, or holds another Maya as the main, the row offers "Join again" with the address and account filled in, so you do not have to stop using the relay first.
+- Your phone and your other Mayas learn about the relay by themselves. Away from home they connect through it when the home network does not answer for 3 seconds, or when what answers there cannot prove it is your main, and the link line says "Connected to … via relay". Devices show "Through … when away".
 - Make main keeps working while you are away: the old main tells the relay which Maya is the main now, and the new main becomes reachable through it.
 - Only the main can stay reachable through the relay, change the group on it or stop using it, so a lost or stolen phone cannot drop your group from the relay.
 - Pairing a new device still happens at home, on the same network.

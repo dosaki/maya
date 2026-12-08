@@ -176,7 +176,12 @@ the relay, and your devices learn the relay's address on their own. In
 Settings › Devices, a device now shows "Through relay.example.com when
 away", and on a device, the link line reads "Connected to \<main's name\>
 via relay" when it is not at home. Each time, a device tries the home
-network first and the relay second.
+network first and the relay second. At home, the main must prove who it
+is within 3 seconds. If another device answers at the main's address
+(on another network, say), Maya uses the relay instead.
+
+The main's Relay row says **Connected** only once the relay accepts it
+as the main.
 
 ## Things to know
 
@@ -191,7 +196,12 @@ network first and the relay second.
   which Maya is the main now, and the new main connects to the relay by
   itself. If the old main could not reach the relay then, the new main
   says "This Maya isn't the main on the relay." Join the relay again from
-  the new main's Settings › Devices.
+  the new main's Settings › Devices: the Relay row shows the address and
+  account, so type the password and choose **Join again**.
+- **Login no longer valid.** If the account was removed, or its group is
+  gone from the relay, the main's Relay row says "Login no longer valid".
+  Choose **Join again** there, with the account's password. You do not
+  need to stop using the relay first.
 - **Idle connections.** A stranger who finds your relay can open many idle
   connections and slow down logins: the relay lets 64 connections be in
   the middle of logging in at once. If logins stall, restart it:

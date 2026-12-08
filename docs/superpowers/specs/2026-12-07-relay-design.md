@@ -125,6 +125,9 @@ address (`relay.example.com`), account, password, **Join**. The main:
 
 The relay checks the password, then stores the group under the account,
 replacing any group it held, and records the joiner's key as the main.
+It stores the group only if the account still has the password hash it
+checked: an operator may change the password, or remove and add the
+account again, while the login runs. Else the login is refused.
 The password is not stored on the main.
 Joining again (a new login after a reset) works the same way.
 
@@ -162,6 +165,9 @@ password stay) and clears `relay`, which reaches every device.
 
 **The main stays reachable.** While a Maya is the main and its group has
 a relay, it holds a **control socket**: TLS, prove its key, `reachable`.
+The relay answers `reachable` with `ok {version}` before anything else.
+The main shows **Connected**, and starts its backoff again, only on that
+`ok`. A refusal ends the socket before that, so a refused main backs off.
 The relay keeps one reachable Maya per key per account; a newer control
 socket for the same key replaces the older.
 
@@ -173,12 +179,19 @@ before the hand-over lands is refused with "not the main", and it tries
 again with its backoff. The hand-over is best effort: if the old main
 cannot reach the relay, the promotion still stands, and the new main
 shows "This Maya isn't the main on the relay. Join the relay again from
-Settings → Devices." Joining again makes it the main.
+Settings → Devices." Joining again makes it the main. The Relay row
+then shows the join form again, with **Join again** beside **Stop using
+the relay**. The join tries the relay at once, not after the backoff.
 
 **A device connects:**
 
 1. **LAN first:** `main_host:port` as today, with a 3-second limit when a
-   relay is set (today's limit otherwise).
+   relay is set (today's limit otherwise). With a relay set, the Noise
+   handshake runs inside the same 3 seconds: the main must prove its key
+   on the LAN. Another device at the main's address (on another network)
+   that fails or stalls the handshake sends the device to the relay.
+   Without a relay, nothing changes: a wrong key still shows "The main
+   Maya's key has changed."
 2. **Then the relay:** TLS, prove its key, `connect <main_key>` with the
    main key it pinned.
 3. The relay sends `incoming <id> <device key>` on that main's control
@@ -211,7 +224,10 @@ all the account's sockets within 30 s.
   Mac").
 - On the main's Relay row: **Connected**, **Can't reach
   relay.example.com**, or **Login no longer valid** (the account or its
-  group is gone on the relay: join again).
+  group is gone on the relay: join again). For
+  **Login no longer valid** and for "not the main", the row shows the
+  join form again (address and account filled in), with **Join again**
+  beside **Stop using the relay**.
 - On a device whose main is not on the relay: "Mac isn't connected to
   the relay right now." It keeps retrying with the existing backoff.
 
@@ -236,7 +252,7 @@ Caddy faces the internet.
 | Maya | `hello {account, version}` | Every other connection |
 | both | Noise XN messages (binary) | Prove the Maya's key |
 | Maya | `group {copy}` | A newer group copy |
-| main | `reachable` | This socket is the control socket |
+| main | `reachable` | This socket is the control socket (answered with `ok`) |
 | device | `connect {key}` | Join me to the Maya with this key |
 | relay | `incoming {id, key}` | On the control socket |
 | main | `accept {id}` | This socket is the data socket for `id` |
