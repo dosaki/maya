@@ -6,7 +6,9 @@
 - On the main, Settings → Devices has a Relay row. Join with the relay's address, account and password. The row shows whether the main is connected to the relay, and "Stop using the relay" leaves it again. If the relay no longer takes the login, or holds another Maya as the main, the row offers "Join again" with the address and account filled in, so you do not have to stop using the relay first.
 - Your phone and your other Mayas learn about the relay by themselves. Away from home they connect through it when the home network does not answer for 3 seconds, or when what answers there cannot prove it is your main, and the link line says "Connected to … via relay". Devices show "Through … when away".
 - Make main keeps working while you are away: the old main tells the relay which Maya is the main now, and the new main becomes reachable through it.
-- Only the main can stay reachable through the relay, change the group on it or stop using it, so a lost or stolen phone cannot drop your group from the relay.
+- Only the main can add devices on the relay, stay reachable through it, hand the main role on or stop using it. Your other devices can remove devices there, but never the main, so a lost or stolen phone cannot drop your group from the relay.
+- New key on a main that uses a relay first tells the relay to drop the group, so the old key no longer gets in. If the relay cannot be told, the key stays as it was. Stop using the relay ends the connections that came through it at once.
+- The relay's install script leaves a Caddyfile it did not write as it is, and prints the site to add to it.
 - Pairing a new device still happens at home, on the same network.
 
 # 0.68.0

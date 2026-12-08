@@ -143,7 +143,10 @@ copy from any other member would contribute its removals only
 (`group::merge_copy`), never the main's: only the main removes the main. A device removed on any Maya reaches the main
 through the group sync, and the relay through the main: it is shut out
 once the main sends the newer copy, and no member but the main can add
-one.
+one. The relay's own removals stay on the main's copy, except for a key
+the main paired again after the copy the relay last took from it (the
+relay keeps that copy's version as `main_copy`; a new main starts
+without one). So a device the main pairs again gets back in.
 
 **Only the main.** Only the main's key may send `reachable` (so only it
 holds a control socket and has its copy taken whole), `main` and
@@ -159,7 +162,10 @@ ignore the field and keep working on the LAN.
 
 **Leaving.** **Stop using the relay** on the main sends `forget` (the
 relay deletes the account's group and its main; the account and its
-password stay) and clears `relay`, which reaches every device.
+password stay) and clears `relay`, which reaches every device. The main
+ends the connections that came through the relay itself, whether or not
+the relay was told. **New key** on a main with a relay sends `forget`
+with the old key first; when the relay cannot be told, the key stays.
 
 ### 2. A connection through the relay
 
@@ -332,7 +338,9 @@ binaries: a 512 MB instance cannot compile the workspace.
   none, for `<public-ip>.sslip.io`) and an optional release version
   (default: the latest). Downloads the binary, creates the `maya-relay`
   system user and `/var/lib/maya-relay`, installs Caddy from Caddy's apt
-  repository, writes the Caddyfile and the systemd unit, starts both.
+  repository, writes the Caddyfile (only when there is none, it is the
+  caddy package's own or the script's; else it prints the site to add)
+  and the systemd unit, starts both.
   Running it again updates in place and keeps the accounts.
 - `maya-relay.service` and `Caddyfile`, the templates it writes.
 

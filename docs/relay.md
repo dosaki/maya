@@ -195,9 +195,16 @@ as the main.
   local network, as before. Once paired, it works through the relay.
 - **Removing a device** in Settings › Devices shuts it out of the relay too.
 - **Only the main runs the relay.** The relay knows which Maya is the
-  main: the one that joined. Only the main stays reachable through it,
-  changes the group on it, or stops using it. A stolen phone cannot drop
-  your group from the relay.
+  main: the one that joined. Only the main adds devices on the relay,
+  stays reachable through it, hands the main role on, or stops using it.
+  Your other devices can remove devices there, but never the main. A
+  stolen phone cannot drop your group from the relay.
+- **New key** on the main first tells the relay to drop the group, so the
+  old key gets in there no more. If the relay cannot be reached, the key
+  stays as it was: try again, or stop using the relay first. Then join the
+  relay again with the new key.
+- **Stop using the relay** ends the connections that came through it at
+  once, even when the relay cannot be told.
 - **Make main** works away from home too. The old main tells the relay
   which Maya is the main now, and the new main connects to the relay by
   itself. If the old main could not reach the relay then, the new main
