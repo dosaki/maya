@@ -761,12 +761,10 @@ fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreA
         Err(reason) => return refuse(&mut ws, &who(account, ""), reason),
     };
     let who = who(account, &key);
-    let version = with_store(ctx, |s| {
-        let _ = s.refresh();
-        s.accounts.is_member(account, &key).then(|| s.accounts.group(account).map_or(0, |g| g.version))
-    });
-    let Some(version) = version else { return refuse(&mut ws, &who, NOT_A_MEMBER) };
-    let Some(slot) = take_slot(ctx, account, &key) else { return refuse(&mut ws, &who, TOO_MANY) };
+    let (slot, version) = match admit(ctx, account, &key, || {}) {
+        Ok(admitted) => admitted,
+        Err(reason) => return refuse(&mut ws, &who, reason),
+    };
     drop(pre);
     if !say(&mut ws, &RelayMsg::Ok { version }) {
         return;
@@ -777,6 +775,28 @@ fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreA
     });
     log(format!("{who}: admitted"));
     admitted(ctx, ws, slot, &who);
+}
+
+/// A slot for `key`, a live member of `account`, and the version of the
+/// group the relay holds; else the refusal. Membership is checked again
+/// once the slot is held: a removal whose sweep ran between the first check
+/// and the slot never saw the slot, but the second check sees the removal,
+/// and a removal after it sweeps the slot. `between` runs between the
+/// first check and the slot (tests widen that window).
+fn admit(ctx: &Arc<Ctx>, account: &str, key: &str, between: impl FnOnce()) -> Result<(Slot, u64), &'static str> {
+    let member = with_store(ctx, |s| {
+        let _ = s.refresh();
+        s.accounts.is_member(account, key)
+    });
+    if !member {
+        return Err(NOT_A_MEMBER);
+    }
+    between();
+    let slot = take_slot(ctx, account, key).ok_or(TOO_MANY)?;
+    // `store` is taken only now that `live` is released (`take_slot`).
+    let version = with_store(ctx, |s| s.accounts.is_member(account, key).then(|| s.accounts.group(account).map_or(0, |g| g.version)));
+    // A refusal drops the slot, which frees its place.
+    version.map(|v| (slot, v)).ok_or(NOT_A_MEMBER)
 }
 
 /// A slot for an admitted socket, if the account and the relay have room.
@@ -1824,6 +1844,24 @@ mod tests {
         assert!(ends(&mut data) && ends(&mut dev), "the spliced pair");
         wait_until("every slot is free", || r.handle.total() == 0);
         assert_eq!(hello(r.addr(), &main).1, refused("not a member"), "the main coming back");
+    }
+
+    #[test]
+    fn a_removal_between_the_membership_check_and_the_slot_still_refuses() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let ctx = &r.handle.ctx;
+        let k = keys(&[&main, &device]);
+        // The device passed the check; its removal and the sweep after it
+        // come before its slot is held, so the sweep cannot see it.
+        let out = admit(ctx, ACCOUNT, &k[1], || {
+            let removed = with_store(ctx, |s| s.change(|a| ((), a.merge_removals(ACCOUNT, &copy(&[], &[&k[1]], 3)))));
+            assert!(removed.is_ok());
+        });
+        assert_eq!(out.err(), Some(NOT_A_MEMBER));
+        assert_eq!(r.handle.total(), 0, "the slot is given back");
+        let (_slot, version) = admit(ctx, ACCOUNT, &k[0], || {}).unwrap();
+        assert_eq!(version, 4, "a member still gets in, with the version after the removal");
     }
 
     #[test]
