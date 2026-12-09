@@ -429,3 +429,55 @@ fn a_main_the_relay_refuses_is_never_connected_and_backs_off() {
     assert!(!main.notes.states().contains(&RelayState::Connected), "{:?}", main.notes.states());
     assert!(main.notes.relay.lock().unwrap().iter().any(|s| s.error.as_deref() == Some(relay_link::NOT_THE_MAIN)));
 }
+
+/// A stand-in relay that lets a Maya prove its key, then answers with a
+/// frame it sends a byte at a time, each well within a read tick.
+fn dribbling_relay() -> RelayInfo {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = proxy(l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        while let Ok((tcp, _)) = l.accept() {
+            std::thread::spawn(move || {
+                let Ok(mut ws) = tungstenite::accept(tcp) else { return };
+                let Ok(Message::Text(_)) = ws.read() else { return };
+                if secure::check_key(&mut ws, ACCOUNT, Instant::now() + Duration::from_secs(5), &|| false).is_err() {
+                    return;
+                }
+                use std::io::Write;
+                let s = ws.get_mut();
+                if s.write_all(&[0x81, 126, 0x03, 0xE8]).is_err() {
+                    return;
+                }
+                for _ in 0..1000 {
+                    if s.write_all(b"x").is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+    });
+    RelayInfo { address: format!("localhost:{port}"), account: ACCOUNT.into() }
+}
+
+#[test]
+fn a_relay_that_dribbles_its_answer_is_given_up_at_the_deadline_or_a_stop() {
+    let info = dribbling_relay();
+    let me = Keypair::generate();
+    let stop = AtomicBool::new(false);
+    let mut ws = relay_link::open(&info.address, Instant::now() + Duration::from_secs(5), &stop).unwrap();
+    let t = Instant::now();
+    assert!(relay_link::hello(&mut ws, &info, &me, 1, Instant::now() + Duration::from_secs(1), &stop).is_err());
+    assert!(t.elapsed() < Duration::from_millis(2500), "the deadline: {:?}", t.elapsed());
+    // A stop ends it too, long before the deadline.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut ws = relay_link::open(&info.address, Instant::now() + Duration::from_secs(5), &stop).unwrap();
+    let s = stop.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        s.store(true, Ordering::SeqCst);
+    });
+    let t = Instant::now();
+    assert!(relay_link::hello(&mut ws, &info, &me, 1, Instant::now() + Duration::from_secs(30), &stop).is_err());
+    assert!(t.elapsed() < Duration::from_millis(2000), "the stop: {:?}", t.elapsed());
+}

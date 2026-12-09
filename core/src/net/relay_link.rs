@@ -6,7 +6,7 @@ use super::identity::Keypair;
 use super::protocol::PRE_AUTH_FRAME;
 use super::relay_proto::{decode, encode, relay_url, Decoded, RelayInfo, RelayMsg, RELAY_VERSION};
 use super::secure::{self, Fail};
-use super::{tcp_of, Stream};
+use super::{guarded, tcp_clone, tcp_of, Stream};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -185,8 +185,14 @@ fn say(ws: &mut WebSocket<Stream>, msg: &RelayMsg, address: &str) -> Result<(), 
     ws.send(Message::text(encode(msg))).map_err(|_| format!("Can't reach {address}"))
 }
 
-/// The relay's next message by `deadline`, its `Ping`s skipped.
+/// The relay's next message by `deadline`, its `Ping`s skipped. The
+/// deadline and `stop` hold even while a frame is still arriving.
 fn read_msg(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, address: &str) -> Result<RelayMsg, String> {
+    let tcp = tcp_clone(ws);
+    guarded(tcp, Some(deadline), stop, || next_msg(ws, deadline, stop, address))
+}
+
+fn next_msg(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, address: &str) -> Result<RelayMsg, String> {
     loop {
         if stop.load(Ordering::Relaxed) {
             return Err("stopped".into());
@@ -220,9 +226,12 @@ fn answer(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, addr
 }
 
 /// Proves `me` to the relay for `account`; a refusal the relay sent
-/// meanwhile becomes its message.
+/// meanwhile becomes its message. The deadline and `stop` hold even while
+/// a frame is still arriving.
 fn prove(ws: &mut WebSocket<Stream>, me: &Keypair, account: &str, deadline: Instant, stop: &AtomicBool, address: &str) -> Result<(), String> {
-    secure::prove_key(ws, me, account, deadline, &|| stop.load(Ordering::Relaxed)).map_err(|f| match f {
+    let tcp = tcp_clone(ws);
+    let proved = guarded(tcp, Some(deadline), stop, || secure::prove_key(ws, me, account, deadline, &|| stop.load(Ordering::Relaxed)));
+    proved.map_err(|f| match f {
         Fail::Refused(text) => match decode(&text) {
             Ok(RelayMsg::Refused { reason }) => refusal_message(&reason),
             Err(Decoded::OtherVersion(v)) => version_message(v),
@@ -252,17 +261,21 @@ pub fn reachable(ws: &mut WebSocket<Stream>, info: &RelayInfo, deadline: Instant
     answer(ws, deadline, stop, &info.address)
 }
 
-/// Closes a socket to the relay, giving the relay a moment to agree.
+/// Closes a socket to the relay, giving the relay a moment to agree,
+/// and no more even while a frame is still arriving.
 pub fn close(ws: &mut WebSocket<Stream>) {
-    let _ = ws.close(None);
     let end = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < end {
-        match ws.read() {
-            Ok(_) => {}
-            Err(e) if secure::is_timeout(&e) => {}
-            Err(_) => break,
+    let tcp = tcp_clone(ws);
+    guarded(tcp, Some(end), &AtomicBool::new(false), || {
+        let _ = ws.close(None);
+        while Instant::now() < end {
+            match ws.read() {
+                Ok(_) => {}
+                Err(e) if secure::is_timeout(&e) => {}
+                Err(_) => break,
+            }
         }
-    }
+    });
 }
 
 /// Runs `f` on a fresh socket to the relay, then closes it.
@@ -455,6 +468,49 @@ mod tests {
         let e = open(&format!("127.0.0.1:{port}"), Instant::now() + Duration::from_millis(500), &AtomicBool::new(false)).unwrap_err();
         assert!(e.contains("did not answer"), "{e}");
         assert!(t.elapsed() < Duration::from_millis(1500), "{:?}", t.elapsed());
+    }
+
+    /// A socket that dribbles a byte every 20 ms for 20 s; returns the reading end.
+    fn dribbler() -> TcpStream {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            for _ in 0..1000 {
+                if s.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(READ_TICK)).unwrap();
+        c
+    }
+
+    /// Reads until the socket ends: with the dribbler, 20 s unless cut short.
+    fn drain(mut c: &TcpStream) {
+        use std::io::Read;
+        let mut b = [0u8; 16];
+        while matches!(c.read(&mut b), Ok(n) if n > 0) {}
+    }
+
+    #[test]
+    fn a_guarded_read_ends_at_the_deadline_or_a_stop_while_bytes_keep_coming() {
+        let c = dribbler();
+        let t = Instant::now();
+        guarded(c.try_clone().ok(), Some(Instant::now() + Duration::from_millis(300)), &AtomicBool::new(false), || drain(&c));
+        assert!(t.elapsed() < Duration::from_secs(2), "the deadline: {:?}", t.elapsed());
+        let c = dribbler();
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            s2.store(true, Ordering::SeqCst);
+        });
+        let t = Instant::now();
+        guarded(c.try_clone().ok(), None, &stop, || drain(&c));
+        assert!(t.elapsed() < Duration::from_secs(2), "the stop: {:?}", t.elapsed());
     }
 
     #[test]

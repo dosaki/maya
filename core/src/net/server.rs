@@ -1126,7 +1126,9 @@ fn control_socket(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, attempt: &mut u32)
     let deadline = Instant::now() + RELAY_DEADLINE;
     let version = lock(&ctx.shared).version;
     let mut ws = relay_link::open(&info.address, deadline, &ctx.stop)?;
-    let out = hold_control(ctx, info, gen, &mut ws, version, deadline, attempt);
+    // A stop ends it even while the relay keeps a read busy.
+    let tcp = super::tcp_clone(&ws);
+    let out = super::guarded(tcp, None, &ctx.stop, || hold_control(ctx, info, gen, &mut ws, version, deadline, attempt));
     relay_link::close(&mut ws);
     out
 }
@@ -1250,7 +1252,9 @@ fn data_socket(ctx: &Ctx, info: &RelayInfo, gen: u64, id: &str, source: Source) 
 /// a LAN connection after its upgrade, capped per key and never pairing,
 /// and let in only while the group's relay is still the one at `gen`.
 fn serve_relayed(ctx: &Ctx, ws: Ws, pre_auth: PreAuth, deadline: Instant, gen: u64) {
-    serve_ws(ctx, ws, pre_auth, deadline, Some(gen));
+    // A stop ends it even while the relay keeps a read busy.
+    let tcp = super::tcp_clone(&ws);
+    super::guarded(tcp, None, &ctx.stop, || serve_ws(ctx, ws, pre_auth, deadline, Some(gen)));
 }
 
 fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {

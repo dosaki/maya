@@ -699,7 +699,11 @@ pub fn run_once(config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Execut
 /// relay): connects with the pinned main key, never pairs.
 pub fn run_once_over(ws: Ws, config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Executor>, notify: Arc<dyn ClientNotify>, stop: &AtomicBool) -> Result<(), String> {
     let out = match decode_key(&config.main_key) {
-        Ok(k) => over(ws, true, None, config, identity, &exec, &notify, stop, None, Some(k), Instant::now() + SILENCE),
+        Ok(k) => {
+            // A stop ends it even while the relay keeps a read busy.
+            let tcp = super::tcp_clone(&ws);
+            super::guarded(tcp, None, stop, || over(ws, true, None, config, identity, &exec, &notify, stop, None, Some(k), Instant::now() + SILENCE))
+        }
         Err(_) => Err(NOT_PAIRED.to_string()),
     };
     ended(out, &*notify, stop)
@@ -729,7 +733,9 @@ fn connection(config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executo
     let opened = connect(config, identity, stop, Instant::now() + SILENCE, code.is_some())?;
     // The handshake gets its own time, whatever the LAN attempt used up.
     let deadline = Instant::now() + SILENCE;
-    over(opened.ws, opened.via_relay, opened.noise, config, identity, exec, notify, stop, code, main_key, deadline)
+    // Through the relay, a stop ends it even while the relay keeps a read busy.
+    let tcp = if opened.via_relay { super::tcp_clone(&opened.ws) } else { None };
+    super::guarded(tcp, None, stop, || over(opened.ws, opened.via_relay, opened.noise, config, identity, exec, notify, stop, code, main_key, deadline))
 }
 
 /// One connection over `ws`, open to the main: the handshake by `deadline`

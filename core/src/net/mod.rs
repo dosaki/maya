@@ -30,6 +30,43 @@ pub fn tcp_of(s: &Stream) -> Option<&TcpStream> {
     }
 }
 
+/// A second handle on the TCP socket under `ws`, for `guarded`.
+pub fn tcp_clone(ws: &tungstenite::WebSocket<Stream>) -> Option<TcpStream> {
+    tcp_of(ws.get_ref()).and_then(|t| t.try_clone().ok())
+}
+
+/// How often `guarded` looks at its stop flag.
+const GUARD_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs `f`, which reads a socket whose TCP connection `tcp` is, and shuts
+/// that connection down once `deadline` passes or `stop` is set, if `f`
+/// has not returned by then. A peer that keeps a read busy (a frame sent a
+/// few bytes at a time, each within the read timeout) cannot hold it past
+/// either: the shutdown ends the read. No deadline: only `stop`.
+pub fn guarded<T>(tcp: Option<TcpStream>, deadline: Option<std::time::Instant>, stop: &std::sync::atomic::AtomicBool, f: impl FnOnce() -> T) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Some(tcp) = tcp else { return f() };
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || loop {
+            let left = deadline.map_or(GUARD_TICK, |d| d.saturating_duration_since(std::time::Instant::now()).min(GUARD_TICK));
+            match wait.recv_timeout(left) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        let _ = tcp.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+                // `f` returned.
+                _ => return,
+            }
+        });
+        let out = f();
+        drop(done);
+        out
+    })
+}
+
 /// What the Network section of Settings shows, sent as the `network` event.
 #[derive(Serialize, Clone, Default, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
