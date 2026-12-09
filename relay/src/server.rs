@@ -6,7 +6,7 @@
 //! that answers it are spliced: every WebSocket message is copied
 //! unchanged until either side closes.
 
-use crate::accounts::{lock_file, Accounts, LoginError};
+use crate::accounts::{lock_file, Accounts, LoginError, SaveError};
 use maya_core::config::PairedAssistant;
 use maya_core::net::group::{merge_copy, GroupCopy};
 use maya_core::net::identity::encode_key;
@@ -277,12 +277,16 @@ impl Store {
         let before = self.accounts.clone();
         let (r, changed) = change(&mut self.accounts);
         if changed {
-            if let Err(e) = self.accounts.save() {
+            let saved = self.accounts.save();
+            if let Err(SaveError::Unchanged(e)) = saved {
                 self.accounts = before;
                 return Err(e);
             }
+            // Replaced, if not yet for sure: the relay acts on what the file
+            // now says, but the change is not acknowledged.
             self.dirty = true;
             self.seen = stamp(self.accounts.path());
+            saved?;
         }
         Ok(r)
     }
@@ -2330,5 +2334,29 @@ mod tests {
         assert_eq!(store.accounts.main(ACCOUNT), Some("A"));
         assert!(!store.dirty, "no socket is closed for a change that never happened");
         assert!(Accounts::load(&path).unwrap().group(ACCOUNT).is_some());
+    }
+
+    #[test]
+    fn a_change_whose_directory_cannot_be_synced_is_kept_but_not_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add(ACCOUNT, PW).unwrap();
+        a.set_group(ACCOUNT, copy(&["A"], &[], 3));
+        a.set_main(ACCOUNT, "A");
+        a.save().unwrap();
+        let seen = stamp(&path);
+        let mut store = Store { accounts: a, seen, dirty: false };
+        crate::accounts::FAIL_DIR_SYNC.with(|f| f.set(true));
+        let out = store.change(|a| {
+            a.forget_group(ACCOUNT);
+            ((), true)
+        });
+        crate::accounts::FAIL_DIR_SYNC.with(|f| f.set(false));
+        assert!(out.is_err(), "the forget is not acknowledged");
+        assert!(store.accounts.group(ACCOUNT).is_none(), "the relay holds what the file says");
+        assert!(Accounts::load(&path).unwrap().group(ACCOUNT).is_none());
+        assert!(store.dirty, "the sockets the change ends are swept");
+        assert_eq!(store.seen, stamp(&path), "the file is not read again as someone else's change");
     }
 }

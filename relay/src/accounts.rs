@@ -52,6 +52,59 @@ pub enum LoginError {
     Locked,
 }
 
+/// Why a save failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    /// Nothing was replaced: the old file is as it was.
+    Unchanged(String),
+    /// The new file replaced the old one, but its directory could not be
+    /// synced, so a crash may still bring the old one back. What is on the
+    /// disk now is the new file: the relay acts on it, but does not
+    /// acknowledge the change as saved.
+    Replaced(String),
+}
+
+impl From<String> for SaveError {
+    fn from(e: String) -> Self {
+        SaveError::Unchanged(e)
+    }
+}
+
+impl From<SaveError> for String {
+    fn from(e: SaveError) -> Self {
+        match e {
+            SaveError::Unchanged(e) | SaveError::Replaced(e) => e,
+        }
+    }
+}
+
+// Makes the directory sync fail, on this thread, for the tests.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts `dir`'s entries on the disk, so a file renamed into it survives a
+/// crash.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_DIR_SYNC.with(|f| f.get()) {
+        return Err(std::io::Error::other("the directory sync failed"));
+    }
+    sync_entries(dir)
+}
+
+#[cfg(unix)]
+fn sync_entries(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Elsewhere a directory cannot be opened to sync it: the rename is as far as it goes.
+#[cfg(not(unix))]
+fn sync_entries(_: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// The accounts file as it is stored.
 #[derive(Serialize, Deserialize, Default)]
 struct Stored {
@@ -149,9 +202,10 @@ impl Accounts {
     }
 
     /// Writes the accounts file, readable by its owner only: a temporary
-    /// file, on the disk before it replaces the old one, so a crash leaves
-    /// one whole file or the other.
-    pub fn save(&self) -> Result<(), String> {
+    /// file, on the disk before it replaces the old one, then the directory
+    /// synced so the replacement is on the disk too. A crash leaves one
+    /// whole file or the other, and a save that returns `Ok` survives one.
+    pub fn save(&self) -> Result<(), SaveError> {
         let text = serde_json::to_string_pretty(&Stored { accounts: self.accounts.clone() })
             .map_err(|e| format!("Could not write the accounts: {e}"))?;
         let dir = match self.path.parent() {
@@ -167,7 +221,8 @@ impl Accounts {
         std::fs::rename(&tmp, &self.path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             format!("Could not replace {}: {e}", self.path.display())
-        })
+        })?;
+        sync_dir(&dir).map_err(|e| SaveError::Replaced(format!("Could not sync {}: {e}", dir.display())))
     }
 
     /// The accounts file this was loaded from.
@@ -437,6 +492,21 @@ mod tests {
         assert_eq!(b.login("tiago", PW, Instant::now()), Ok(()));
         assert_eq!(b.login("tiago", "nope nope nope", Instant::now()), Err(LoginError::Wrong));
         assert_eq!(a.add("tiago", PW), Err("That account already exists.".to_string()));
+    }
+
+    #[test]
+    fn a_save_whose_directory_cannot_be_synced_says_the_file_was_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let mut a = Accounts::load(&path).unwrap();
+        a.add("tiago", PW).unwrap();
+        a.save().unwrap();
+        a.add("ana", PW).unwrap();
+        FAIL_DIR_SYNC.with(|f| f.set(true));
+        let out = a.save();
+        FAIL_DIR_SYNC.with(|f| f.set(false));
+        assert!(matches!(out, Err(SaveError::Replaced(_))), "{out:?}");
+        assert_eq!(Accounts::load(&path).unwrap().list(), vec!["ana".to_string(), "tiago".to_string()], "the new file is the one on the disk");
     }
 
     #[cfg(unix)]

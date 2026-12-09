@@ -277,8 +277,11 @@ Caddy faces the internet.
 After `accept`, the relay sends nothing of its own on either socket.
 
 **Storage.** `/var/lib/maya-relay/accounts.json`, mode 0600, written to a
-temporary file and renamed. A change that cannot be saved is undone in
-memory too, so the relay never acts on what is not on the disk. The relay
+temporary file, synced, renamed, and then the directory synced (on Unix).
+A change that cannot be saved is undone in memory too, so the relay never
+acts on what is not on the disk. When only the directory sync fails, the
+file has changed: the relay keeps the change in memory and acts on it, but
+answers the request as not saved. The relay
 and `maya-relay account` read, change and write the file under a lock
 (`accounts.json.lock`), so neither writes over the other's change. Live
 sockets are in memory only.

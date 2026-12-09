@@ -69,7 +69,7 @@ fn account(args: &[String], data: PathBuf) -> Result<(), String> {
             let _lock = lock_file(&path)?;
             let mut accounts = Accounts::load(&path)?;
             accounts.add(n, &pw)?;
-            accounts.save()
+            accounts.save().map_err(String::from)
         }
         (Some("password"), Some(n)) => {
             if !has_account(&path, n)? {
@@ -79,13 +79,13 @@ fn account(args: &[String], data: PathBuf) -> Result<(), String> {
             let _lock = lock_file(&path)?;
             let mut accounts = Accounts::load(&path)?;
             accounts.set_password(n, &pw)?;
-            accounts.save()
+            accounts.save().map_err(String::from)
         }
         (Some("remove"), Some(n)) => {
             let _lock = lock_file(&path)?;
             let mut accounts = Accounts::load(&path)?;
             accounts.remove(n)?;
-            accounts.save()
+            accounts.save().map_err(String::from)
         }
         _ => Err(usage()),
     }
