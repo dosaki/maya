@@ -1065,7 +1065,11 @@ mod tests {
         // The old key is asked to let the relay go.
         let asked = RefCell::new(Vec::new());
         let told = RefCell::new(Vec::new());
-        assert_eq!(drop_old_key(&off, |i| Ok(asked.borrow_mut().push(i.clone())), |i| told.borrow_mut().push(i.clone())), Ok(false));
+        let remember = |i: &RelayInfo| {
+            asked.borrow_mut().push(i.clone());
+            Ok(())
+        };
+        assert_eq!(drop_old_key(&off, remember, |i| told.borrow_mut().push(i.clone())), Ok(false));
         assert_eq!((asked.into_inner(), told.into_inner()), (vec![relay.clone()], vec![relay.clone()]));
         // No group for the key, or another Maya is the main there: this key holds no main's rights.
         for answer in [NOT_IN_RELAY_GROUP, NOT_THE_MAIN] {
@@ -1088,7 +1092,11 @@ mod tests {
     fn new_key_asks_the_groups_relay_once_however_the_debt_spells_it() {
         let net = config::NetworkConfig { role: NetworkRole::Main, relay: Some(relay_at("relay.example.com")), relay_forget_pending: vec![relay_at("Relay.example.com:443")], ..Default::default() };
         let asked = RefCell::new(Vec::new());
-        assert_eq!(drop_old_key(&net, |i| Ok(asked.borrow_mut().push(i.address.clone())), |_| {}), Ok(true));
+        let remember = |i: &RelayInfo| {
+            asked.borrow_mut().push(i.address.clone());
+            Ok(())
+        };
+        assert_eq!(drop_old_key(&net, remember, |_| {}), Ok(true));
         assert_eq!(*asked.borrow(), ["relay.example.com"]);
     }
 
