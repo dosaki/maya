@@ -108,6 +108,13 @@ pub fn retry_forgets(pending: &[RelayInfo], forget: impl Fn(&RelayInfo) -> Resul
     pending.iter().filter(|info| forgotten(forget(info)).is_err()).cloned().collect()
 }
 
+/// The relays owed a forget that a retry asks: never the relay the group
+/// uses (its group is in use), nor `keep`, about to be used.
+pub fn forgets_to_retry(net: &config::NetworkConfig, keep: Option<&RelayInfo>) -> Vec<RelayInfo> {
+    let used = |p: &RelayInfo| net.relay.as_ref().is_some_and(|r| r.same(p)) || keep.is_some_and(|k| k.same(p));
+    net.relay_forget_pending.iter().filter(|p| !used(p)).cloned().collect()
+}
+
 /// Records that `info` is owed a forget, once however it is spelled.
 pub fn owe_forget(pending: &mut Vec<RelayInfo>, info: &RelayInfo) {
     if !pending.iter().any(|p| p.same(info)) {
@@ -1028,6 +1035,14 @@ mod tests {
         // The same relay, spelled another way, is owed once.
         owe_forget(&mut pending, &relay_at("A.example.com:443"));
         assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn the_retry_never_asks_the_relay_the_group_uses() {
+        let (used, old, next) = (relay_at("relay.example.com"), relay_at("old.example.com"), relay_at("next.example.com"));
+        let net = config::NetworkConfig { role: NetworkRole::Main, relay: Some(used.clone()), relay_forget_pending: vec![relay_at("Relay.example.com:443"), old.clone(), next.clone()], ..Default::default() };
+        assert_eq!(forgets_to_retry(&net, None), [old.clone(), next.clone()], "at start, the relay in use is skipped");
+        assert_eq!(forgets_to_retry(&net, Some(&next)), [old], "and the one about to be joined");
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub fn handover(group: &GroupCopy, promoted: &str, me: &PairedAssistant) -> Grou
 
 /// The promoted assistant's config: a main with the group, on its own port
 /// and name, with its link to the old main gone and no redirect to keep.
+/// The group's relay is owed no forget: the group is in use there.
 pub fn as_main(c: &mut Config, group: GroupCopy) {
     let n = &mut c.network;
     n.role = NetworkRole::Main;
@@ -25,6 +26,7 @@ pub fn as_main(c: &mut Config, group: GroupCopy) {
     n.removed = group.removed;
     n.group_version = group.version;
     n.relay = group.relay;
+    super::group::stop_owing_used(n);
     n.main_host.clear();
     n.main_port = 0;
     n.main_key.clear();
@@ -72,6 +74,16 @@ mod tests {
         let relay = Some(crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() });
         as_main(&mut c, GroupCopy { relay: relay.clone(), ..Default::default() });
         assert_eq!(c.network.relay, relay);
+    }
+
+    #[test]
+    fn a_main_again_on_a_relay_owed_a_forget_drops_the_debt() {
+        let mut c = Config::default();
+        let relay = crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() };
+        let other = crate::net::relay_proto::RelayInfo { address: "other:1".into(), account: "a".into() };
+        c.network.relay_forget_pending = vec![crate::net::relay_proto::RelayInfo { address: "R:1".into(), account: "a".into() }, other.clone()];
+        as_main(&mut c, GroupCopy { relay: Some(relay), ..Default::default() });
+        assert_eq!(c.network.relay_forget_pending, vec![other]);
     }
 
     #[test]

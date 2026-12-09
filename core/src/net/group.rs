@@ -109,12 +109,21 @@ pub fn merge_copy(g: &mut GroupCopy, theirs: &GroupCopy) -> bool {
     true
 }
 
-/// Takes `copy` as this Maya's group, minus its own entry.
+/// Takes `copy` as this Maya's group, minus its own entry. A relay the
+/// group uses is owed no forget any more: it holds the group in use.
 pub fn adopt(n: &mut NetworkConfig, my_key: &str, copy: &GroupCopy) {
     n.assistants = copy.members.iter().filter(|m| m.key != my_key).cloned().collect();
     n.removed = copy.removed.clone();
     n.group_version = copy.version;
     n.relay = copy.relay.clone();
+    stop_owing_used(n);
+}
+
+/// Drops from the forgets owed the relay the group uses, however spelled.
+pub fn stop_owing_used(n: &mut NetworkConfig) {
+    if let Some(used) = &n.relay {
+        n.relay_forget_pending.retain(|p| !p.same(used));
+    }
 }
 
 /// `adopt` for a copy a main sent: only an assistant of that very main
@@ -126,9 +135,9 @@ pub fn adopt_from_main(n: &mut NetworkConfig, my_key: &str, from: &str, copy: &G
     if n.role != NetworkRole::Assistant || from != n.main_key || !copy.members.iter().any(|m| m.key == from) {
         return false;
     }
-    let before = (n.assistants.clone(), n.removed.clone(), n.group_version, n.relay.clone());
+    let before = (n.assistants.clone(), n.removed.clone(), n.group_version, n.relay.clone(), n.relay_forget_pending.clone());
     adopt(n, my_key, copy);
-    before != (n.assistants.clone(), n.removed.clone(), n.group_version, n.relay.clone())
+    before != (n.assistants.clone(), n.removed.clone(), n.group_version, n.relay.clone(), n.relay_forget_pending.clone())
 }
 
 /// Whether `key` may be followed as the main. With the group the sender
@@ -279,6 +288,20 @@ mod tests {
         let mut n = NetworkConfig { role: NetworkRole::Assistant, main_key: "M".into(), ..Default::default() };
         assert!(adopt_from_main(&mut n, "me", "M", &copy));
         assert_eq!(n.relay, Some(info()));
+    }
+
+    #[test]
+    fn adopting_a_group_on_a_relay_owed_a_forget_drops_the_debt() {
+        let copy = GroupCopy { version: 3, members: vec![entry("M", "main"), entry("me", "mine")], relay: Some(info()), ..Default::default() };
+        let other = RelayInfo { address: "other:1".into(), account: "x".into() };
+        let spelled = RelayInfo { address: info().address.to_uppercase(), account: info().account };
+        let mut n = NetworkConfig { role: NetworkRole::Assistant, main_key: "M".into(), relay_forget_pending: vec![spelled, other.clone()], ..Default::default() };
+        assert!(adopt_from_main(&mut n, "me", "M", &copy));
+        assert_eq!(n.relay_forget_pending, vec![other.clone()], "the group uses it again: it must not be told to forget");
+        // The debt alone changing is a change to save.
+        n.relay_forget_pending.push(info());
+        assert!(adopt_from_main(&mut n, "me", "M", &copy));
+        assert_eq!(n.relay_forget_pending, vec![other]);
     }
 
     #[test]

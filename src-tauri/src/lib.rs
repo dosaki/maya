@@ -1189,14 +1189,14 @@ fn relay_turn(state: &AppState) -> std::sync::MutexGuard<'_, ()> {
     state.relay_ops.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Asks each relay still owed a forget, but `keep` (about to be used
-/// again), to forget the group, and stops owing it to those that did. The
-/// caller holds `relay_ops`.
+/// Asks each relay still owed a forget, but the group's relay and `keep`
+/// (about to be used again), to forget the group, and stops owing it to
+/// those that did (`net_app::forgets_to_retry`). The caller holds `relay_ops`.
 fn retry_owed_forgets(app: &AppHandle, keep: Option<&net::relay_proto::RelayInfo>) {
     let state = app.state::<AppState>();
     let (owed, version) = {
         let n = &state.store.lock().unwrap().config.network;
-        (n.relay_forget_pending.iter().filter(|p| !keep.is_some_and(|k| k.same(p))).cloned().collect::<Vec<_>>(), n.group_version)
+        (net_app::forgets_to_retry(n, keep), n.group_version)
     };
     if owed.is_empty() {
         return;

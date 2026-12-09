@@ -169,7 +169,9 @@ the relay was told, and refuses a relayed socket still in its handshake
 sends `forget` to the old one. The save that leaves a relay also puts it
 in `network.relay_forget_pending`, before any call to it; it comes out
 only once the relay is told. Until then it is asked again when the main
-starts and at each relay action. **New key** sends `forget` with the old key to
+starts and at each relay action, but never while the group uses that
+relay again: taking a group on it (from the main, or by Make main) drops
+the debt in the same save. **New key** sends `forget` with the old key to
 each of those relays and then, on a main, to the group's relay; when one
 cannot be told, the key stays. A refusal with "not a member" counts as
 forgotten. If New key then fails on this Maya, the relay is no longer
