@@ -1213,6 +1213,15 @@ impl Pair {
         self.done.load(Ordering::SeqCst) || self.slots.iter().any(Slot::ended)
     }
 
+    /// One direction ended: the other ends too, even while it is reading
+    /// a frame, since both slots' readers stop at their kill flag.
+    fn end(&self) {
+        self.done.store(true, Ordering::SeqCst);
+        for s in &self.slots {
+            s.kill.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// `msg` as it goes on: unchanged, but for the test flip.
     fn pass(&self, flip_after: Option<usize>, msg: Message) -> Message {
         let n = self.copied.fetch_add(1, Ordering::SeqCst);
@@ -1251,7 +1260,7 @@ fn splice(ctx: &Arc<Ctx>, mut a: Ws, a_slot: Slot, mut b: Ws, b_slot: Slot) {
     let (c, p) = (ctx.clone(), pair.clone());
     if let Err(e) = std::thread::Builder::new().name("relay-splice".into()).spawn(move || pipe(&c, b, a_out, &p)) {
         log(format!("no thread for a splice: {e}"));
-        pair.done.store(true, Ordering::SeqCst);
+        pair.end();
     }
     pipe(ctx, a, b_out, &pair);
 }
@@ -1275,7 +1284,7 @@ fn pipe(ctx: &Ctx, mut from: Ws, mut to: Ws, pair: &Pair) {
             Err(_) => break,
         }
     }
-    pair.done.store(true, Ordering::SeqCst);
+    pair.end();
     let _ = to.close(None);
     let _ = to.flush();
 }
@@ -2133,6 +2142,34 @@ mod tests {
         assert!(with_store(ctx, |s| s.change(|a| ((), a.merge_removals(ACCOUNT, &copy(&[], &[&k[0]], 3))))).is_ok());
         let t = Instant::now();
         wait_until("the removed device's slot is free", || r.handle.sockets(ACCOUNT) == 0);
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_splice_whose_main_leaves_frees_both_slots_while_the_device_dribbles_a_frame() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let (_control, data, mut dev) = spliced(&r, &main, &device);
+        // A masked binary frame of 1 MB, then its bytes one at a time, each within the read tick.
+        let mut head = vec![0x82, 0x80 | 127];
+        head.extend_from_slice(&(1u64 << 20).to_be_bytes());
+        head.extend_from_slice(&[1, 2, 3, 4]);
+        dev.get_mut().write_all(&head).unwrap();
+        let mut s = dev.get_mut().try_clone().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..5000 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(r.handle.sockets(ACCOUNT), 3);
+        // The main's side goes: the device's half, mid-frame, ends with it.
+        drop(data);
+        let t = Instant::now();
+        wait_until("both spliced slots are free", || r.handle.sockets(ACCOUNT) == 1);
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     }
 
