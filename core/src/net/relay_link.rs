@@ -287,7 +287,7 @@ fn with_socket<T>(info: &RelayInfo, deadline: Instant, stop: &AtomicBool, f: imp
 /// Runs `f` on `ws`, then closes it. The deadline and `stop` hold for the
 /// whole of it, writes included: a relay that takes what is sent slowly,
 /// or sends a frame in small pieces, cannot keep it going past either.
-fn exchange<T>(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, f: impl FnOnce(&mut WebSocket<Stream>) -> Result<T, String>) -> Result<T, String> {
+fn exchange<R>(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, f: impl FnOnce(&mut WebSocket<Stream>) -> R) -> R {
     let tcp = tcp_clone(ws);
     guarded(tcp, Some(deadline), stop, || {
         let out = f(ws);
@@ -327,21 +327,52 @@ pub fn canonical_address(address: &str) -> String {
     }
 }
 
+/// A join that failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinFailed {
+    /// What the person reads.
+    pub message: String,
+    /// The relay may have stored the group, and this key as its main, all
+    /// the same: the whole group reached it, and then its answer was lost,
+    /// was no answer, or was "could not save" (whose file may have changed).
+    /// `false` when the group never fully left, or the relay refused before
+    /// storing anything.
+    pub maybe_stored: bool,
+}
+
+impl From<JoinFailed> for String {
+    fn from(f: JoinFailed) -> String {
+        f.message
+    }
+}
+
+/// The relay's refusal when a change could not be saved: the only refusal
+/// a join can get after the relay began to store the group.
+const NOT_SAVED_REASON: &str = "could not save";
+
 /// The join: logs in to `info`'s account with `password`, proves `me` and
 /// hands the relay `wire_group`, which it stores in place of any group it
 /// held (with `me` in it). The password is not kept.
-pub fn join(info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy) -> Result<(), String> {
+pub fn join(info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy) -> Result<(), JoinFailed> {
     let stop = AtomicBool::new(false);
     let deadline = Instant::now() + JOIN_TIMEOUT;
-    with_socket(info, deadline, &stop, |ws| join_on(ws, info, password, me, wire_group, deadline, &stop))
+    let mut ws = open(&info.address, deadline, &stop).map_err(|message| JoinFailed { message, maybe_stored: false })?;
+    exchange(&mut ws, deadline, &stop, |ws| join_on(ws, info, password, me, wire_group, deadline, &stop))
 }
 
 /// The join's exchange on `ws`, open to the relay.
-fn join_on(ws: &mut WebSocket<Stream>, info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy, deadline: Instant, stop: &AtomicBool) -> Result<(), String> {
-    say(ws, &RelayMsg::Login { account: info.account.clone(), password: password.into() }, &info.address)?;
-    prove(ws, me, &info.account, deadline, stop, &info.address)?;
-    say(ws, &RelayMsg::Group { copy: wire_group.clone() }, &info.address)?;
-    answer(ws, deadline, stop, &info.address).map(|_| ())
+fn join_on(ws: &mut WebSocket<Stream>, info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy, deadline: Instant, stop: &AtomicBool) -> Result<(), JoinFailed> {
+    let before = |message: String| JoinFailed { message, maybe_stored: false };
+    say(ws, &RelayMsg::Login { account: info.account.clone(), password: password.into() }, &info.address).map_err(before)?;
+    prove(ws, me, &info.account, deadline, stop, &info.address).map_err(before)?;
+    // A group that did not leave whole is no group the relay can store.
+    say(ws, &RelayMsg::Group { copy: wire_group.clone() }, &info.address).map_err(before)?;
+    let after = |message: String| JoinFailed { message, maybe_stored: true };
+    match read_msg(ws, deadline, stop, &info.address).map_err(after)? {
+        RelayMsg::Ok { .. } => Ok(()),
+        RelayMsg::Refused { reason } => Err(JoinFailed { message: refusal_message(&reason), maybe_stored: reason == NOT_SAVED_REASON }),
+        _ => Err(after(not_a_relay(&info.address))),
+    }
 }
 
 /// Asks the relay to delete the account's group; the account and its
@@ -602,6 +633,70 @@ mod tests {
         let out = exchange(&mut ws, deadline, &stop, |ws| join_on(ws, &info, "pw", &me, &group, deadline, &stop));
         assert!(out.is_err());
         assert!(t.elapsed() < Duration::from_millis(2500), "the deadline held while the group was still being sent: {:?}", t.elapsed());
+    }
+
+    /// A stand-in relay on plain TCP that takes a join's login and key
+    /// proof, then does `then`; returns the joiner's socket to it.
+    fn join_stand_in(then: impl FnOnce(&mut WebSocket<TcpStream>) + Send + 'static) -> WebSocket<Stream> {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let _ = ws.read();
+            if secure::check_key(&mut ws, "t", Instant::now() + Duration::from_secs(5), &|| false).is_err() {
+                return;
+            }
+            then(&mut ws);
+        });
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(READ_TICK)).unwrap();
+        tungstenite::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(tcp)).unwrap().0
+    }
+
+    fn join_through(then: impl FnOnce(&mut WebSocket<TcpStream>) + Send + 'static) -> Result<(), JoinFailed> {
+        let mut ws = join_stand_in(then);
+        let info = RelayInfo { address: "127.0.0.1".into(), account: "t".into() };
+        let group = GroupCopy { version: 1, members: vec![], removed: vec![], relay: None };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stop = AtomicBool::new(false);
+        exchange(&mut ws, deadline, &stop, |ws| join_on(ws, &info, "pw", &Keypair::generate(), &group, deadline, &stop))
+    }
+
+    fn say_to(ws: &mut WebSocket<TcpStream>, msg: &RelayMsg) {
+        let _ = ws.send(Message::text(encode(msg)));
+        let _ = ws.flush();
+    }
+
+    #[test]
+    fn a_join_says_whether_the_relay_may_have_stored_the_group() {
+        // A refusal the relay sends before it stores anything.
+        let out = join_through(|ws| say_to(ws, &RelayMsg::Refused { reason: "wrong login".into() }));
+        assert_eq!(out, Err(JoinFailed { message: LOGIN_REFUSED.into(), maybe_stored: false }));
+        // The group reached the relay, and its answer was lost.
+        let out = join_through(|ws| {
+            let _ = ws.read();
+        });
+        assert!(out.as_ref().is_err_and(|f| f.maybe_stored), "{out:?}");
+        // The relay could not save: it may have changed the file all the same.
+        let out = join_through(|ws| {
+            let _ = ws.read();
+            say_to(ws, &RelayMsg::Refused { reason: "could not save".into() });
+        });
+        assert!(out.as_ref().is_err_and(|f| f.maybe_stored), "{out:?}");
+        // A reply that is no answer.
+        let out = join_through(|ws| {
+            let _ = ws.read();
+            say_to(ws, &RelayMsg::Reachable);
+        });
+        assert!(out.as_ref().is_err_and(|f| f.maybe_stored), "{out:?}");
+        // Taken.
+        let out = join_through(|ws| {
+            let _ = ws.read();
+            say_to(ws, &RelayMsg::Ok { version: 1 });
+            while ws.read().is_ok() {}
+        });
+        assert_eq!(out, Ok(()));
     }
 
     #[test]

@@ -45,6 +45,19 @@ fn join_then_a_device_reaches_the_main_through_the_relay() {
 }
 
 #[test]
+fn a_join_the_relay_refuses_says_it_stored_nothing() {
+    let r = relay(Limits::default());
+    let me = Keypair::generate();
+    let copy = GroupCopy { version: 1, members: vec![], removed: vec![], relay: None };
+    let f = relay_link::join(&r.info, "not the password", &me, &copy).unwrap_err();
+    assert_eq!(f, relay_link::JoinFailed { message: relay_link::LOGIN_REFUSED.into(), maybe_stored: false });
+    assert!(r.stored().group(ACCOUNT).is_none());
+    // A relay that cannot be reached got nothing either.
+    let gone = maya_core::net::relay_proto::RelayInfo { address: format!("127.0.0.1:{}", closed_port()), account: ACCOUNT.into() };
+    assert!(!relay_link::join(&gone, PW, &me, &copy).unwrap_err().maybe_stored);
+}
+
+#[test]
 fn a_reconnect_prefers_the_lan_when_it_answers() {
     let phone = Keypair::generate();
     let (r, main) = joined(Limits::default(), &phone);

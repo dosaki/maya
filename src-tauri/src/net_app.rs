@@ -22,6 +22,7 @@ use crate::model::Card;
 use crate::store::now_ms;
 use crate::AppState;
 use maya_core::net::identity::Keypair;
+use maya_core::net::relay_link::JoinFailed;
 use maya_core::net::relay_proto::RelayInfo;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +125,25 @@ fn released(answer: Result<(), String>) -> Result<(), String> {
 /// returns those that still could not be told.
 pub fn retry_forgets(pending: &[RelayInfo], forget: impl Fn(&RelayInfo) -> Result<(), String>) -> Vec<RelayInfo> {
     pending.iter().filter(|info| forgotten(forget(info)).is_err()).cloned().collect()
+}
+
+/// A Join through `join`. A Join of a relay the group does not use yet
+/// (`fresh`) first owes that relay a forget through `owe`, which says
+/// whether it was owed one already: a reply lost after the relay stored
+/// the group, and this key as its main, still leaves a record of it, for
+/// the retries and New key. If that cannot be saved, no Join goes out. A
+/// Join that failed in a way that proves the relay stored nothing takes
+/// back the debt it added (`unowe`); any other failure keeps it. On
+/// success the save that adopts the relay clears it (`put_group`). Joining
+/// again the relay in use owes nothing: its group is in use.
+pub fn join_owing(fresh: bool, owe: impl FnOnce() -> Result<bool, String>, join: impl FnOnce() -> Result<(), JoinFailed>, unowe: impl FnOnce()) -> Result<(), String> {
+    let owed_before = if fresh { owe().map_err(|e| format!("Maya could not save that it is joining the relay, so it did not join ({}).", e.trim_end_matches('.')))? } else { true };
+    join().map_err(|f| {
+        if !owed_before && !f.maybe_stored {
+            unowe();
+        }
+        f.message
+    })
 }
 
 /// The relays owed a forget that a retry asks: never the relay the group
@@ -1078,6 +1098,32 @@ mod tests {
         // Unreachable: New key stops, and the key stays.
         let e = new_key_with(|| drop_old_key(&off, |_| Err("Can't reach relay.example.com".into()), |_| panic!("not told")), || panic!("nothing cleared"), |_| panic!("no key stored"), |_| panic!("nothing to restore"), || panic!("no relay dropped")).unwrap_err();
         assert_eq!(e, "Couldn't tell the relay at relay.example.com, where this Maya was the main, to drop the old key (Can't reach relay.example.com). Try again once it can be reached.");
+    }
+
+    #[test]
+    fn a_join_of_a_new_relay_owes_it_a_forget_until_it_proves_it_stored_nothing() {
+        use maya_core::net::relay_link::{JoinFailed, LOGIN_REFUSED};
+        let lost = || Err(JoinFailed { message: "Can't reach relay.example.com".into(), maybe_stored: true });
+        let refused = || Err(JoinFailed { message: LOGIN_REFUSED.into(), maybe_stored: false });
+        let unowed = std::cell::Cell::new(false);
+        // The reply was lost after the group went: the debt stays.
+        assert_eq!(join_owing(true, || Ok(false), lost, || unowed.set(true)), Err("Can't reach relay.example.com".into()));
+        assert!(!unowed.get());
+        // A refusal before anything was stored: the debt this Join added goes.
+        assert_eq!(join_owing(true, || Ok(false), refused, || unowed.set(true)), Err(LOGIN_REFUSED.into()));
+        assert!(unowed.take());
+        // A debt from before this Join stays whatever the relay said.
+        assert!(join_owing(true, || Ok(true), refused, || unowed.set(true)).is_err());
+        assert!(!unowed.get());
+        // Taken: the save that adopts the relay clears the debt (`put_group`), not this.
+        assert_eq!(join_owing(true, || Ok(false), || Ok(()), || unowed.set(true)), Ok(()));
+        assert!(!unowed.get());
+        // The debt cannot be saved: no Join goes out.
+        let e = join_owing(true, || Err("disk full".into()), || panic!("no Join without the debt saved"), || unowed.set(true)).unwrap_err();
+        assert_eq!(e, "Maya could not save that it is joining the relay, so it did not join (disk full).");
+        // Joining again the relay in use owes nothing.
+        assert!(join_owing(false, || panic!("nothing owed"), refused, || unowed.set(true)).is_err());
+        assert!(!unowed.get());
     }
 
     #[test]

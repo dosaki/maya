@@ -171,7 +171,13 @@ in `network.relay_forget_pending`, before any call to it; it comes out
 only once the relay is told. Until then it is asked again when the main
 starts and at each relay action, but never while the group uses that
 relay again: taking a group on it (from the main, or by Make main) drops
-the debt in the same save. **New key** sends `forget` with the old key to
+the debt in the same save. A Join of a relay the group does not use yet
+puts that relay in the list before the Join goes out (no Join when that
+cannot be saved): a reply lost after the relay stored the group still
+leaves a record. The save that adopts the relay takes it out, and so does
+a failure that proves the relay stored nothing (the group never left
+whole, or a refusal other than "could not save"); any other failure keeps
+it. **New key** sends `forget` with the old key to
 each of those relays, then to each relay in `network.relay_main_held`,
 then, on a main, to the group's relay; when one cannot be told, the key
 stays. A main that stops being one while its group keeps a relay (Main

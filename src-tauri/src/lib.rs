@@ -1182,10 +1182,28 @@ fn network_relay_join(app: AppHandle, state: TauriState<AppState>, address: Stri
     // again keeps its spelling, so nothing below takes it for another relay.
     let rejoin = group.relay.as_ref().is_some_and(|r| r.same(&info));
     let info = if rejoin { group.relay.clone().unwrap_or(info) } else { info };
-    net::relay_link::join(&info, &password, &me, &group)?;
+    // A new relay is owed a forget before the Join goes out, until it is
+    // adopted below or proved to hold nothing (`net_app::join_owing`).
+    let owe = || {
+        let mut owed = false;
+        update_config(&app, |c| {
+            owed = c.network.relay_forget_pending.iter().any(|p| p.same(&info));
+            net_app::owe_forget(&mut c.network.relay_forget_pending, &info);
+        })
+        .map(|_| owed)
+    };
+    let unowe = || {
+        let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| !p.same(&info)));
+    };
+    net_app::join_owing(!rejoin, owe, || net::relay_link::join(&info, &password, &me, &group), unowe)?;
     log::line("network", format!("joined the relay at {}", info.address));
+    // The save that adopts the relay also takes it off the forgets owed (`put_group`).
     if let Err(e) = server.set_relay(Some(info.clone())) {
-        return Err(unsaved_join(e, rejoin, || net::relay_link::forget(&info, &me, group.version)));
+        return Err(unsaved_join(e, rejoin, || {
+            let answer = net_app::forgotten(net::relay_link::forget(&info, &me, group.version));
+            let _ = update_config(&app, |c| settle_forget(&mut c.network.relay_forget_pending, &info, answer.clone()));
+            answer
+        }));
     }
     // The save above owes the relay the group left, if another, a forget
     // (`put_group`); it is asked now, and the debt goes once it is done.
@@ -2762,7 +2780,7 @@ mod route_tests {
         // Stop using the relay: the same.
         put_group(&mut n, &group(None), false);
         assert_eq!((n.relay.clone(), n.relay_forget_pending.clone()), (None, vec![relay("a"), relay("b")]));
-        // Joining a relay again: it is owed nothing any more.
+        // Joining a relay again (or the save that adopts a relay a Join owed a forget): it is owed nothing any more.
         put_group(&mut n, &group(Some(relay("a"))), false);
         assert_eq!((n.relay.clone(), n.relay_forget_pending.clone()), (Some(relay("a")), vec![relay("b")]));
         // A save that keeps the relay changes nothing.
