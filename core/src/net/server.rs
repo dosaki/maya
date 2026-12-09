@@ -750,6 +750,30 @@ impl ServerHandle {
         Ok(())
     }
 
+    /// Stops using the group's relay in this run only, without a save:
+    /// for when the relay has dropped the group and the config cannot be
+    /// saved. The control socket closes within a tick, the connections
+    /// through the relay end (after their `bye`), and one still in its
+    /// handshake is refused. The group's version stays, and the members are
+    /// not sent a group: none was saved. The next save of the group (any
+    /// change to it) saves it without the relay.
+    pub fn leave_relay_for_now(&self) {
+        let status = {
+            let mut s = lock(&self.ctx.shared);
+            if s.relay.is_none() {
+                return;
+            }
+            s.relay = None;
+            s.relay_gen += 1;
+            for c in s.conns.values().filter(|c| c.relayed) {
+                let _ = c.tx.send(Down::Bye { reason: RELAY_LEFT.into() });
+            }
+            s.status(now_ms())
+        };
+        log::line("network", "the group no longer uses its relay in this run; that could not be saved");
+        self.ctx.notify.status_changed(status);
+    }
+
     /// Has the relay host start afresh now: a join from Settings has just
     /// made this Maya the main there, with a copy of the group taken before
     /// the login. A held control socket is closed and a waiting retry cut
@@ -5684,6 +5708,35 @@ mod tests {
         let took = ends_within(&held, "the control socket outlived its relay");
         assert!(took < Duration::from_secs(1), "{took:?}");
         assert_eq!(held.join().unwrap(), Ok(()), "a relay left is no failure");
+        handle.stop();
+    }
+
+    #[test]
+    fn the_relay_can_be_left_for_now_without_a_save() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (lan, _, a_kp) = pair_client(&handle, port, "laptop");
+        drop(lan);
+        wait_until(|| !handle.status().assistants.iter().any(|x| x.connected));
+        let info = crate::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        handle.set_relay(Some(info.clone())).unwrap();
+        let run = relayed_device(&handle, &a_kp);
+        wait_until(|| handle.status().assistants.iter().any(|x| x.connected));
+        let (gen, version) = {
+            let s = lock(&handle.shared);
+            (s.relay_gen, s.version)
+        };
+        // Nothing can be saved (a read-only disk): the relay is left all the same.
+        counter.fail_saves.store(true, Ordering::SeqCst);
+        handle.leave_relay_for_now();
+        assert_eq!(lock(&handle.shared).relay, None);
+        assert!(lock(&handle.shared).relay_gen > gen, "its sockets are no longer let in");
+        assert_eq!(lock(&handle.shared).version, version, "nothing was saved, so the group's version stays");
+        assert_eq!(counter.saved_group.lock().unwrap().relay, Some(info), "and nothing saved");
+        let took = ends_within(&run, "the relayed connection is still up");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(run.join().unwrap(), Err("The main Maya closed the connection (the group no longer uses that relay).".into()));
+        wait_until(|| handle.status().relay.is_none());
         handle.stop();
     }
 

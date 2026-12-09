@@ -188,7 +188,9 @@ is the main there again, or when New key has it forget (where "not the
 main" counts too: the key holds no main's rights there). Nothing retries
 it, since the group may still be in use there. A refusal with "not a member" counts as
 forgotten. If New key then fails on this Maya, the relay is no longer
-used here. Join, Stop, New key and Make main run one at a time. Relays
+used here: at once in the running main, whether or not that can be saved,
+and the error says when it could not be saved (a restart then tries the
+relay again, which shows "Login no longer valid"). Join, Stop, New key and Make main run one at a time. Relays
 are compared by account and canonical address (host in lower case, no
 trailing dot, no `:443`), so joining `relay.example.com` again as
 `Relay.example.com:443` is joining again, not a switch.

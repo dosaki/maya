@@ -1375,13 +1375,19 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
             });
         },
         || {
-            // That relay dropped the group already: it is owed no forget.
+            // That relay dropped the group already: it is no longer used in
+            // this run whether or not that can be saved (the save that just
+            // failed may fail again), and it is owed no forget.
             if let Some(s) = &server {
-                let _ = s.set_relay(None);
+                s.leave_relay_for_now();
             }
-            if let Some(info) = &network.relay {
-                let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| !p.same(info)));
-            }
+            let saved = update_config(&app, |c| {
+                c.network.relay = None;
+                if let Some(info) = &network.relay {
+                    c.network.relay_forget_pending.retain(|p| !p.same(info));
+                }
+            });
+            saved.map(|_| ()).inspect_err(|e| log::line("network", format!("could not save that the relay is no longer used: {e}")))
         },
     )?;
     log::line("network", format!("new key {} made; every pairing dropped", k.public_b64()));

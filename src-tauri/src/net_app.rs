@@ -50,20 +50,24 @@ pub fn identity_from(load: impl FnOnce() -> Result<Option<String>, String>, stor
 /// the group: the relay is no longer used here.
 pub const RELAY_DROPPED: &str = "The relay has already dropped the group, so it is no longer used here: once this is fixed, join the relay again.";
 
+/// `RELAY_DROPPED`, when that the relay is no longer used could not be saved either.
+pub const RELAY_DROPPED_UNSAVED: &str = "The relay has already dropped the group, so this Maya has stopped using it for now, but could not save that: after a restart it will try the relay again and show \"Login no longer valid\" until this is fixed and the relay is joined again.";
+
 /// A new key pair for New key: `drop_old` has the relays let the old key
 /// go (`drop_old_key`; `true` when the group's relay dropped the group),
 /// `clear` drops the pairings, then the key is saved with `store`. A failed
 /// `drop_old` changes nothing. A failed `clear` changes nothing either,
 /// unless the relay has dropped the group: then `drop_relay` stops using
-/// it here and the error says so. A failed `store` keeps the old key, and
+/// it here (in this run whatever happens, and saved when it can be) and
+/// the error says so, and says when it could not be saved. A failed `store` keeps the old key, and
 /// `restore` puts the pairings back, the relay left out (`true`) when it
 /// dropped the group: that cannot be undone.
-pub fn new_key_with(drop_old: impl FnOnce() -> Result<bool, String>, clear: impl FnOnce() -> Result<(), String>, store: impl FnOnce(&str) -> Result<(), String>, restore: impl FnOnce(bool), drop_relay: impl FnOnce()) -> Result<Keypair, String> {
+pub fn new_key_with(drop_old: impl FnOnce() -> Result<bool, String>, clear: impl FnOnce() -> Result<(), String>, store: impl FnOnce(&str) -> Result<(), String>, restore: impl FnOnce(bool), drop_relay: impl FnOnce() -> Result<(), String>) -> Result<Keypair, String> {
     let dropped = drop_old()?;
     let told = |e: String| if dropped { format!("{} {RELAY_DROPPED}", e.trim_end()) } else { e };
     if let Err(e) = clear() {
-        if dropped {
-            drop_relay();
+        if dropped && drop_relay().is_err() {
+            return Err(format!("{} {RELAY_DROPPED_UNSAVED}", e.trim_end()));
         }
         return Err(told(e));
     }
@@ -1000,9 +1004,21 @@ mod tests {
     #[test]
     fn a_local_failure_after_the_relay_dropped_the_group_stops_using_the_relay_and_says_so() {
         let dropped = RefCell::new(false);
-        let out = new_key_with(|| Ok(true), || Err("Could not save the settings.".into()), |_| panic!("no key made"), |_| panic!("nothing to put back"), || *dropped.borrow_mut() = true);
+        let out = new_key_with(
+            || Ok(true),
+            || Err("Could not save the settings.".into()),
+            |_| panic!("no key made"),
+            |_| panic!("nothing to put back"),
+            || {
+                *dropped.borrow_mut() = true;
+                Ok(())
+            },
+        );
         assert_eq!(out.unwrap_err(), format!("Could not save the settings. {RELAY_DROPPED}"));
         assert!(*dropped.borrow(), "the relay is no longer used here");
+        // The cleared relay cannot be saved either: it is no longer used for now, and the error says it comes back.
+        let out = new_key_with(|| Ok(true), || Err("Could not save the settings.".into()), |_| panic!("no key made"), |_| panic!("nothing to put back"), || Err("read-only file system".into()));
+        assert_eq!(out.unwrap_err(), format!("Could not save the settings. {RELAY_DROPPED_UNSAVED}"));
         let restored = RefCell::new(None);
         let out = new_key_with(|| Ok(true), || Ok(()), |_| Err("the keyring is locked".into()), |without_relay| *restored.borrow_mut() = Some(without_relay), || panic!("restore leaves it out"));
         assert_eq!(out.unwrap_err(), format!("Could not reach the key store: the keyring is locked {RELAY_DROPPED}"));
