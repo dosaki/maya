@@ -414,10 +414,18 @@ struct Wire {
     /// Until the socket is admitted, the deadline no read may pass, even
     /// while a frame is arriving a byte at a time.
     until: Option<Instant>,
+    /// Once admitted, its slot's kill flag and the relay: a read ends as
+    /// soon as either says so, even mid-frame.
+    revoked: Option<(Arc<AtomicBool>, Arc<Ctx>)>,
 }
 
 impl Read for Wire {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some((kill, ctx)) = &self.revoked {
+            if kill.load(Ordering::SeqCst) || ctx.stopped() {
+                return Err(std::io::ErrorKind::ConnectionAborted.into());
+            }
+        }
         if let Some(until) = self.until {
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -587,7 +595,7 @@ fn serve(ctx: &Arc<Ctx>, stream: TcpStream, pre: PreAuth) {
 fn upgrade(ctx: &Ctx, stream: TcpStream, deadline: Instant) -> Result<Ws, String> {
     stream.set_nonblocking(true).map_err(|e| e.to_string())?;
     let config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
-    let wire = Wire { stream, out: Vec::new(), lock: Arc::new(Mutex::new(())), until: Some(deadline) };
+    let wire = Wire { stream, out: Vec::new(), lock: Arc::new(Mutex::new(())), until: Some(deadline), revoked: None };
     let mut attempt = tungstenite::accept_with_config(wire, Some(config));
     loop {
         match attempt {
@@ -811,6 +819,8 @@ fn hello(ctx: &Arc<Ctx>, mut ws: Ws, account: &str, deadline: Instant, pre: PreA
         Err(reason) => return refuse(&mut ws, &who, reason),
     };
     drop(pre);
+    // A removal, a forget or a stop ends its reads from here on.
+    ws.get_mut().revoked = Some((slot.kill.clone(), ctx.clone()));
     if !say(&mut ws, &RelayMsg::Ok { version }) {
         return;
     }
@@ -1218,7 +1228,7 @@ impl Pair {
 /// go out whole under the socket's write lock.
 fn writer_of(ws: &Ws) -> std::io::Result<Ws> {
     let w = ws.get_ref();
-    let wire = Wire { stream: w.stream.try_clone()?, out: Vec::new(), lock: w.lock.clone(), until: None };
+    let wire = Wire { stream: w.stream.try_clone()?, out: Vec::new(), lock: w.lock.clone(), until: None, revoked: None };
     let config = WebSocketConfig::default().max_message_size(Some(MAX_FRAME + MAX_FRAME / 1024)).max_frame_size(Some(MAX_FRAME + MAX_FRAME / 1024));
     Ok(WebSocket::from_raw_socket(wire, Role::Server, Some(config)))
 }
@@ -2090,6 +2100,36 @@ mod tests {
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
         drop(c);
         let _ = dribble;
+    }
+
+    #[test]
+    fn a_removed_device_dribbling_a_large_frame_is_cut_off_at_once() {
+        let (main, device) = (Keypair::generate(), Keypair::generate());
+        let r = relay_of(&[&main, &device], quick());
+        let mut dev = admitted(r.addr(), &device);
+        // A masked binary frame of 1 MB, then its bytes one at a time, each within the read tick.
+        let mut head = vec![0x82, 0x80 | 127];
+        head.extend_from_slice(&(1u64 << 20).to_be_bytes());
+        head.extend_from_slice(&[1, 2, 3, 4]);
+        dev.get_mut().write_all(&head).unwrap();
+        let mut s = dev.get_mut().try_clone().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..5000 {
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(r.handle.sockets(ACCOUNT), 1);
+        // The device is removed: the sweep marks its slot, and the read in progress ends.
+        let k = keys(&[&device]);
+        let ctx = &r.handle.ctx;
+        assert!(with_store(ctx, |s| s.change(|a| ((), a.merge_removals(ACCOUNT, &copy(&[], &[&k[0]], 3))))).is_ok());
+        let t = Instant::now();
+        wait_until("the removed device's slot is free", || r.handle.sockets(ACCOUNT) == 0);
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     }
 
     #[test]
