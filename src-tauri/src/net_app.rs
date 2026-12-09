@@ -86,20 +86,38 @@ pub fn forgotten(answer: Result<(), String>) -> Result<(), String> {
 
 /// Before New key: every relay that may still let the old key in drops the
 /// group, through `forget` (which reads the old key only when it asks).
-/// Those are the relays still owed a forget (any role), then, on a main,
-/// the group's relay. `told` hears of each that did. The first that cannot
-/// be told stops New key, since the old key must then stay: its error is
-/// what New key shows. `Ok(true)` when the group's relay dropped the group.
+/// Those are the relays still owed a forget (any role), then the relays
+/// that may still hold the key as their main (`relay_main_held`), then, on
+/// a main, the group's relay. `told` hears of each that did. The first
+/// that cannot be told stops New key, since the old key must then stay:
+/// its error is what New key shows. `Ok(true)` when the group's relay
+/// dropped the group.
 pub fn drop_old_key(net: &config::NetworkConfig, forget: impl Fn(&RelayInfo) -> Result<(), String>, mut told: impl FnMut(&RelayInfo)) -> Result<bool, String> {
     let current = net.relay.as_ref().filter(|_| net.role == NetworkRole::Main);
-    for info in net.relay_forget_pending.iter().filter(|p| !current.is_some_and(|c| c.same(p))) {
+    let not_current = |p: &&RelayInfo| !current.is_some_and(|c| c.same(p));
+    for info in net.relay_forget_pending.iter().filter(not_current) {
         forgotten(forget(info)).map_err(|e| format!("Couldn't tell the relay at {}, which this Maya used before, to drop the old key ({}). Try again once it can be reached.", info.address, e.trim_end_matches('.')))?;
+        told(info);
+    }
+    // Asked above already: told once is enough.
+    for info in net.relay_main_held.iter().filter(not_current).filter(|h| !net.relay_forget_pending.iter().any(|p| p.same(h))) {
+        released(forget(info)).map_err(|e| format!("Couldn't tell the relay at {}, where this Maya was the main, to drop the old key ({}). Try again once it can be reached.", info.address, e.trim_end_matches('.')))?;
         told(info);
     }
     let Some(info) = current else { return Ok(false) };
     forgotten(forget(info)).map_err(|e| format!("Couldn't tell the relay to drop the old key ({}). Try again, or stop using the relay first.", e.trim_end_matches('.')))?;
     told(info);
     Ok(true)
+}
+
+/// `forget`'s answer at a relay that may still hold the old key as its
+/// main: done too when another Maya is the main there now, since this key
+/// then holds no main's rights there.
+fn released(answer: Result<(), String>) -> Result<(), String> {
+    match forgotten(answer) {
+        Err(e) if e == maya_core::net::relay_link::NOT_THE_MAIN => Ok(()),
+        other => other,
+    }
 }
 
 /// Asks each relay in `pending` to forget the group through `forget`;
@@ -1035,6 +1053,27 @@ mod tests {
         // The same relay, spelled another way, is owed once.
         owe_forget(&mut pending, &relay_at("A.example.com:443"));
         assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn new_key_after_main_was_turned_off_asks_the_relay_that_held_it_as_main() {
+        use maya_core::net::relay_link::{NOT_IN_RELAY_GROUP, NOT_THE_MAIN};
+        let relay = relay_at("relay.example.com");
+        let main = config::NetworkConfig { role: NetworkRole::Main, relay: Some(relay.clone()), ..Default::default() };
+        let mut off = config::NetworkConfig { role: NetworkRole::Off, ..main.clone() };
+        maya_core::net::group::track_relay_main(&main, &mut off);
+        // The old key is asked to let the relay go.
+        let asked = RefCell::new(Vec::new());
+        let told = RefCell::new(Vec::new());
+        assert_eq!(drop_old_key(&off, |i| Ok(asked.borrow_mut().push(i.clone())), |i| told.borrow_mut().push(i.clone())), Ok(false));
+        assert_eq!((asked.into_inner(), told.into_inner()), (vec![relay.clone()], vec![relay.clone()]));
+        // No group for the key, or another Maya is the main there: this key holds no main's rights.
+        for answer in [NOT_IN_RELAY_GROUP, NOT_THE_MAIN] {
+            assert_eq!(drop_old_key(&off, |_| Err(answer.into()), |_| {}), Ok(false), "{answer}");
+        }
+        // Unreachable: New key stops, and the key stays.
+        let e = new_key_with(|| drop_old_key(&off, |_| Err("Can't reach relay.example.com".into()), |_| panic!("not told")), || panic!("nothing cleared"), |_| panic!("no key stored"), |_| panic!("nothing to restore"), || panic!("no relay dropped")).unwrap_err();
+        assert_eq!(e, "Couldn't tell the relay at relay.example.com, where this Maya was the main, to drop the old key (Can't reach relay.example.com). Try again once it can be reached.");
     }
 
     #[test]

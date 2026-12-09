@@ -119,6 +119,34 @@ pub fn adopt(n: &mut NetworkConfig, my_key: &str, copy: &GroupCopy) {
     stop_owing_used(n);
 }
 
+/// Keeps `relay_main_held` in step with a change from `before` to `after`.
+/// A main that stops being one while its group keeps the relay (Main
+/// turned off, Make main, joining another main) owes that relay a release:
+/// the relay may still hold this key as its main. A reset that clears the
+/// relay (New key) owes none: it asked the relay itself. While this Maya
+/// is the main on a relay, it owes that relay none: New key asks it as the
+/// group's relay.
+pub fn track_relay_main(before: &NetworkConfig, after: &mut NetworkConfig) {
+    if before.role == NetworkRole::Main && after.role != NetworkRole::Main {
+        if let Some(r) = before.relay.as_ref().filter(|r| after.relay.as_ref().is_some_and(|a| a.same(r))) {
+            if !after.relay_main_held.iter().any(|h| h.same(r)) {
+                after.relay_main_held.push(r.clone());
+            }
+        }
+    }
+    main_on_relay(after);
+}
+
+/// A main owes the group's relay no release: drops it from `relay_main_held`.
+pub fn main_on_relay(n: &mut NetworkConfig) {
+    if n.role != NetworkRole::Main {
+        return;
+    }
+    if let Some(used) = &n.relay {
+        n.relay_main_held.retain(|h| !h.same(used));
+    }
+}
+
 /// Drops from the forgets owed the relay the group uses, however spelled.
 pub fn stop_owing_used(n: &mut NetworkConfig) {
     if let Some(used) = &n.relay {
@@ -196,6 +224,7 @@ pub fn start_afresh(n: &mut NetworkConfig) {
     n.pair_again = false;
     n.relay = None;
     n.relay_forget_pending.clear();
+    n.relay_main_held.clear();
     n.end_redirect();
 }
 
@@ -302,6 +331,37 @@ mod tests {
         n.relay_forget_pending.push(info());
         assert!(adopt_from_main(&mut n, "me", "M", &copy));
         assert_eq!(n.relay_forget_pending, vec![other]);
+    }
+
+    #[test]
+    fn a_main_that_stops_being_one_owes_its_relay_a_release_until_it_is_the_main_there_again() {
+        let main = NetworkConfig { role: NetworkRole::Main, relay: Some(info()), ..Default::default() };
+        // Main turned off by hand, or a Make main: the relay may still hold this key as its main.
+        for role in [NetworkRole::Off, NetworkRole::Assistant] {
+            let mut after = NetworkConfig { role, ..main.clone() };
+            track_relay_main(&main, &mut after);
+            assert_eq!(after.relay_main_held, vec![info()], "{role:?}");
+            // Once, however often it is saved.
+            let again = after.clone();
+            track_relay_main(&again, &mut after);
+            assert_eq!(after.relay_main_held, vec![info()]);
+        }
+        // New key starts afresh: it has asked that relay already.
+        let mut fresh = main.clone();
+        start_afresh(&mut fresh);
+        track_relay_main(&main, &mut fresh);
+        assert!(fresh.relay_main_held.is_empty());
+        // The main on that relay again: New key asks it as the group's relay.
+        let off = NetworkConfig { role: NetworkRole::Off, relay_main_held: vec![RelayInfo { address: info().address.to_uppercase(), account: info().account }], ..main.clone() };
+        let mut on = NetworkConfig { role: NetworkRole::Main, ..off.clone() };
+        track_relay_main(&off, &mut on);
+        assert!(on.relay_main_held.is_empty());
+        // A Maya that was no main owes nothing.
+        let mut still = off.clone();
+        still.relay_main_held.clear();
+        let mut after = NetworkConfig { role: NetworkRole::Assistant, ..still.clone() };
+        track_relay_main(&still, &mut after);
+        assert!(after.relay_main_held.is_empty());
     }
 
     #[test]
@@ -520,6 +580,7 @@ mod tests {
         n.name = "desk".into();
         n.relay = Some(crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() });
         n.relay_forget_pending = vec![crate::net::relay_proto::RelayInfo { address: "old:1".into(), account: "a".into() }];
+        n.relay_main_held = vec![crate::net::relay_proto::RelayInfo { address: "older:1".into(), account: "a".into() }];
         start_afresh(&mut n);
         assert_eq!(n, NetworkConfig { name: "desk".into(), ..Default::default() }, "only the name stays");
     }

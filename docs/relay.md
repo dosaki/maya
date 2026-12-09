@@ -204,7 +204,10 @@ as the main.
   stays as it was: try again, or stop using the relay first. Then join the
   relay again with the new key. If New key fails on this Maya after the
   relay dropped the group, Maya stops using the relay and says so: join it
-  again once the problem is fixed.
+  again once the problem is fixed. A Maya that was the relay's main and
+  stopped (Main turned off, or Make main before the relay heard of it)
+  also tells that relay to drop its old key first, and New key waits until
+  that relay can be told.
 - **Stop using the relay** ends the connections that came through it at
   once, even when the relay cannot be told. Joining another relay asks the
   old one to forget the group too. A relay that cannot be told is asked

@@ -172,8 +172,15 @@ only once the relay is told. Until then it is asked again when the main
 starts and at each relay action, but never while the group uses that
 relay again: taking a group on it (from the main, or by Make main) drops
 the debt in the same save. **New key** sends `forget` with the old key to
-each of those relays and then, on a main, to the group's relay; when one
-cannot be told, the key stays. A refusal with "not a member" counts as
+each of those relays, then to each relay in `network.relay_main_held`,
+then, on a main, to the group's relay; when one cannot be told, the key
+stays. A main that stops being one while its group keeps a relay (Main
+turned off, Make main, joining another main) puts that relay in
+`relay_main_held` in the same save: the relay may still hold its key as
+the main. It comes out when the relay takes the hand-over, when this Maya
+is the main there again, or when New key has it forget (where "not the
+main" counts too: the key holds no main's rights there). Nothing retries
+it, since the group may still be in use there. A refusal with "not a member" counts as
 forgotten. If New key then fails on this Maya, the relay is no longer
 used here. Join, Stop, New key and Make main run one at a time. Relays
 are compared by account and canonical address (host in lower case, no

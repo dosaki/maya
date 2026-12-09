@@ -27,6 +27,7 @@ pub fn as_main(c: &mut Config, group: GroupCopy) {
     n.group_version = group.version;
     n.relay = group.relay;
     super::group::stop_owing_used(n);
+    super::group::main_on_relay(n);
     n.main_host.clear();
     n.main_port = 0;
     n.main_key.clear();
@@ -82,8 +83,10 @@ mod tests {
         let relay = crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() };
         let other = crate::net::relay_proto::RelayInfo { address: "other:1".into(), account: "a".into() };
         c.network.relay_forget_pending = vec![crate::net::relay_proto::RelayInfo { address: "R:1".into(), account: "a".into() }, other.clone()];
+        c.network.relay_main_held = vec![relay.clone(), other.clone()];
         as_main(&mut c, GroupCopy { relay: Some(relay), ..Default::default() });
-        assert_eq!(c.network.relay_forget_pending, vec![other]);
+        assert_eq!(c.network.relay_forget_pending, vec![other.clone()]);
+        assert_eq!(c.network.relay_main_held, vec![other], "the main there again: New key asks it as the group's relay");
     }
 
     #[test]

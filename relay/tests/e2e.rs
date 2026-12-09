@@ -229,6 +229,7 @@ fn make_main_hands_the_relay_to_the_new_main() {
     wait_until("the laptop is connected and can lead", || first.handle.status().assistants.iter().any(|x| x.id == "id-mini" && x.connected && x.can_lead));
     first.handle.promote("id-mini").unwrap();
     wait_until("the relay knows the new main", || r.stored().main(ACCOUNT) == Some(b.public_b64().as_str()));
+    wait_until("the old main hears that the relay took the hand-over", || first.notes.handed_over.lock().unwrap().contains(&r.info));
     wait_until("the new main is reachable through the relay", || r.reachable(&b.public_b64()));
     wait_until("the old main's control socket is gone", || !r.reachable(&a.public_b64()));
     // The app stops the old main's server once it is an assistant.

@@ -126,6 +126,9 @@ pub trait Notify: Send + Sync {
     }
     /// The link to the group's relay changed (`NetworkStatus::relay` too).
     fn relay_status(&self, _status: RelayStatus) {}
+    /// The relay at `info` took this main's hand-over (Make main): it holds
+    /// another key as its main now, so it owes this Maya's key no release.
+    fn relay_handed_over(&self, _info: &RelayInfo) {}
 }
 
 struct Conn {
@@ -2597,9 +2600,12 @@ impl ServerHandle {
     /// retries with its backoff; if it never lands, the new main says so and
     /// joining the relay again from it fixes it.
     fn hand_over_relay(&self, info: RelayInfo, version: u64, new_main: &str, label: &str) {
-        let (me, new_main, label) = (self.ctx.identity.clone(), new_main.to_string(), label.to_string());
+        let (me, new_main, label, notify) = (self.ctx.identity.clone(), new_main.to_string(), label.to_string(), self.ctx.notify.clone());
         let spawned = std::thread::Builder::new().name("relay-hand-over".into()).spawn(move || match relay_link::hand_over(&info, &me, version, &new_main) {
-            Ok(()) => log::line("network", format!("relay {}: {label} is the main there now", info.address)),
+            Ok(()) => {
+                log::line("network", format!("relay {}: {label} is the main there now", info.address));
+                notify.relay_handed_over(&info);
+            }
             Err(e) => log::line("network", format!("relay {}: could not hand the main role to {label}: {e}", info.address)),
         });
         if let Err(e) = spawned {

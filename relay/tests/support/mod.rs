@@ -227,6 +227,8 @@ pub fn main_config(name: &str, members: Vec<PairedAssistant>, version: u64, rela
 pub struct MainNotes {
     pub relay: Mutex<Vec<RelayStatus>>,
     pub saved: Mutex<Option<GroupCopy>>,
+    /// The relays that took this main's hand-over (Make main).
+    pub handed_over: Mutex<Vec<RelayInfo>>,
 }
 
 impl MainNotes {
@@ -249,6 +251,9 @@ impl Notify for MainNotes {
     }
     fn relay_status(&self, status: RelayStatus) {
         self.relay.lock().unwrap().push(status);
+    }
+    fn relay_handed_over(&self, info: &RelayInfo) {
+        self.handed_over.lock().unwrap().push(info.clone());
     }
 }
 

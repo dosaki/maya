@@ -73,6 +73,12 @@ pub struct NetworkConfig {
     /// the main starts and at the next relay action, and New key asks them
     /// all first: they may still let this Maya's key in.
     pub relay_forget_pending: Vec<crate::net::relay_proto::RelayInfo>,
+    /// Relays that may still hold this Maya's key as their main: it stopped
+    /// being the main (Main turned off, or Make main before the relay heard
+    /// of the hand-over) while the group used them. New key asks each to
+    /// forget with the old key first. Unlike `relay_forget_pending` nothing
+    /// retries them: the group may still be in use there.
+    pub relay_main_held: Vec<crate::net::relay_proto::RelayInfo>,
     /// A protocol 1 assistant's token: read only to tell a pairing that
     /// was dropped from a host typed but never paired; never written.
     #[serde(default, rename = "token", skip_serializing)]

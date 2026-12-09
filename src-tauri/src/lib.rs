@@ -226,6 +226,17 @@ impl TauriNetNotify {
 }
 
 impl TauriNetNotify {
+    /// The relay took the hand-over of Make main: it no longer holds this
+    /// Maya's key as its main. Waits for the Make main that started it
+    /// (`relay_ops`), which saved the release it owed first.
+    fn handed_over(&self, info: &net::relay_proto::RelayInfo) {
+        let state = self.app.state::<AppState>();
+        let _turn = relay_turn(&state);
+        if let Err(e) = update_config(&self.app, |c| c.network.relay_main_held.retain(|h| !h.same(info))) {
+            log::line("network", format!("could not save that the relay at {} took the hand-over: {e}", info.address));
+        }
+    }
+
     /// Saves the group the server holds: its members, tombstones and version.
     fn save_group(&self, group: &net::group::GroupCopy, end_pair_again: bool) -> Result<(), String> {
         let state = self.app.state::<AppState>();
@@ -255,6 +266,7 @@ fn put_group(n: &mut config::NetworkConfig, group: &net::group::GroupCopy, end_p
         n.relay_forget_pending.retain(|p| !p.same(used));
     }
     n.relay = group.relay.clone();
+    net::group::main_on_relay(n);
 }
 
 /// After asking `info` to forget the group: the debt goes once it did, or
@@ -335,6 +347,9 @@ impl Notify for TauriNetNotify {
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
         // Asked once, when the server starts.
         Some(std::sync::Arc::new(crate::native::live_terms::NativeTerms::new(self.app.clone())))
+    }
+    fn relay_handed_over(&self, info: &net::relay_proto::RelayInfo) {
+        self.handed_over(info);
     }
 }
 
@@ -1312,7 +1327,10 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
                 |info| net::relay_link::forget(info, &*net_app::identity_of(&state)?, version),
                 |told| {
                     let told = told.clone();
-                    let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| !p.same(&told)));
+                    let _ = update_config(&app, |c| {
+                        c.network.relay_forget_pending.retain(|p| !p.same(&told));
+                        c.network.relay_main_held.retain(|p| !p.same(&told));
+                    });
                 },
             )
         },
@@ -2191,6 +2209,7 @@ fn keep_backend_owned(before: &Config, config: &mut Config) {
     config.network.group_version = before.network.group_version;
     config.network.relay = before.network.relay.clone();
     config.network.relay_forget_pending = before.network.relay_forget_pending.clone();
+    config.network.relay_main_held = before.network.relay_main_held.clone();
     config.network.redirect_port = before.network.redirect_port;
     // Mute belongs to the top-bar button, which may have saved it after
     // the page fetched this config.
@@ -2229,6 +2248,7 @@ fn set_config(app: AppHandle, state: TauriState<AppState>, config: Config) -> Re
         let before = store.config.clone();
         keep_backend_owned(&before, &mut config);
         net::settle_role_change(&before.network, &mut config.network);
+        net::group::track_relay_main(&before.network, &mut config.network);
         config::save(&store.config_path(), &config)?;
         store.config = config.clone();
         before
@@ -2259,6 +2279,9 @@ pub(crate) fn update_config(app: &AppHandle, f: impl FnOnce(&mut Config)) -> Res
         let before = store.config.clone();
         let mut after = before.clone();
         f(&mut after);
+        // A main that stops being one (Make main, joining another main)
+        // owes its relay a release in this same save.
+        net::group::track_relay_main(&before.network, &mut after.network);
         config::save(&store.config_path(), &after)?;
         store.config = after.clone();
         (before, after)
@@ -2786,9 +2809,11 @@ mod route_tests {
         // A page that fetched its config before the join holds no relay.
         let mut config = Config::default();
         before.network.relay_forget_pending = vec![net::relay_proto::RelayInfo { address: "old.example.com".into(), account: "team".into() }];
+        before.network.relay_main_held = vec![net::relay_proto::RelayInfo { address: "older.example.com".into(), account: "team".into() }];
         keep_backend_owned(&before, &mut config);
         assert_eq!(config.network.relay, before.network.relay);
         assert_eq!(config.network.relay_forget_pending, before.network.relay_forget_pending, "the forgets still owed stay too");
+        assert_eq!(config.network.relay_main_held, before.network.relay_main_held, "and the relays that may hold this key as main");
         // Nor may a page set one: only a join does.
         let mut config = Config::default();
         config.network.relay = Some(net::relay_proto::RelayInfo { address: "elsewhere.example.com".into(), account: "x".into() });
