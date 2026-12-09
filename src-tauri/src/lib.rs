@@ -231,15 +231,37 @@ impl TauriNetNotify {
         let state = self.app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
         let path = store.config_path();
-        save_network(&path, &mut store.config, |n| {
-            if end_pair_again {
-                n.pair_again = false;
-            }
-            n.assistants = group.members.clone();
-            n.removed = group.removed.clone();
-            n.group_version = group.version;
-            n.relay = group.relay.clone();
-        })
+        save_network(&path, &mut store.config, |n| put_group(n, group, end_pair_again))
+    }
+}
+
+/// Puts the group the server holds into `n`: its members, tombstones,
+/// version and relay. When the relay changes, the relay the group leaves
+/// is owed a forget in this same save, before any call to it, so no exit
+/// or failure can lose that; the relay the group now uses is owed none.
+fn put_group(n: &mut config::NetworkConfig, group: &net::group::GroupCopy, end_pair_again: bool) {
+    if end_pair_again {
+        n.pair_again = false;
+    }
+    n.assistants = group.members.clone();
+    n.removed = group.removed.clone();
+    n.group_version = group.version;
+    if n.relay != group.relay {
+        if let Some(left) = &n.relay {
+            net_app::owe_forget(&mut n.relay_forget_pending, left);
+        }
+        if let Some(used) = &group.relay {
+            n.relay_forget_pending.retain(|p| p != used);
+        }
+    }
+    n.relay = group.relay.clone();
+}
+
+/// After asking `info` to forget the group: the debt goes once it did, or
+/// found no group for the key; a failure leaves it.
+fn settle_forget(pending: &mut Vec<net::relay_proto::RelayInfo>, info: &net::relay_proto::RelayInfo, answer: Result<(), String>) {
+    if net_app::forgotten(answer).is_ok() {
+        pending.retain(|p| p != info);
     }
 }
 
@@ -1147,16 +1169,12 @@ fn network_relay_join(app: AppHandle, state: TauriState<AppState>, address: Stri
     if let Err(e) = server.set_relay(Some(info.clone())) {
         return Err(unsaved_join(e, rejoin, || net::relay_link::forget(&info, &me, group.version)));
     }
-    // The group uses this relay again: it is owed no forget. The relay it
-    // left, if another, is asked to forget the group, now or later.
-    let left = group.relay.clone().filter(|old| *old != info);
-    let failed = left.filter(|old| net_app::forgotten(net::relay_link::forget(old, &me, group.version)).is_err());
-    let _ = update_config(&app, |c| {
-        c.network.relay_forget_pending.retain(|p| *p != info);
-        if let Some(old) = &failed {
-            net_app::owe_forget(&mut c.network.relay_forget_pending, old);
-        }
-    });
+    // The save above owes the relay the group left, if another, a forget
+    // (`put_group`); it is asked now, and the debt goes once it is done.
+    if let Some(old) = group.relay.clone().filter(|old| *old != info) {
+        let answer = net::relay_link::forget(&old, &me, group.version);
+        let _ = update_config(&app, |c| settle_forget(&mut c.network.relay_forget_pending, &old, answer));
+    }
     // Joining again (the same relay, so nothing above changed): the relay
     // takes this Maya as the main now, so try it at once, not after the backoff.
     server.retry_relay();
@@ -1221,16 +1239,16 @@ fn network_relay_forget(app: AppHandle, state: TauriState<AppState>) -> Result<N
     let version = server.wire_group().version;
     // This Maya lets go first: a relay told to forget while the Maya kept it
     // would leave the Maya retrying a group the relay no longer holds.
+    // The same save owes the relay a forget (`put_group`): until it is
+    // done it is asked again when the main starts, at the next relay
+    // action and by New key, which it stops.
     server.set_relay(None)?;
     retry_owed_forgets(&app, Some(&info));
-    match net_app::forgotten(net::relay_link::forget(&info, &me, version)) {
+    let answer = net_app::forgotten(net::relay_link::forget(&info, &me, version));
+    let _ = update_config(&app, |c| settle_forget(&mut c.network.relay_forget_pending, &info, answer.clone()));
+    match answer {
         Ok(()) => Ok(network_status_of(&state)),
-        Err(e) => {
-            // Owed: asked again when the main starts, at the next relay
-            // action and by New key, which it stops until it is told.
-            let _ = update_config(&app, |c| net_app::owe_forget(&mut c.network.relay_forget_pending, &info));
-            Err(format!("The relay was not told to forget the group ({e}); it is no longer used here, and Maya will ask it again."))
-        }
+        Err(e) => Err(format!("The relay was not told to forget the group ({e}); it is no longer used here, and Maya will ask it again.")),
     }
 }
 
@@ -1318,8 +1336,12 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
             });
         },
         || {
+            // That relay dropped the group already: it is owed no forget.
             if let Some(s) = &server {
                 let _ = s.set_relay(None);
+            }
+            if let Some(info) = &network.relay {
+                let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| p != info));
             }
         },
     )?;
@@ -2701,6 +2723,31 @@ mod route_tests {
         keep_backend_owned(&before, &mut config);
         assert_eq!(config.last_shown_version.as_deref(), Some("0.50.0"));
         assert_eq!(config.network.group_version, 7);
+    }
+
+    #[test]
+    fn the_save_that_changes_the_relay_records_the_forget_owed_to_the_old_one() {
+        let relay = |a: &str| net::relay_proto::RelayInfo { address: a.into(), account: "team".into() };
+        let group = |r: Option<net::relay_proto::RelayInfo>| net::group::GroupCopy { version: 3, members: vec![], removed: vec![], relay: r };
+        let mut n = config::NetworkConfig { relay: Some(relay("a")), ..Default::default() };
+        // A switch: before any call to either relay, the one left is owed a forget.
+        put_group(&mut n, &group(Some(relay("b"))), false);
+        assert_eq!((n.relay.clone(), n.relay_forget_pending.clone()), (Some(relay("b")), vec![relay("a")]));
+        // Stop using the relay: the same.
+        put_group(&mut n, &group(None), false);
+        assert_eq!((n.relay.clone(), n.relay_forget_pending.clone()), (None, vec![relay("a"), relay("b")]));
+        // Joining a relay again: it is owed nothing any more.
+        put_group(&mut n, &group(Some(relay("a"))), false);
+        assert_eq!((n.relay.clone(), n.relay_forget_pending.clone()), (Some(relay("a")), vec![relay("b")]));
+        // A save that keeps the relay changes nothing.
+        put_group(&mut n, &group(Some(relay("a"))), false);
+        assert_eq!(n.relay_forget_pending, vec![relay("b")]);
+        // A forget that fails leaves the debt; one that is done (or finds no group) clears it.
+        let mut pending = n.relay_forget_pending.clone();
+        settle_forget(&mut pending, &relay("b"), Err("Can't reach b".into()));
+        assert_eq!(pending, vec![relay("b")]);
+        settle_forget(&mut pending, &relay("b"), Err(net::relay_link::NOT_IN_RELAY_GROUP.into()));
+        assert!(pending.is_empty());
     }
 
     #[test]

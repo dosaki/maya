@@ -166,9 +166,10 @@ password stay) and clears `relay`, which reaches every device. The main
 ends the connections that came through the relay itself, whether or not
 the relay was told, and refuses a relayed socket still in its handshake
 (each carries the relay generation it came under). Joining another relay
-sends `forget` to the old one. A relay that cannot be told goes into
-`network.relay_forget_pending` and is asked again when the main starts
-and at each relay action. **New key** sends `forget` with the old key to
+sends `forget` to the old one. The save that leaves a relay also puts it
+in `network.relay_forget_pending`, before any call to it; it comes out
+only once the relay is told. Until then it is asked again when the main
+starts and at each relay action. **New key** sends `forget` with the old key to
 each of those relays and then, on a main, to the group's relay; when one
 cannot be told, the key stays. A refusal with "not a member" counts as
 forgotten. If New key then fails on this Maya, the relay is no longer
