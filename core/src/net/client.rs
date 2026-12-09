@@ -17,6 +17,8 @@
 //! `store` one at a time, never one while holding the other.
 
 use super::group::{self, GroupCopy};
+use super::relay_link;
+use super::{tcp_of, Stream};
 use super::identity::{decode_key, encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
 use super::protocol::{decode_down, encode, Attachment, CommandKind, Down, Request, Up, CAP_PICK_TERMINAL, DEFAULT_PORT, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
@@ -35,6 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use snow::TransportState;
 use tungstenite::handshake::HandshakeError;
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::WebSocket;
@@ -44,6 +47,8 @@ const TICK: Duration = Duration::from_millis(100);
 /// A main silent this long is gone (it answers every ping), and the
 /// handshake, pairing included, must finish within it.
 const SILENCE: Duration = Duration::from_secs(15);
+/// What the relay path gets: the relay waits up to 10 s for the main to answer.
+const RELAY_WAIT: Duration = Duration::from_secs(20);
 const PING_EVERY: Duration = Duration::from_secs(10);
 /// Boards go out at most once a second.
 const BOARD_GAP: Duration = Duration::from_secs(1);
@@ -51,6 +56,8 @@ const BOARD_GAP: Duration = Duration::from_secs(1);
 /// 30 s) stays fresh.
 const BOARD_REFRESH: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// The same, when a relay waits behind it: a LAN that does not answer should not hold the relay back.
+const CONNECT_TIMEOUT_WITH_RELAY: Duration = Duration::from_secs(3);
 /// How long looking up the main's name may take.
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connection that lasted this long starts the backoff over.
@@ -125,6 +132,8 @@ pub trait Executor: Send + Sync {
 pub trait ClientNotify: Send + Sync {
     /// The main's public key, learned at pairing (pairing only).
     fn paired(&self, main_key: &str);
+    /// How the connection about to be `connected` got through: `true` over the relay, `false` on the LAN.
+    fn via_relay(&self, _yes: bool) {}
     fn connected(&self, main_name: &str);
     fn disconnected(&self, error: &str);
     fn removed(&self);
@@ -468,8 +477,8 @@ fn fail_message(f: &Fail, pairing: bool) -> String {
     }
 }
 
-type Ws = WebSocket<TcpStream>;
-type Chan = Channel<TcpStream>;
+type Ws = WebSocket<Stream>;
+type Chan = Channel<Stream>;
 
 fn stopped(stop: &AtomicBool) -> bool {
     stop.load(Ordering::SeqCst)
@@ -483,17 +492,17 @@ fn port_of(config: &NetworkConfig) -> u16 {
     }
 }
 
-/// Looks `host` up, giving up after `DNS_TIMEOUT`.
-fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+/// Looks `host` up, giving up after `timeout`.
+fn resolve(host: &str, port: u16, timeout: Duration) -> Result<Vec<SocketAddr>, String> {
     let name = host.to_string();
-    resolve_with(host, DNS_TIMEOUT, move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()))
+    resolve_with(host, timeout, move || (name.as_str(), port).to_socket_addrs().map(|a| a.collect()))
 }
 
 /// Runs `lookup` on a helper thread and waits at most `timeout` for it: the
 /// system resolver has no deadline of its own, and a stuck lookup would
 /// otherwise hold the connection thread, and a stop, as long as it likes.
 /// A lookup that times out finishes on its own and is ignored.
-fn resolve_with(host: &str, timeout: Duration, lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static) -> Result<Vec<SocketAddr>, String> {
+pub(super) fn resolve_with(host: &str, timeout: Duration, lookup: impl FnOnce() -> std::io::Result<Vec<SocketAddr>> + Send + 'static) -> Result<Vec<SocketAddr>, String> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("net-dns".into())
@@ -508,21 +517,96 @@ fn resolve_with(host: &str, timeout: Duration, lookup: impl FnOnce() -> std::io:
     }
 }
 
+/// How long the LAN gets before the relay is tried: all of its addresses
+/// together when a relay is set, else each address.
+fn lan_timeout(config: &NetworkConfig) -> Duration {
+    if config.relay.is_some() { CONNECT_TIMEOUT_WITH_RELAY } else { CONNECT_TIMEOUT }
+}
+
+/// How long the next LAN address may take: what is left of `whole` when
+/// the attempt has one (`None` once it is spent), else `each`.
+fn address_wait(whole: Option<Instant>, each: Duration, now: Instant) -> Option<Duration> {
+    match whole {
+        Some(until) => Some(until.saturating_duration_since(now)).filter(|d| !d.is_zero()),
+        None => Some(each),
+    }
+}
+
+/// A socket to the main, and how it was reached.
+struct Opened {
+    ws: Ws,
+    /// It goes through the relay.
+    via_relay: bool,
+    /// The handshake, when it was done already: on the LAN with a relay to
+    /// fall back on, the main proves its key before the LAN is kept.
+    noise: Option<TransportState>,
+}
+
+/// The socket to the main: the LAN first, then (when a relay is set, a main
+/// is pinned and this is no pairing) the relay. With the relay to fall back
+/// on, whatever answers at the main's address must also prove it holds the
+/// pinned key within the LAN's time: another device at that address (on
+/// another network) sends this Maya to the relay, not to a refusal on every
+/// retry. When both fail the error is the relay's; with no relay tried,
+/// the LAN's.
+fn connect(config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant, pairing: bool) -> Result<Opened, String> {
+    let relay = config.relay.as_ref().filter(|_| !pairing && !config.main_key.trim().is_empty());
+    let Some(info) = relay else {
+        return connect_lan(config, stop, deadline, false).map(|ws| Opened { ws, via_relay: false, noise: None });
+    };
+    // The whole LAN attempt (lookup, addresses, upgrade, handshake) gets `lan_timeout`.
+    let lan_deadline = deadline.min(Instant::now() + lan_timeout(config));
+    match connect_lan(config, stop, lan_deadline, true).and_then(|ws| prove_main(ws, config, identity, stop, lan_deadline)) {
+        Ok((ws, noise)) => return Ok(Opened { ws, via_relay: false, noise: Some(noise) }),
+        Err(e) if stopped(stop) => return Err(e),
+        Err(e) => log::line("network", format!("{e} Trying the relay.")),
+    }
+    let main = config.assistants.iter().find(|a| a.key == config.main_key).map(|a| display_name(&a.name, &a.hostname)).unwrap_or_else(|| relay_link::THE_MAIN.to_string());
+    let until = Instant::now() + RELAY_WAIT;
+    match relay_link::connect_to(info, identity, &config.main_key, config.group_version, until, stop) {
+        Ok(ws) => Ok(Opened { ws, via_relay: true, noise: None }),
+        Err(e) => Err(relay_link::name_the_main(e, &main)),
+    }
+}
+
+/// The handshake on `ws` by `deadline`: the main proves it holds the pinned
+/// key. Else the socket is closed, without waiting for whatever answered
+/// to agree, and the error is what the person would read. The deadline and
+/// `stop` hold even while a frame is still arriving, the close included.
+fn prove_main(mut ws: Ws, config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant) -> Result<(Ws, TransportState), String> {
+    let key = decode_key(&config.main_key).map_err(|_| NOT_PAIRED.to_string())?;
+    let tcp = super::tcp_clone(&ws);
+    let proved = super::guarded(tcp, Some(deadline), stop, || match secure::connect(&mut ws, identity, &key, deadline, &|| stopped(stop)) {
+        Ok(noise) => Ok(noise),
+        Err(f) => {
+            let _ = ws.close(None);
+            let _ = ws.flush();
+            Err(fail_message(&f, false))
+        }
+    });
+    proved.map(|noise| (ws, noise))
+}
+
 /// Opens the TCP connection and the WebSocket handshake, by `deadline`.
-fn connect(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant) -> Result<Ws, String> {
+/// `whole`: `deadline` bounds the lookup and every address too, else they
+/// get their own timeouts.
+fn connect_lan(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant, whole: bool) -> Result<Ws, String> {
     let host = config.main_host.trim();
     if host.is_empty() {
         return Err("Type the main Maya's host first.".into());
     }
     let port = port_of(config);
-    let addrs = resolve(host, port)?;
+    let lookup = if whole { DNS_TIMEOUT.min(deadline.saturating_duration_since(Instant::now())) } else { DNS_TIMEOUT };
+    let addrs = resolve(host, port, lookup)?;
     let mut stream = None;
     let mut last = String::from("no address");
+    let whole = whole.then_some(deadline);
     for a in addrs {
         if stopped(stop) {
             return Err("stopped".into());
         }
-        match TcpStream::connect_timeout(&a, CONNECT_TIMEOUT) {
+        let Some(wait) = address_wait(whole, lan_timeout(config), Instant::now()) else { break };
+        match TcpStream::connect_timeout(&a, wait) {
             Ok(s) => {
                 stream = Some(s);
                 break;
@@ -541,11 +625,13 @@ fn connect(config: &NetworkConfig, stop: &AtomicBool, deadline: Instant) -> Resu
     let url = if host.contains(':') && !host.starts_with('[') { format!("ws://[{host}]:{port}/") } else { format!("ws://{host}:{port}/") };
     // Small until `welcome`, so whatever answers cannot make this Maya buffer more.
     let ws_config = WebSocketConfig::default().max_message_size(Some(PRE_AUTH_FRAME)).max_frame_size(Some(PRE_AUTH_FRAME));
-    let mut attempt = tungstenite::client::client_with_config(url, stream, Some(ws_config));
+    let mut attempt = tungstenite::client::client_with_config(url, Stream::Plain(stream), Some(ws_config));
     loop {
         match attempt {
             Ok((ws, _)) => {
-                ws.get_ref().set_nonblocking(false).map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                if let Some(t) = tcp_of(ws.get_ref()) {
+                    t.set_nonblocking(false).map_err(|e| format!("Could not reach {host}:{port}: {e}"))?;
+                }
                 return Ok(ws);
             }
             Err(HandshakeError::Interrupted(mid)) => {
@@ -608,7 +694,27 @@ fn finish(ws: &mut Ws) {
 /// (`Err`) or `stop` is set (`Ok`). The notifier hears of every failure
 /// except one after a stop.
 pub fn run_once(config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Executor>, notify: Arc<dyn ClientNotify>, stop: &AtomicBool, code: Option<&str>) -> Result<(), String> {
-    match connection(config, identity, &exec, &notify, stop, code) {
+    let out = connection(config, identity, &exec, &notify, stop, code);
+    ended(out, &*notify, stop)
+}
+
+/// `run_once` over `ws`, a WebSocket already open to the main (through the
+/// relay): connects with the pinned main key, never pairs.
+pub fn run_once_over(ws: Ws, config: &NetworkConfig, identity: &Keypair, exec: Arc<dyn Executor>, notify: Arc<dyn ClientNotify>, stop: &AtomicBool) -> Result<(), String> {
+    let out = match decode_key(&config.main_key) {
+        Ok(k) => {
+            // A stop ends it even while the relay keeps a read busy.
+            let tcp = super::tcp_clone(&ws);
+            super::guarded(tcp, None, stop, || over(ws, true, None, config, identity, &exec, &notify, stop, None, Some(k), Instant::now() + SILENCE))
+        }
+        Err(_) => Err(NOT_PAIRED.to_string()),
+    };
+    ended(out, &*notify, stop)
+}
+
+/// How a connection ended, told to the notifier: every failure but one after a stop.
+fn ended(out: Result<(), String>, notify: &dyn ClientNotify, stop: &AtomicBool) -> Result<(), String> {
+    match out {
         Ok(()) => Ok(()),
         Err(_) if stopped(stop) => Ok(()),
         Err(e) => {
@@ -627,13 +733,25 @@ fn connection(config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executo
         Some(_) => None,
         None => Some(decode_key(&config.main_key).map_err(|_| NOT_PAIRED.to_string())?),
     };
+    let opened = connect(config, identity, stop, Instant::now() + SILENCE, code.is_some())?;
+    // The handshake gets its own time, whatever the LAN attempt used up.
     let deadline = Instant::now() + SILENCE;
-    let mut ws = connect(config, stop, deadline)?;
+    // Through the relay, a stop ends it even while the relay keeps a read busy.
+    let tcp = if opened.via_relay { super::tcp_clone(&opened.ws) } else { None };
+    super::guarded(tcp, None, stop, || over(opened.ws, opened.via_relay, opened.noise, config, identity, exec, notify, stop, code, main_key, deadline))
+}
+
+/// One connection over `ws`, open to the main: the handshake by `deadline`
+/// (pairing with `code`, else connecting with `main_key`) unless `proven`
+/// holds it done already, then `hello`, boards and commands until it drops.
+#[allow(clippy::too_many_arguments)]
+fn over(mut ws: Ws, via_relay: bool, proven: Option<TransportState>, config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, stop: &AtomicBool, code: Option<&str>, main_key: Option<[u8; 32]>, deadline: Instant) -> Result<(), String> {
     let quit = || stopped(stop);
-    let shook = match (code, main_key) {
-        (Some(code), _) => secure::pair(&mut ws, identity, code, deadline, &quit).map(|(t, k)| (t, Some(k))),
-        (None, Some(k)) => secure::connect(&mut ws, identity, &k, deadline, &quit).map(|t| (t, None)),
-        (None, None) => unreachable!("a main key or a code"),
+    let shook = match (proven, code, main_key) {
+        (Some(noise), None, _) => Ok((noise, None)),
+        (_, Some(code), _) => secure::pair(&mut ws, identity, code, deadline, &quit).map(|(t, k)| (t, Some(k))),
+        (_, None, Some(k)) => secure::connect(&mut ws, identity, &k, deadline, &quit).map(|t| (t, None)),
+        (None, None, None) => unreachable!("a main key or a code"),
     };
     let (noise, learned) = match shook {
         Ok(done) => done,
@@ -647,6 +765,7 @@ fn connection(config: &NetworkConfig, identity: &Keypair, exec: &Arc<dyn Executo
     let mut ch = Channel::new(ws, noise);
     let out = handshake(&mut ch, config, exec, &**notify, stop, learned, deadline).and_then(|(main, mirror, caps, sent)| {
         log::line("network", format!("connected to {main}"));
+        notify.via_relay(via_relay);
         notify.connected(&main);
         notify.mirror_offer(mirror);
         notify.main_caps(&caps);
@@ -754,7 +873,7 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
         }
         // A live terminal on the link, either way, has its frames go out within `LIVE_TICK`.
         let want = live::tick_for(!streams.subs.is_empty() || notify.live(), TICK);
-        if want != tick && ch.ws.get_ref().set_read_timeout(Some(want)).is_ok() {
+        if want != tick && tcp_of(ch.ws.get_ref()).is_some_and(|t| t.set_read_timeout(Some(want)).is_ok()) {
             tick = want;
         }
         match ch.read() {
@@ -783,12 +902,12 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
 #[allow(clippy::too_many_arguments)]
 fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, lane: &Option<Arc<RequestLane>>, tx: &Sender<Up>, leaving: &Arc<AtomicBool>, config: &NetworkConfig, key: &str, main: &str, seen: &mut Option<GroupCopy>, streams: &mut Streams) -> Result<(), String> {
     match down {
-        Down::Command { id, kind: CommandKind::Promote { list, summary, removed, version } } => {
+        Down::Command { id, kind: CommandKind::Promote { list, summary, removed, version, relay } } => {
             log::line("network", format!("command {id} promote"));
             let (notify, out, leaving) = (notify.clone(), tx.clone(), leaving.clone());
             // On its own thread, as every command: becoming the main starts a server.
             let spawned = std::thread::Builder::new().name("net-promote".into()).spawn(move || {
-                match notify.promoted(GroupCopy { version, members: list, removed }, summary) {
+                match notify.promoted(GroupCopy { version, members: list, removed, relay }, summary) {
                     Ok(port) => {
                         let _ = out.send(Up::Result { id, ok: true, error: None, data: Some(serde_json::json!({ "port": port })) });
                         leaving.store(true, Ordering::SeqCst);
@@ -1016,6 +1135,7 @@ mod tests {
     use super::*;
     use crate::config::NewSessionTerminal;
     use crate::net::live::{EventSink, TermOpened};
+    use std::net::TcpListener;
 
     #[test]
     fn frames_from_the_main_are_small_until_welcome() {
@@ -1027,7 +1147,7 @@ mod tests {
             ws
         });
         let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, ..Default::default() };
-        let mut ws = connect(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5)).unwrap();
+        let mut ws = connect_lan(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5), false).unwrap();
         let end = Instant::now() + Duration::from_secs(5);
         let err = loop {
             match ws.read() {
@@ -1050,8 +1170,155 @@ mod tests {
             tungstenite::accept(stream).map(drop)
         });
         let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, ..Default::default() };
-        assert!(connect(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5)).is_ok(), "the upgrade completed");
+        assert!(connect_lan(&config, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5), false).is_ok(), "the upgrade completed");
         main.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_lan_gets_three_seconds_when_a_relay_is_set() {
+        let relay = super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        let mut config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: 4127, main_key: encode_key(&[7; 32]), ..Default::default() };
+        assert_eq!(lan_timeout(&config), Duration::from_secs(5), "no relay: the LAN gets 5 s as before");
+        config.relay = Some(relay);
+        assert_eq!(lan_timeout(&config), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_lan_main_that_stalls_its_upgrade_hands_over_to_the_relay_after_three_seconds() {
+        // Takes the connection and never answers the upgrade.
+        let lan = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = lan.local_addr().unwrap().port();
+        let relay = super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, main_key: encode_key(&[7; 32]), relay: Some(relay), ..Default::default() };
+        let t = Instant::now();
+        let out = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false);
+        assert!(out.is_err());
+        assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not at the 15 s deadline: {:?}", t.elapsed());
+        drop(lan);
+    }
+
+    /// A LAN Maya that finishes the WebSocket upgrade, then does `then` with
+    /// the socket for its one connection; returns its port.
+    fn lan_maya(then: impl FnOnce(&mut WebSocket<TcpStream>) + Send + 'static) -> u16 {
+        let lan = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = lan.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = lan.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            then(&mut ws);
+        });
+        port
+    }
+
+    /// A relay nobody answers at: the relay's error is "Can't reach" it.
+    fn dead_relay() -> super::super::relay_proto::RelayInfo {
+        super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() }
+    }
+
+    #[test]
+    fn a_lan_maya_that_stalls_the_handshake_hands_over_to_the_relay_after_three_seconds() {
+        // Upgrades, then reads the handshake's first message and never answers it.
+        let port = lan_maya(|ws| {
+            let _ = ws.read();
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, main_key: encode_key(&[7; 32]), relay: Some(dead_relay()), ..Default::default() };
+        let t = Instant::now();
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
+        assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
+        // Windows takes about 2 s to refuse the dead relay's port.
+        assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not at the 15 s deadline: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_lan_maya_that_dribbles_its_handshake_answer_hands_over_to_the_relay_after_three_seconds() {
+        // Upgrades, reads the handshake's first message, then answers with a
+        // frame a byte at a time, each well within a read tick: 20 s in all.
+        let port = lan_maya(|ws| {
+            let _ = ws.read();
+            use std::io::Write;
+            let s = ws.get_mut();
+            if s.write_all(&[0x82, 126, 0x03, 0xE8]).is_err() {
+                return;
+            }
+            for _ in 0..1000 {
+                if s.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, main_key: encode_key(&[7; 32]), relay: Some(dead_relay()), ..Default::default() };
+        let t = Instant::now();
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
+        assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
+        // Windows takes about 2 s to refuse the dead relay's port.
+        assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not when the frame ended: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_lan_maya_with_another_key_hands_over_to_the_relay_or_says_the_key_changed() {
+        let other = || {
+            lan_maya(|ws| {
+                let impostor = Keypair::generate();
+                let _ = secure::accept(ws, &impostor, Instant::now() + Duration::from_secs(5), &|| false, &mut || Err("no code".into()));
+                let _ = ws.read();
+            })
+        };
+        let pinned = Keypair::generate();
+        let mut config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: other(), main_key: pinned.public_b64(), relay: Some(dead_relay()), ..Default::default() };
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
+        assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
+        // With no relay to try, the person is told the key changed, as before.
+        config.relay = None;
+        config.main_port = other();
+        let out = run_once(&config, &Keypair::generate(), Arc::new(Hosting(None)), Arc::new(Silent), &AtomicBool::new(false), None);
+        assert_eq!(out, Err(KEY_CHANGED.to_string()));
+    }
+
+    #[test]
+    fn with_a_relay_the_lan_gets_one_deadline_for_every_address() {
+        let now = Instant::now();
+        let each = Duration::from_secs(5);
+        assert_eq!(address_wait(None, each, now), Some(each), "no relay: each address gets its own wait");
+        let until = now + Duration::from_secs(3);
+        assert_eq!(address_wait(Some(until), each, now), Some(Duration::from_secs(3)));
+        assert_eq!(address_wait(Some(until), each, now + Duration::from_secs(2)), Some(Duration::from_secs(1)), "the second address gets what is left");
+        assert_eq!(address_wait(Some(until), each, now + Duration::from_secs(3)), None, "then the relay is tried");
+    }
+
+
+    /// A black-hole address drops the connection attempt, so the LAN takes
+    /// its whole limit before the relay (here one that refuses at once) is
+    /// tried. Unix only, and ignored by default: a network that answers
+    /// 10.255.255.1 with "no route" ends the attempt at once, which would
+    /// make the lower bound fail, and it costs three seconds.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs a network that drops 10.255.255.1; takes 3 s"]
+    fn a_black_hole_lan_hands_over_to_the_relay_after_three_seconds() {
+        let relay = super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "10.255.255.1".into(), main_port: 4127, main_key: encode_key(&[7; 32]), relay: Some(relay), ..Default::default() };
+        let t = Instant::now();
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + SILENCE, false).err().expect("both fail");
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(2500) && took < Duration::from_secs(4), "{took:?}");
+        assert!(!err.contains("10.255.255.1"), "the relay's error, not the LAN's: {err}");
+    }
+
+    #[test]
+    fn a_pairing_or_an_unpinned_device_never_tries_the_relay() {
+        let relay = super::super::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: dead, main_key: encode_key(&[7; 32]), relay: Some(relay), ..Default::default() };
+        let me = Keypair::generate();
+        let go = |c: &NetworkConfig, pairing| connect(c, &me, &AtomicBool::new(false), Instant::now() + Duration::from_secs(5), pairing).err().unwrap();
+        assert!(go(&config, true).starts_with("Could not reach 127.0.0.1"), "a pairing: the LAN's error");
+        config.main_key = String::new();
+        assert!(go(&config, false).starts_with("Could not reach 127.0.0.1"), "no pinned main: the LAN's error");
+        config.main_key = encode_key(&[7; 32]);
+        assert!(!go(&config, false).starts_with("Could not reach 127.0.0.1"), "a pinned main: the relay's error");
     }
 
     #[test]
@@ -1141,7 +1408,7 @@ mod tests {
 
     #[test]
     fn a_name_lookup_has_a_deadline() {
-        let addrs = resolve("127.0.0.1", 4127).unwrap();
+        let addrs = resolve("127.0.0.1", 4127, DNS_TIMEOUT).unwrap();
         assert_eq!(addrs, [SocketAddr::from(([127, 0, 0, 1], 4127))]);
         let began = Instant::now();
         let slow = resolve_with("desk.local", Duration::from_millis(50), || {
@@ -1318,11 +1585,11 @@ mod tests {
         let joiner = std::thread::spawn(move || {
             let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(TICK)).unwrap();
-            tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), stream).unwrap().0
+            tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(stream)).unwrap().0
         });
         let (stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(TICK)).unwrap();
-        let main = tungstenite::accept(stream).unwrap();
+        let main = tungstenite::accept(Stream::Plain(stream)).unwrap();
         let (a, m) = secure::transport_pair();
         (Channel::new(joiner.join().unwrap(), a), Channel::new(main, m))
     }

@@ -152,7 +152,7 @@ function networkCards(m: NetworkModel, h: NetworkHandlers): HTMLElement[] {
   const link = m.status.assistant;
   const rows: Node[] = [name.row];
   const where = m.mainHost ? el("span", "settings__addr mono", `${m.mainHost}:${m.mainPort || 4127}`) : undefined;
-  rows.push(footRow(link.connected && link.mainName ? state(`Connected to ${link.mainName}`, "on") : state("Reconnecting…", "off"), where));
+  rows.push(footRow(link.connected && link.mainName ? state(`Connected to ${link.mainName}${link.viaRelay ? " via relay" : ""}`, "on") : state("Reconnecting…", "off"), where));
   if (!link.connected && link.error) rows.push(row({ help: link.error }));
   rows.push(bar(save, btn("Leave", { action: "leave", kind: "danger" }, h.onStopListening)));
   out.push(group({ title: "This phone" }, card(...rows)));
@@ -245,7 +245,7 @@ export function groupSummary(m: NetworkModel, g: PhoneGroup): string {
     case "network": {
       if (m.status.role !== "assistant") return "Not joined";
       const link = m.status.assistant;
-      return link.connected && link.mainName ? `Connected to ${link.mainName}` : "Reconnecting…";
+      return link.connected && link.mainName ? `Connected to ${link.mainName}${link.viaRelay ? " via relay" : ""}` : "Reconnecting…";
     }
     case "devices": {
       if (m.status.role !== "assistant") return "Not joined";
@@ -475,6 +475,7 @@ export function initNetwork(onStatus: (s: NetworkStatus) => void): () => void {
     onMirror: () => undefined,
     onPromote: () => undefined,
     onPromoteCancel: () => undefined,
+    onRelayForget: () => undefined,
   };
   const handlers: NetworkHandlers = {
     devices,

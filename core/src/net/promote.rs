@@ -12,17 +12,22 @@ pub fn handover(group: &GroupCopy, promoted: &str, me: &PairedAssistant) -> Grou
         version: group.version,
         members: group.members.iter().filter(|p| p.id != promoted).cloned().chain(std::iter::once(me.clone())).collect(),
         removed: group.removed.clone(),
+        relay: group.relay.clone(),
     }
 }
 
 /// The promoted assistant's config: a main with the group, on its own port
 /// and name, with its link to the old main gone and no redirect to keep.
+/// The group's relay is owed no forget: the group is in use there.
 pub fn as_main(c: &mut Config, group: GroupCopy) {
     let n = &mut c.network;
     n.role = NetworkRole::Main;
     n.assistants = group.members;
     n.removed = group.removed;
     n.group_version = group.version;
+    n.relay = group.relay;
+    super::group::stop_owing_used(n);
+    super::group::main_on_relay(n);
     n.main_host.clear();
     n.main_port = 0;
     n.main_key.clear();
@@ -54,13 +59,34 @@ mod tests {
     #[test]
     fn handover_keeps_tombstones_and_version_and_adds_me() {
         let me = crate::net::group::me(&Default::default(), "a2V5");
-        let group = GroupCopy { version: 7, members: vec![entry("g", "laptop"), entry("b", "mini")], removed: vec![entry("x", "gone")] };
+        let group = GroupCopy { version: 7, members: vec![entry("g", "laptop"), entry("b", "mini")], removed: vec![entry("x", "gone")], relay: Some(crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() }) };
         let out = handover(&group, "g", &me);
+        assert_eq!(out.relay, group.relay, "the relay goes with the group");
         assert_eq!(out.members.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["b", "a2V5"]);
         assert_eq!(out.members[0], entry("b", "mini"), "the others go as they are, key included");
         assert_eq!((out.version, out.removed), (7, vec![entry("x", "gone")]));
         assert_eq!(out.members[1].key, "a2V5", "the old main connects with its own key");
         assert!(!out.members[1].mirror);
+    }
+
+    #[test]
+    fn as_main_takes_the_groups_relay() {
+        let mut c = Config::default();
+        let relay = Some(crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() });
+        as_main(&mut c, GroupCopy { relay: relay.clone(), ..Default::default() });
+        assert_eq!(c.network.relay, relay);
+    }
+
+    #[test]
+    fn a_main_again_on_a_relay_owed_a_forget_drops_the_debt() {
+        let mut c = Config::default();
+        let relay = crate::net::relay_proto::RelayInfo { address: "r:1".into(), account: "a".into() };
+        let other = crate::net::relay_proto::RelayInfo { address: "other:1".into(), account: "a".into() };
+        c.network.relay_forget_pending = vec![crate::net::relay_proto::RelayInfo { address: "R:1".into(), account: "a".into() }, other.clone()];
+        c.network.relay_main_held = vec![relay.clone(), other.clone()];
+        as_main(&mut c, GroupCopy { relay: Some(relay), ..Default::default() });
+        assert_eq!(c.network.relay_forget_pending, vec![other.clone()]);
+        assert_eq!(c.network.relay_main_held, vec![other], "the main there again: New key asks it as the group's relay");
     }
 
     #[test]
@@ -78,7 +104,7 @@ mod tests {
     fn the_new_main_takes_the_group_and_stops_redirecting() {
         let mut c = Config::default();
         c.network.redirect_port = 4200;
-        let group = GroupCopy { version: 9, members: vec![entry("b", "mini")], removed: vec![entry("x", "gone")] };
+        let group = GroupCopy { version: 9, members: vec![entry("b", "mini")], removed: vec![entry("x", "gone")], ..Default::default() };
         as_main(&mut c, group);
         assert_eq!(c.network.redirect_port, 0);
         assert_eq!((c.network.group_version, c.network.removed.clone()), (9, vec![entry("x", "gone")]));

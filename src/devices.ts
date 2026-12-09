@@ -28,6 +28,12 @@ export interface DevicesModel {
   /** The assistant id awaiting a Make main confirmation. */
   promote: string | null;
   promoting: boolean;
+  /** What is typed in the Relay form, so a repaint and Join's enabled state agree. The password itself is never kept here, only whether the field has one: it is read from the input when Join is pressed. */
+  relayDraft?: { address: string; account: string; hasPassword: boolean };
+  /** Why the last Join or Stop using the relay failed; shown in the Relay row. */
+  relayError?: string | null;
+  /** A Join or Stop is running: the relay's buttons and fields wait. */
+  relayBusy?: boolean;
 }
 
 export interface DevicesHandlers {
@@ -40,6 +46,9 @@ export interface DevicesHandlers {
   onMirror(id: string, on: boolean): void;
   onPromote(id: string): void;
   onPromoteCancel(): void;
+  /** Resolves true once the relay is joined (the password field is then cleared). */
+  onRelayJoin?(address: string, account: string, password: string): Promise<boolean> | void;
+  onRelayForget(): void;
 }
 
 export const DEFAULT_PORT = 4127;
@@ -84,6 +93,89 @@ function stateEl(text: string, tone: "on" | "main" | "off"): HTMLElement {
   s.className = `settings__state settings__state--${tone}`;
   s.textContent = text;
   return s;
+}
+
+const RELAY_STATE: Record<string, string> = { connecting: "Connecting…", connected: "Connected", unreachable: "", loginInvalid: "Login no longer valid" };
+
+/** What a main reads when the relay holds another Maya as the main (`relay_link::NOT_THE_MAIN`): it joins again. */
+export const RELAY_NOT_THE_MAIN = "This Maya isn't the main on the relay. Join the relay again from Settings → Devices.";
+
+function relayInput(name: string, label: string, type: string, value: string, disabled: boolean): HTMLInputElement {
+  const i = document.createElement("input");
+  i.type = type;
+  i.name = `relay-${name}`;
+  i.placeholder = label;
+  i.setAttribute("aria-label", label);
+  i.value = value;
+  i.disabled = disabled;
+  return i;
+}
+
+/** The chip of an unreachable relay: "Can't reach …" for a failure to reach it, else the error itself (update the relay or Maya, too many connections). */
+const unreachableChip = (address: string, error: string) => (!error || error.startsWith("Can't reach") ? `Can't reach ${address}` : error);
+
+const relayFilled = (d: { address: string; account: string; hasPassword: boolean }) => !!(d.address.trim() && d.account.trim() && d.hasPassword);
+
+/** The join form's fields and its button (`label`), from the draft. While a Join or Stop runs they all wait. */
+function relayForm(draft: { address: string; account: string; hasPassword: boolean }, busy: boolean, label: string): [HTMLElement, HTMLButtonElement] {
+  const form = div("settings__relay-form");
+  form.dataset.for = "relay-form";
+  form.append(relayInput("address", "Address", "text", draft.address, busy), relayInput("account", "Account", "text", draft.account, busy), relayInput("password", "Password", "password", "", busy));
+  return [form, button("relay-join", busy ? "Joining…" : label, {}, !relayFilled(draft) || busy)];
+}
+
+/** The group's relay: a form to join one (main, none yet), what the main joined, or where a device goes when away. Null when there is nothing to show. */
+function relayRow(net: NetworkStatus, m: DevicesModel, h: DevicesHandlers): HTMLElement | null {
+  const isMain = net.role === "main";
+  const info = net.relayInfo ?? (net.relay ? { address: net.relay.address, account: net.relay.account } : null);
+  if (!info && !isMain) return null;
+  const row = rowEl("relay");
+  row.classList.add("settings__relay");
+  const mark = document.createElement("span");
+  mark.className = "settings__device-mark";
+  mark.textContent = "Relay";
+  const text = div("settings__device-text");
+  const name = div("settings__device-name", "Relay");
+  text.append(name);
+  const extra: HTMLElement[] = [];
+  let state: HTMLElement | undefined;
+  const actions = div("settings__assistant-actions");
+  if (!info) {
+    if (!h.onRelayJoin) return null;
+    const draft = (m.relayDraft ??= { address: "", account: "", hasPassword: false });
+    text.append(div("settings__device-meta", "Reach the main when you are away from this network."));
+    const [form, join] = relayForm(draft, !!m.relayBusy, "Join");
+    extra.push(form);
+    actions.append(join);
+  } else if (!isMain) {
+    text.append(div("settings__device-meta", `Through ${info.address} when away`));
+  } else {
+    text.append(div("settings__device-meta", `${info.address} · ${info.account}`));
+    const st = net.relay?.state ?? "connecting";
+    const error = net.relay?.error ?? "";
+    const chip = st === "unreachable" ? unreachableChip(info.address, error) : RELAY_STATE[st] ?? "Connecting…";
+    state = st === "connected" ? stateEl("Connected", "on") : stateEl(chip, "off");
+    if (error && error !== chip && st !== "connected" && st !== "connecting") extra.push(div("settings__hint", error));
+    // A login the relay no longer takes, or another Maya the main there: join again in place, the address and account as they were.
+    if (h.onRelayJoin && (st === "loginInvalid" || error === RELAY_NOT_THE_MAIN)) {
+      const typed = m.relayDraft && (m.relayDraft.address || m.relayDraft.account || m.relayDraft.hasPassword);
+      const draft = typed ? m.relayDraft! : (m.relayDraft = { address: info.address, account: info.account, hasPassword: false });
+      const [form, join] = relayForm(draft, !!m.relayBusy, "Join again");
+      extra.push(form);
+      actions.append(join);
+    }
+    actions.append(button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger"));
+  }
+  if (m.relayError) {
+    const err = div("settings__hint settings__hint--error", m.relayError);
+    err.dataset.for = "relay-error";
+    extra.push(err);
+  }
+  text.append(...extra);
+  row.append(mark, text);
+  if (state) row.append(state);
+  if (actions.childElementCount) row.append(actions);
+  return row;
 }
 
 interface Parts {
@@ -240,6 +332,8 @@ function assistantRows(net: NetworkStatus, m: DevicesModel, nowMs: number, thisD
  * its rows keep :hover), so nothing here depends on a render: `h` must stay
  * the same object, and everything else is read from the DOM at event time.
  */
+const drafts = new WeakMap<HTMLElement, (d: { address: string; account: string; hasPassword: boolean }) => void>();
+
 function delegate(list: HTMLElement, h: DevicesHandlers): void {
   list.addEventListener("click", (e) => {
     const b = (e.target as Element).closest<HTMLButtonElement>("button[data-action]");
@@ -259,7 +353,33 @@ function delegate(list: HTMLElement, h: DevicesHandlers): void {
       case "make-main": return h.onMakeMain(id);
       case "promote-confirm": return h.onPromote(id);
       case "promote-cancel": return h.onPromoteCancel();
+      case "relay-forget": return h.onRelayForget();
+      case "relay-join": {
+        const form = b.closest(".settings__relay");
+        const field = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`);
+        const done = h.onRelayJoin?.(field("address")?.value.trim() ?? "", field("account")?.value.trim() ?? "", field("password")?.value ?? "");
+        if (done) void done.then((ok) => {
+          const pw = field("password");
+          if (ok && pw) {
+            pw.value = "";
+            pw.dispatchEvent(new Event("input", { bubbles: true }));
+          }
+        });
+        return;
+      }
     }
+  });
+  // Typing keeps the draft and Join's enabled state in step; the model is read at event time.
+  list.addEventListener("input", (e) => {
+    const i = e.target;
+    if (!(i instanceof HTMLInputElement) || !i.name.startsWith("relay-")) return;
+    const form = i.closest(".settings__relay");
+    const val = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`)?.value ?? "";
+    const draft = { address: val("address"), account: val("account"), hasPassword: val("password") !== "" };
+    const join = form?.querySelector<HTMLButtonElement>("button[data-action=relay-join]");
+    // The fields are disabled while a Join or Stop runs: Join waits with them.
+    if (join) join.disabled = !relayFilled(draft) || i.disabled;
+    drafts.get(list)?.(draft);
   });
   list.addEventListener("change", (e) => {
     const box = e.target;
@@ -289,6 +409,10 @@ export function renderDevices(net: NetworkStatus, m: DevicesModel, h: DevicesHan
     seen.add(name);
   }
   if (self) list.append(selfRow(self, clash, thisDevice, under));
+  const relay = relayRow(net, m, h);
+  if (relay) list.append(relay);
+  // The first render's listener writes into the model it was given; a repaint that keeps this list keeps that one.
+  drafts.set(list, (d) => { m.relayDraft = d; });
   if (net.role === "main") list.append(...assistantRows(net, m, nowMs, thisDevice, under));
   else for (const d of devices) if (!d.isSelf) list.append(...memberRow(d, net, m, nowMs, clash, under));
   delegate(list, h);

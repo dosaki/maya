@@ -9,9 +9,70 @@ pub mod identity;
 pub mod secure;
 pub mod live;
 pub mod group;
+pub mod relay_proto;
+pub mod relay_link;
 
 use crate::config::{Config, NetworkConfig, NetworkRole, PairedAssistant};
 use serde::Serialize;
+use std::net::TcpStream;
+
+/// What Maya's WebSockets run over: a plain socket on the LAN, TLS to the relay.
+pub type Stream = tungstenite::stream::MaybeTlsStream<TcpStream>;
+
+/// The TCP socket under `s`, whichever variant it is: for timeouts and the
+/// like. `None` for a variant Maya never builds.
+pub fn tcp_of(s: &Stream) -> Option<&TcpStream> {
+    use tungstenite::stream::MaybeTlsStream as M;
+    match s {
+        M::Plain(t) => Some(t),
+        M::Rustls(t) => Some(t.get_ref()),
+        _ => None,
+    }
+}
+
+/// A second handle on the TCP socket under `ws`, for `guarded`.
+pub fn tcp_clone(ws: &tungstenite::WebSocket<Stream>) -> Option<TcpStream> {
+    tcp_of(ws.get_ref()).and_then(|t| t.try_clone().ok())
+}
+
+/// How often `guarded` looks at its stop flag.
+const GUARD_TICK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs `f`, which reads a socket whose TCP connection `tcp` is, and shuts
+/// that connection down once `deadline` passes or `stop` is set, if `f`
+/// has not returned by then. A peer that keeps a read busy (a frame sent a
+/// few bytes at a time, each within the read timeout) cannot hold it past
+/// either: the shutdown ends the read. No deadline: only `stop`.
+pub fn guarded<T>(tcp: Option<TcpStream>, deadline: Option<std::time::Instant>, stop: &std::sync::atomic::AtomicBool, f: impl FnOnce() -> T) -> T {
+    watched(tcp, deadline, &|| stop.load(std::sync::atomic::Ordering::SeqCst), f)
+}
+
+/// `guarded`, ending when `cancel` says so (looked at every tick) instead
+/// of on a stop flag: a socket that must also end when the relay it came
+/// through is left, or when its peer has sent no whole frame for too long.
+pub fn watched<T>(tcp: Option<TcpStream>, deadline: Option<std::time::Instant>, cancel: &(dyn Fn() -> bool + Sync), f: impl FnOnce() -> T) -> T {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Some(tcp) = tcp else { return f() };
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || loop {
+            let left = deadline.map_or(GUARD_TICK, |d| d.saturating_duration_since(std::time::Instant::now()).min(GUARD_TICK));
+            match wait.recv_timeout(left) {
+                Err(RecvTimeoutError::Timeout) => {
+                    if cancel() || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                        let _ = tcp.shutdown(std::net::Shutdown::Both);
+                        return;
+                    }
+                }
+                // `f` returned.
+                _ => return,
+            }
+        });
+        let out = f();
+        drop(done);
+        out
+    })
+}
 
 /// What the Network section of Settings shows, sent as the `network` event.
 #[derive(Serialize, Clone, Default, Debug, PartialEq)]
@@ -35,6 +96,45 @@ pub struct NetworkStatus {
     /// Every device of the group: this one first, then the others.
     #[serde(default)]
     pub devices: Vec<group::DeviceRow>,
+    /// A main's link to its group's relay; `None` without a relay.
+    pub relay: Option<RelayStatus>,
+    /// The group's relay as the config holds it, on every role, so a device
+    /// that is not the main can say where it connects when away.
+    pub relay_info: Option<relay_proto::RelayInfo>,
+}
+
+impl NetworkStatus {
+    /// The fields the core never fills because they are the config's:
+    /// every status that leaves Rust for a page goes through here.
+    pub fn with_config(&mut self, network: &crate::config::NetworkConfig) {
+        self.pair_again = network.pair_again;
+        self.relay_info = network.relay.clone();
+    }
+}
+
+/// How a main's link to its group's relay stands, for the Relay row.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayStatus {
+    pub address: String,
+    pub account: String,
+    pub state: RelayState,
+    /// What went wrong, while `Unreachable` or `LoginInvalid`.
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum RelayState {
+    /// The first try is under way.
+    Connecting,
+    /// The control socket is open: devices can reach this main.
+    Connected,
+    /// The relay cannot be reached; retrying.
+    Unreachable,
+    /// The relay no longer lets this main in (its account or group is
+    /// gone, or this main left the group): join again.
+    LoginInvalid,
 }
 
 pub const CODE_USED_UP: &str = "Code used up after 3 wrong tries — Regenerate.";
@@ -112,6 +212,8 @@ pub struct AssistantLink {
     /// The word the main listens for, from its last board; `None` before
     /// one, or from an older main.
     pub wake_word: Option<String>,
+    /// The connection runs through the relay, not the LAN.
+    pub via_relay: bool,
 }
 
 /// Whether the main shares its board with this Maya.
@@ -372,6 +474,27 @@ mod tests {
         assert_eq!(twins.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["laptop (10.0.0.5)", "laptop (10.0.0.6)"]);
         assert_eq!(json["assistants"][1]["connected"], false);
         assert_eq!(serde_json::to_value(NetworkStatus::default()).unwrap()["mainError"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn config_fields_reach_a_status_on_any_role() {
+        let network = crate::config::NetworkConfig { pair_again: true, relay: Some(relay_proto::RelayInfo { address: "r.example".into(), account: "t".into() }), ..Default::default() };
+        let mut status = NetworkStatus { role: NetworkRole::Assistant, ..Default::default() };
+        status.with_config(&network);
+        assert!(status.pair_again);
+        assert_eq!(status.relay_info, network.relay);
+    }
+
+    #[test]
+    fn the_relay_status_is_camel_cased() {
+        let status = NetworkStatus { relay: Some(RelayStatus { address: "relay.example.com".into(), account: "t".into(), state: RelayState::LoginInvalid, error: Some("x".into()) }), ..Default::default() };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["relay"], serde_json::json!({"address": "relay.example.com", "account": "t", "state": "loginInvalid", "error": "x"}));
+        let states: Vec<_> = [RelayState::Connecting, RelayState::Connected, RelayState::Unreachable].iter().map(|s| serde_json::to_value(s).unwrap()).collect();
+        assert_eq!(states, ["connecting", "connected", "unreachable"]);
+        assert_eq!(serde_json::to_value(NetworkStatus::default()).unwrap()["relay"], serde_json::Value::Null);
+        let info = NetworkStatus { relay_info: Some(relay_proto::RelayInfo { address: "r.example".into(), account: "t".into() }), ..Default::default() };
+        assert_eq!(serde_json::to_value(info).unwrap()["relayInfo"], serde_json::json!({"address": "r.example", "account": "t"}));
     }
 
     #[test]

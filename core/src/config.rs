@@ -66,6 +66,19 @@ pub struct NetworkConfig {
     /// The port of the redirect listener a main keeps after it hands over
     /// to another main; 0 means none.
     pub redirect_port: u16,
+    /// The relay the group reaches its members through, if any.
+    pub relay: Option<crate::net::relay_proto::RelayInfo>,
+    /// Relays the group left (Stop using the relay, or a Join of another)
+    /// that could not be told to forget the group. Each is asked again when
+    /// the main starts and at the next relay action, and New key asks them
+    /// all first: they may still let this Maya's key in.
+    pub relay_forget_pending: Vec<crate::net::relay_proto::RelayInfo>,
+    /// Relays that may still hold this Maya's key as their main: it stopped
+    /// being the main (Main turned off, or Make main before the relay heard
+    /// of the hand-over) while the group used them. New key asks each to
+    /// forget with the old key first. Unlike `relay_forget_pending` nothing
+    /// retries them: the group may still be in use there.
+    pub relay_main_held: Vec<crate::net::relay_proto::RelayInfo>,
     /// A protocol 1 assistant's token: read only to tell a pairing that
     /// was dropped from a host typed but never paired; never written.
     #[serde(default, rename = "token", skip_serializing)]
@@ -1747,6 +1760,12 @@ mod tests {
         assert!(text.contains(r#"{"provider":"gitlab","enabled":false,"token":{"kind":"env","name":"GITLAB_TOKEN"},"clone":"ssh"}"#), "{text}");
         let back: Config = serde_json::from_str(&text).unwrap();
         assert_eq!(back.git, set.git);
+    }
+
+    #[test]
+    fn an_old_config_has_no_relay() {
+        let c: Config = serde_json::from_str(r#"{"completedTimeoutMinutes":30,"network":{"role":"main","groupVersion":2}}"#).unwrap();
+        assert_eq!(c.network.relay, None);
     }
 
     #[test]

@@ -73,6 +73,17 @@ jobs:
           mkdir -p release
           cp target/${{ matrix.target }}/release/maya-cli release/maya-linux-${{ matrix.arch }}
           ./release/maya-linux-${{ matrix.arch }} --version
+      # The relay, for the Lightsail guide (docs/relay.md). The install
+      # script is attached once, from the x86_64 job.
+      - name: Build the relay
+        run: |
+          set -euo pipefail
+          cargo build -p maya-relay --release --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/maya-relay release/maya-relay-linux-${{ matrix.arch }}
+          ./release/maya-relay-linux-${{ matrix.arch }} --version
+          if [ "${{ matrix.arch }}" = x86_64 ]; then
+            cp relay/deploy/install.sh release/maya-relay-install.sh
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: maya-linux-${{ matrix.arch }}
