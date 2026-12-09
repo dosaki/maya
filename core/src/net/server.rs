@@ -1044,6 +1044,9 @@ const RELAY_DEADLINE: Duration = Duration::from_secs(10);
 /// A relay that says nothing this long is gone: three of its 30 s pings
 /// missed. The control socket is given up and opened again.
 const RELAY_SILENCE: Duration = Duration::from_secs(90);
+/// How long a connection through a relay the group has left is given to
+/// take its `bye` before its socket is shut down under it.
+const RELAY_LEFT_GRACE: Duration = Duration::from_secs(1);
 /// How often the main pings the relay on its control socket. After a sleep
 /// the clock behind `RELAY_SILENCE` has not moved, so the main's own ping
 /// is what finds a socket the relay dropped meanwhile: the write fails and
@@ -1126,11 +1129,42 @@ fn control_socket(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, attempt: &mut u32)
     let deadline = Instant::now() + RELAY_DEADLINE;
     let version = lock(&ctx.shared).version;
     let mut ws = relay_link::open(&info.address, deadline, &ctx.stop)?;
-    // A stop ends it even while the relay keeps a read busy.
-    let tcp = super::tcp_clone(&ws);
-    let out = super::guarded(tcp, None, &ctx.stop, || hold_control(ctx, info, gen, &mut ws, version, deadline, attempt));
+    let out = watch_control(ctx, info, gen, &mut ws, version, deadline, attempt);
     relay_link::close(&mut ws);
     out
+}
+
+/// `hold_control` on `ws`, ended even while the relay keeps a read busy
+/// (a frame sent a few bytes at a time): the TCP connection is shut down
+/// once the server stops, the group's relay changes, a join asks for a new
+/// control socket, the relay has not let the main in by `deadline`, or it
+/// has sent no whole frame for the silence limit since.
+#[allow(clippy::too_many_arguments)]
+fn watch_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
+    let heard = Mutex::new(None);
+    let cancel = || moved_on(ctx, info, gen) || silent(ctx, &heard, deadline);
+    let tcp = super::tcp_clone(ws);
+    super::watched(tcp, None, &cancel, || hold_control(ctx, info, gen, ws, version, deadline, attempt, &heard))
+}
+
+/// The control socket to `info`'s relay at `gen` is no longer wanted: the
+/// server stops, the group's relay changed, or a join asks for a new one.
+fn moved_on(ctx: &Ctx, info: &RelayInfo, gen: u64) -> bool {
+    if ctx.stopped() || ctx.relay_retry.load(Ordering::SeqCst) {
+        return true;
+    }
+    let s = lock(&ctx.shared);
+    s.relay.as_ref() != Some(info) || s.relay_gen != gen
+}
+
+/// The relay is too late: not yet reachable by `deadline`, or reachable
+/// and without a whole frame since `heard` for the silence limit.
+fn silent(ctx: &Ctx, heard: &Mutex<Option<Instant>>, deadline: Instant) -> bool {
+    let limit = match *lock(heard) {
+        Some(at) => at + Duration::from_millis(ctx.relay_silence_ms.load(Ordering::SeqCst)),
+        None => deadline,
+    };
+    Instant::now() > limit
 }
 
 fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), String> {
@@ -1146,17 +1180,24 @@ fn send_relay(ws: &mut Ws, msg: &RelayMsg, info: &RelayInfo) -> Result<(), Strin
 /// member this main adds must still get in. A relay silent for
 /// `RELAY_SILENCE` (half-open, or gone without a word) ends it, and so does
 /// a WebSocket ping, sent every `RELAY_PING_EVERY`, that cannot be written.
+/// `heard` is when the relay's last whole frame came, for `watch_control`.
 #[allow(clippy::too_many_arguments)]
-fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32) -> Result<(), String> {
-    relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop)?;
+fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version: u64, deadline: Instant, attempt: &mut u32, heard: &Mutex<Option<Instant>>) -> Result<(), String> {
+    // The watchdog shut the socket down because it is no longer wanted: no failure.
+    let wanted = |e: String| if moved_on(ctx, info, gen) { Ok(()) } else { Err(e) };
+    if let Err(e) = relay_link::hello(ws, info, &ctx.identity, version, deadline, &ctx.stop) {
+        return wanted(e);
+    }
     // No version yet: the first tick sends the group whatever the relay holds.
     let mut sent = None;
-    relay_link::reachable(ws, info, deadline, &ctx.stop)?;
+    if let Err(e) = relay_link::reachable(ws, info, deadline, &ctx.stop) {
+        return wanted(e);
+    }
+    *lock(heard) = Some(Instant::now());
     *attempt = 0;
     log::line("network", format!("reachable through the relay at {}", info.address));
     report_relay(ctx, Some(relay_status(info, RelayState::Connected, None)));
     let lost = || format!("Lost the connection to {}.", info.address);
-    let mut heard = Instant::now();
     let mut pinged = Instant::now();
     loop {
         if ctx.stopped() {
@@ -1170,7 +1211,9 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version
         }
         if pinged.elapsed() >= RELAY_PING_EVERY {
             pinged = Instant::now();
-            ws.send(Message::Ping(Default::default())).map_err(|_| lost())?;
+            if ws.send(Message::Ping(Default::default())).is_err() {
+                return wanted(lost());
+            }
         }
         let changed = {
             let s = lock(&ctx.shared);
@@ -1181,15 +1224,17 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version
         };
         if let Some(copy) = changed {
             sent = Some(copy.version);
-            send_relay(ws, &RelayMsg::Group { copy }, info)?;
+            if let Err(e) = send_relay(ws, &RelayMsg::Group { copy }, info) {
+                return wanted(e);
+            }
         }
         let got = ws.read();
         if !matches!(&got, Err(e) if secure::is_timeout(e)) {
-            heard = Instant::now();
+            *lock(heard) = Some(Instant::now());
         }
         match got {
             Ok(Message::Text(t)) => match decode_relay(&t) {
-                Ok(RelayMsg::Ping) => send_relay(ws, &RelayMsg::Ping, info)?,
+                Ok(RelayMsg::Ping) => send_relay(ws, &RelayMsg::Ping, info).or_else(wanted)?,
                 Ok(RelayMsg::Incoming { id, key }) => incoming(ctx, info, gen, id, key),
                 Ok(RelayMsg::Refused { reason }) => return Err(relay_link::refusal_message(&reason)),
                 Ok(_) => {}
@@ -1199,12 +1244,16 @@ fn hold_control(ctx: &Arc<Ctx>, info: &RelayInfo, gen: u64, ws: &mut Ws, version
             Ok(Message::Close(_)) => return Err(lost()),
             Ok(_) => {}
             Err(e) if secure::is_timeout(&e) => {
-                if heard.elapsed() > Duration::from_millis(ctx.relay_silence_ms.load(Ordering::SeqCst)) {
+                if silent(ctx, heard, deadline) {
                     log::line("network", format!("relay {}: silent, giving up the control socket", info.address));
                     return Err(lost());
                 }
             }
-            Err(_) => return Err(lost()),
+            Err(_) if silent(ctx, heard, deadline) => {
+                log::line("network", format!("relay {}: no whole message within the silence limit, giving up the control socket", info.address));
+                return Err(lost());
+            }
+            Err(_) => return wanted(lost()),
         }
     }
 }
@@ -1252,9 +1301,13 @@ fn data_socket(ctx: &Ctx, info: &RelayInfo, gen: u64, id: &str, source: Source) 
 /// a LAN connection after its upgrade, capped per key and never pairing,
 /// and let in only while the group's relay is still the one at `gen`.
 fn serve_relayed(ctx: &Ctx, ws: Ws, pre_auth: PreAuth, deadline: Instant, gen: u64) {
-    // A stop ends it even while the relay keeps a read busy.
+    // A stop ends it even while the relay keeps a read busy, and so does
+    // leaving the relay (Stop, or a switch to another), once the `bye`
+    // that says so has had `RELAY_LEFT_GRACE` to go out.
+    let left = std::sync::OnceLock::new();
+    let cancel = || ctx.stopped() || (lock(&ctx.shared).relay_gen != gen && left.get_or_init(Instant::now).elapsed() >= RELAY_LEFT_GRACE);
     let tcp = super::tcp_clone(&ws);
-    super::guarded(tcp, None, &ctx.stop, || serve_ws(ctx, ws, pre_auth, deadline, Some(gen)));
+    super::watched(tcp, None, &cancel, || serve_ws(ctx, ws, pre_auth, deadline, Some(gen)));
 }
 
 fn accept_loop(listener: TcpListener, ctx: Arc<Ctx>) {
@@ -5500,6 +5553,131 @@ mod tests {
         // The LAN connection stays.
         let _ = recv_group(&mut b);
         assert!(handle.status().assistants.iter().any(|x| x.name == "desk" && x.connected));
+        handle.stop();
+    }
+
+    /// Writes a 1000-byte frame header (`masked` for a client's) on `tcp`,
+    /// then its body a byte every 20 ms, well within a read tick: 20 s in all.
+    fn dribble(tcp: TcpStream, first: u8, masked: bool) {
+        use std::io::Write;
+        std::thread::spawn(move || {
+            let mut tcp = tcp;
+            let header: &[u8] = if masked { &[first, 0xFE, 0x03, 0xE8, 1, 2, 3, 4] } else { &[first, 126, 0x03, 0xE8] };
+            if tcp.write_all(header).is_err() {
+                return;
+            }
+            for _ in 0..1000 {
+                if tcp.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
+
+    /// Waits up to 5 s for `t` to end; returns how long it took.
+    fn ends_within<T>(t: &std::thread::JoinHandle<T>, what: &str) -> Duration {
+        let since = Instant::now();
+        while !t.is_finished() {
+            assert!(since.elapsed() < Duration::from_secs(5), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        since.elapsed()
+    }
+
+    #[test]
+    fn a_relayed_device_dribbling_a_frame_is_cut_off_once_the_relay_is_left() {
+        let (handle, port) = test_server();
+        let (lan, _, a_kp) = pair_client(&handle, port, "laptop");
+        drop(lan);
+        wait_until(|| !handle.status().assistants.iter().any(|x| x.connected));
+        let info = crate::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        handle.set_relay(Some(info)).unwrap();
+        let gen = lock(&handle.shared).relay_gen;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let device = std::thread::spawn(move || {
+            let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(TICK)).unwrap();
+            tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(stream)).unwrap().0
+        });
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TICK)).unwrap();
+        let ws = tungstenite::accept(Stream::Plain(stream)).unwrap();
+        let source = Source::Relayed(a_kp.public_b64());
+        lock(&handle.ctx.pre_auth).take(&source).unwrap();
+        let ctx = handle.ctx.clone();
+        let serving = std::thread::spawn(move || serve_relayed(&ctx, ws, PreAuth(&ctx, source), Instant::now() + PRE_AUTH_DEADLINE, gen));
+        let mut raw = device.join().unwrap();
+        let tcp = super::super::tcp_clone(&raw).unwrap();
+        let noise = secure::connect(&mut raw, &a_kp, &handle.public_key(), soon(), &|| false).unwrap();
+        let mut ch = Channel::new(raw, noise);
+        send(&mut ch, &hello_up("laptop", &[]));
+        assert!(matches!(recv(&mut ch), Down::Welcome { .. }));
+        wait_until(|| handle.status().assistants.iter().any(|x| x.connected));
+        // The main is reading a frame it will not have for 20 s when the relay is left.
+        dribble(tcp, 0x82, true);
+        std::thread::sleep(Duration::from_millis(200));
+        handle.set_relay(None).unwrap();
+        let took = ends_within(&serving, "the relayed connection is still served");
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        handle.stop();
+    }
+
+    /// A stand-in relay on plain TCP that lets the main in as reachable,
+    /// then dribbles a frame; returns the main's socket to it.
+    fn dribbling_control_relay() -> Ws {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            let raw = tcp.try_clone().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let Ok(Message::Text(_)) = ws.read() else { return };
+            if secure::check_key(&mut ws, "t", soon(), &|| false).is_err() {
+                return;
+            }
+            let ok = Message::text(crate::net::relay_proto::encode(&RelayMsg::Ok { version: 0 }));
+            let _ = ws.send(ok.clone());
+            let Ok(Message::Text(_)) = ws.read() else { return };
+            let _ = ws.send(ok);
+            dribble(raw, 0x81, false);
+            while ws.read().is_ok() {}
+        });
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(TICK)).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        tungstenite::client::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(tcp)).unwrap().0
+    }
+
+    /// Holds a control socket to a dribbling relay on its own thread, as
+    /// the relay host would for the group's relay `info` at `gen`.
+    fn hold_dribbling(handle: &ServerHandle, info: &crate::net::relay_proto::RelayInfo) -> std::thread::JoinHandle<Result<(), String>> {
+        let gen = lock(&handle.shared).relay_gen;
+        let mut ws = dribbling_control_relay();
+        let (ctx, info) = (handle.ctx.clone(), info.clone());
+        std::thread::spawn(move || watch_control(&ctx, &info, gen, &mut ws, 1, Instant::now() + RELAY_DEADLINE, &mut 0))
+    }
+
+    #[test]
+    fn a_control_socket_whose_relay_dribbles_a_frame_ends_at_the_silence_limit_or_when_the_relay_is_left() {
+        let (handle, _) = test_server();
+        let info = crate::net::relay_proto::RelayInfo { address: "127.0.0.1:1".into(), account: "t".into() };
+        handle.set_relay(Some(info.clone())).unwrap();
+        // The silence limit: no whole frame for 300 ms.
+        handle.ctx.relay_silence_ms.store(300, Ordering::SeqCst);
+        let held = hold_dribbling(&handle, &info);
+        let took = ends_within(&held, "the control socket outlived its silence limit");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        assert!(held.join().unwrap().is_err(), "a silent relay is a lost one");
+        // Stop using the relay: the control socket ends at once.
+        handle.ctx.relay_silence_ms.store(RELAY_SILENCE.as_millis() as u64, Ordering::SeqCst);
+        let held = hold_dribbling(&handle, &info);
+        std::thread::sleep(Duration::from_millis(300));
+        handle.set_relay(None).unwrap();
+        let took = ends_within(&held, "the control socket outlived its relay");
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        assert_eq!(held.join().unwrap(), Ok(()), "a relay left is no failure");
         handle.stop();
     }
 

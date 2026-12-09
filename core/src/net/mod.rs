@@ -44,6 +44,13 @@ const GUARD_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 /// few bytes at a time, each within the read timeout) cannot hold it past
 /// either: the shutdown ends the read. No deadline: only `stop`.
 pub fn guarded<T>(tcp: Option<TcpStream>, deadline: Option<std::time::Instant>, stop: &std::sync::atomic::AtomicBool, f: impl FnOnce() -> T) -> T {
+    watched(tcp, deadline, &|| stop.load(std::sync::atomic::Ordering::SeqCst), f)
+}
+
+/// `guarded`, ending when `cancel` says so (looked at every tick) instead
+/// of on a stop flag: a socket that must also end when the relay it came
+/// through is left, or when its peer has sent no whole frame for too long.
+pub fn watched<T>(tcp: Option<TcpStream>, deadline: Option<std::time::Instant>, cancel: &(dyn Fn() -> bool + Sync), f: impl FnOnce() -> T) -> T {
     use std::sync::mpsc::RecvTimeoutError;
     let Some(tcp) = tcp else { return f() };
     let (done, wait) = std::sync::mpsc::channel::<()>();
@@ -52,7 +59,7 @@ pub fn guarded<T>(tcp: Option<TcpStream>, deadline: Option<std::time::Instant>, 
             let left = deadline.map_or(GUARD_TICK, |d| d.saturating_duration_since(std::time::Instant::now()).min(GUARD_TICK));
             match wait.recv_timeout(left) {
                 Err(RecvTimeoutError::Timeout) => {
-                    if stop.load(std::sync::atomic::Ordering::SeqCst) || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    if cancel() || deadline.is_some_and(|d| std::time::Instant::now() >= d) {
                         let _ = tcp.shutdown(std::net::Shutdown::Both);
                         return;
                     }
