@@ -278,12 +278,22 @@ pub fn close(ws: &mut WebSocket<Stream>) {
     });
 }
 
-/// Runs `f` on a fresh socket to the relay, then closes it.
+/// Runs `f` on a fresh socket to the relay, then closes it, all by `deadline`.
 fn with_socket<T>(info: &RelayInfo, deadline: Instant, stop: &AtomicBool, f: impl FnOnce(&mut WebSocket<Stream>) -> Result<T, String>) -> Result<T, String> {
     let mut ws = open(&info.address, deadline, stop)?;
-    let out = f(&mut ws);
-    close(&mut ws);
-    out
+    exchange(&mut ws, deadline, stop, f)
+}
+
+/// Runs `f` on `ws`, then closes it. The deadline and `stop` hold for the
+/// whole of it, writes included: a relay that takes what is sent slowly,
+/// or sends a frame in small pieces, cannot keep it going past either.
+fn exchange<T>(ws: &mut WebSocket<Stream>, deadline: Instant, stop: &AtomicBool, f: impl FnOnce(&mut WebSocket<Stream>) -> Result<T, String>) -> Result<T, String> {
+    let tcp = tcp_clone(ws);
+    guarded(tcp, Some(deadline), stop, || {
+        let out = f(ws);
+        close(ws);
+        out
+    })
 }
 
 /// What a person typed as the relay's address, as the relay is dialled:
@@ -301,12 +311,15 @@ pub fn normalise_address(typed: &str) -> String {
 pub fn join(info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy) -> Result<(), String> {
     let stop = AtomicBool::new(false);
     let deadline = Instant::now() + JOIN_TIMEOUT;
-    with_socket(info, deadline, &stop, |ws| {
-        say(ws, &RelayMsg::Login { account: info.account.clone(), password: password.into() }, &info.address)?;
-        prove(ws, me, &info.account, deadline, &stop, &info.address)?;
-        say(ws, &RelayMsg::Group { copy: wire_group.clone() }, &info.address)?;
-        answer(ws, deadline, &stop, &info.address).map(|_| ())
-    })
+    with_socket(info, deadline, &stop, |ws| join_on(ws, info, password, me, wire_group, deadline, &stop))
+}
+
+/// The join's exchange on `ws`, open to the relay.
+fn join_on(ws: &mut WebSocket<Stream>, info: &RelayInfo, password: &str, me: &Keypair, wire_group: &GroupCopy, deadline: Instant, stop: &AtomicBool) -> Result<(), String> {
+    say(ws, &RelayMsg::Login { account: info.account.clone(), password: password.into() }, &info.address)?;
+    prove(ws, me, &info.account, deadline, stop, &info.address)?;
+    say(ws, &RelayMsg::Group { copy: wire_group.clone() }, &info.address)?;
+    answer(ws, deadline, stop, &info.address).map(|_| ())
 }
 
 /// Asks the relay to delete the account's group; the account and its
@@ -351,14 +364,16 @@ pub fn accept(info: &RelayInfo, me: &Keypair, id: &str, version: u64, deadline: 
 /// A socket the relay lets in, then splices once it answers `ask` with `ok`.
 fn spliced(info: &RelayInfo, me: &Keypair, version: u64, ask: &RelayMsg, deadline: Instant, stop: &AtomicBool) -> Result<WebSocket<Stream>, String> {
     let mut ws = open(&info.address, deadline, stop)?;
-    let joined = hello(&mut ws, info, me, version, deadline, stop).and_then(|_| say(&mut ws, ask, &info.address)).and_then(|()| answer(&mut ws, deadline, stop, &info.address));
-    match joined {
-        Ok(_) => Ok(ws),
-        Err(e) => {
+    // Under the deadline as a whole, writes included, as `exchange`.
+    let tcp = tcp_clone(&ws);
+    let joined = guarded(tcp, Some(deadline), stop, || {
+        let joined = hello(&mut ws, info, me, version, deadline, stop).and_then(|_| say(&mut ws, ask, &info.address)).and_then(|()| answer(&mut ws, deadline, stop, &info.address));
+        if joined.is_err() {
             close(&mut ws);
-            Err(e)
         }
-    }
+        joined
+    });
+    joined.map(|_| ws)
 }
 
 #[cfg(test)]
@@ -511,6 +526,43 @@ mod tests {
         let t = Instant::now();
         guarded(c.try_clone().ok(), None, &stop, || drain(&c));
         assert!(t.elapsed() < Duration::from_secs(2), "the stop: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_relay_that_takes_a_large_join_slowly_is_given_up_at_the_deadline() {
+        // Lets the key proof through, then reads 4 KB every 50 ms for 15 s.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            let _ = ws.read();
+            if secure::check_key(&mut ws, "t", Instant::now() + Duration::from_secs(5), &|| false).is_err() {
+                return;
+            }
+            use std::io::Read;
+            let mut b = [0u8; 4096];
+            for _ in 0..300 {
+                if !matches!(ws.get_mut().read(&mut b), Ok(n) if n > 0) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        tcp.set_read_timeout(Some(READ_TICK)).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (mut ws, _) = tungstenite::client(format!("ws://127.0.0.1:{port}/"), Stream::Plain(tcp)).unwrap();
+        let info = RelayInfo { address: format!("127.0.0.1:{port}"), account: "t".into() };
+        let big = crate::config::PairedAssistant { id: "a".into(), name: "x".repeat(16 << 20), hostname: String::new(), platform: String::new(), key: String::new(), address: String::new(), last_seen: None, mirror: false, generation: 0 };
+        let group = GroupCopy { version: 1, members: vec![big], removed: vec![], relay: None };
+        let me = Keypair::generate();
+        let stop = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let t = Instant::now();
+        let out = exchange(&mut ws, deadline, &stop, |ws| join_on(ws, &info, "pw", &me, &group, deadline, &stop));
+        assert!(out.is_err());
+        assert!(t.elapsed() < Duration::from_millis(2500), "the deadline held while the group was still being sent: {:?}", t.elapsed());
     }
 
     #[test]
