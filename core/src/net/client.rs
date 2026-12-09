@@ -571,17 +571,20 @@ fn connect(config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadli
 
 /// The handshake on `ws` by `deadline`: the main proves it holds the pinned
 /// key. Else the socket is closed, without waiting for whatever answered
-/// to agree, and the error is what the person would read.
+/// to agree, and the error is what the person would read. The deadline and
+/// `stop` hold even while a frame is still arriving, the close included.
 fn prove_main(mut ws: Ws, config: &NetworkConfig, identity: &Keypair, stop: &AtomicBool, deadline: Instant) -> Result<(Ws, TransportState), String> {
     let key = decode_key(&config.main_key).map_err(|_| NOT_PAIRED.to_string())?;
-    match secure::connect(&mut ws, identity, &key, deadline, &|| stopped(stop)) {
-        Ok(noise) => Ok((ws, noise)),
+    let tcp = super::tcp_clone(&ws);
+    let proved = super::guarded(tcp, Some(deadline), stop, || match secure::connect(&mut ws, identity, &key, deadline, &|| stopped(stop)) {
+        Ok(noise) => Ok(noise),
         Err(f) => {
             let _ = ws.close(None);
             let _ = ws.flush();
             Err(fail_message(&f, false))
         }
-    }
+    });
+    proved.map(|noise| (ws, noise))
 }
 
 /// Opens the TCP connection and the WebSocket handshake, by `deadline`.
@@ -1226,6 +1229,32 @@ mod tests {
         assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
         // Windows takes about 2 s to refuse the dead relay's port.
         assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not at the 15 s deadline: {:?}", t.elapsed());
+    }
+
+    #[test]
+    fn a_lan_maya_that_dribbles_its_handshake_answer_hands_over_to_the_relay_after_three_seconds() {
+        // Upgrades, reads the handshake's first message, then answers with a
+        // frame a byte at a time, each well within a read tick: 20 s in all.
+        let port = lan_maya(|ws| {
+            let _ = ws.read();
+            use std::io::Write;
+            let s = ws.get_mut();
+            if s.write_all(&[0x82, 126, 0x03, 0xE8]).is_err() {
+                return;
+            }
+            for _ in 0..1000 {
+                if s.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let config = NetworkConfig { role: NetworkRole::Assistant, main_host: "127.0.0.1".into(), main_port: port, main_key: encode_key(&[7; 32]), relay: Some(dead_relay()), ..Default::default() };
+        let t = Instant::now();
+        let err = connect(&config, &Keypair::generate(), &AtomicBool::new(false), Instant::now() + Duration::from_secs(15), false).err().expect("the relay is tried, and fails");
+        assert!(err.starts_with("Can't reach 127.0.0.1:1"), "the relay's error: {err}");
+        // Windows takes about 2 s to refuse the dead relay's port.
+        assert!(t.elapsed() < Duration::from_secs(6), "the LAN gave up at 3 s, not when the frame ended: {:?}", t.elapsed());
     }
 
     #[test]
