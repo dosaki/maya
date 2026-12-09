@@ -92,7 +92,7 @@ pub fn forgotten(answer: Result<(), String>) -> Result<(), String> {
 /// what New key shows. `Ok(true)` when the group's relay dropped the group.
 pub fn drop_old_key(net: &config::NetworkConfig, forget: impl Fn(&RelayInfo) -> Result<(), String>, mut told: impl FnMut(&RelayInfo)) -> Result<bool, String> {
     let current = net.relay.as_ref().filter(|_| net.role == NetworkRole::Main);
-    for info in net.relay_forget_pending.iter().filter(|p| Some(*p) != current) {
+    for info in net.relay_forget_pending.iter().filter(|p| !current.is_some_and(|c| c.same(p))) {
         forgotten(forget(info)).map_err(|e| format!("Couldn't tell the relay at {}, which this Maya used before, to drop the old key ({}). Try again once it can be reached.", info.address, e.trim_end_matches('.')))?;
         told(info);
     }
@@ -108,9 +108,9 @@ pub fn retry_forgets(pending: &[RelayInfo], forget: impl Fn(&RelayInfo) -> Resul
     pending.iter().filter(|info| forgotten(forget(info)).is_err()).cloned().collect()
 }
 
-/// Records that `info` is owed a forget, once.
+/// Records that `info` is owed a forget, once however it is spelled.
 pub fn owe_forget(pending: &mut Vec<RelayInfo>, info: &RelayInfo) {
-    if !pending.contains(info) {
+    if !pending.iter().any(|p| p.same(info)) {
         pending.push(info.clone());
     }
 }
@@ -1025,6 +1025,17 @@ mod tests {
         owe_forget(&mut pending, &b);
         assert_eq!(pending, [a.clone(), b.clone()]);
         assert_eq!(retry_forgets(&pending, |i| if *i == a { Ok(()) } else { Err("Can't reach b.example.com".into()) }), [b]);
+        // The same relay, spelled another way, is owed once.
+        owe_forget(&mut pending, &relay_at("A.example.com:443"));
+        assert_eq!(pending.len(), 2);
+    }
+
+    #[test]
+    fn new_key_asks_the_groups_relay_once_however_the_debt_spells_it() {
+        let net = config::NetworkConfig { role: NetworkRole::Main, relay: Some(relay_at("relay.example.com")), relay_forget_pending: vec![relay_at("Relay.example.com:443")], ..Default::default() };
+        let asked = RefCell::new(Vec::new());
+        assert_eq!(drop_old_key(&net, |i| Ok(asked.borrow_mut().push(i.address.clone())), |_| {}), Ok(true));
+        assert_eq!(*asked.borrow(), ["relay.example.com"]);
     }
 
     #[test]

@@ -239,6 +239,8 @@ impl TauriNetNotify {
 /// version and relay. When the relay changes, the relay the group leaves
 /// is owed a forget in this same save, before any call to it, so no exit
 /// or failure can lose that; the relay the group now uses is owed none.
+/// Relays are compared as `RelayInfo::same` does: the same relay spelled
+/// another way is no change.
 fn put_group(n: &mut config::NetworkConfig, group: &net::group::GroupCopy, end_pair_again: bool) {
     if end_pair_again {
         n.pair_again = false;
@@ -246,13 +248,11 @@ fn put_group(n: &mut config::NetworkConfig, group: &net::group::GroupCopy, end_p
     n.assistants = group.members.clone();
     n.removed = group.removed.clone();
     n.group_version = group.version;
-    if n.relay != group.relay {
-        if let Some(left) = &n.relay {
-            net_app::owe_forget(&mut n.relay_forget_pending, left);
-        }
-        if let Some(used) = &group.relay {
-            n.relay_forget_pending.retain(|p| p != used);
-        }
+    if let Some(left) = n.relay.as_ref().filter(|left| !group.relay.as_ref().is_some_and(|used| used.same(left))) {
+        net_app::owe_forget(&mut n.relay_forget_pending, left);
+    }
+    if let Some(used) = &group.relay {
+        n.relay_forget_pending.retain(|p| !p.same(used));
     }
     n.relay = group.relay.clone();
 }
@@ -261,7 +261,7 @@ fn put_group(n: &mut config::NetworkConfig, group: &net::group::GroupCopy, end_p
 /// found no group for the key; a failure leaves it.
 fn settle_forget(pending: &mut Vec<net::relay_proto::RelayInfo>, info: &net::relay_proto::RelayInfo, answer: Result<(), String>) {
     if net_app::forgotten(answer).is_ok() {
-        pending.retain(|p| p != info);
+        pending.retain(|p| !p.same(info));
     }
 }
 
@@ -1163,7 +1163,10 @@ fn network_relay_join(app: AppHandle, state: TauriState<AppState>, address: Stri
     let me = net_app::identity_of(&state)?;
     retry_owed_forgets(&app, Some(&info));
     let group = server.wire_group();
-    let rejoin = group.relay.as_ref() == Some(&info);
+    // The relay the group uses, however it was typed this time: joining
+    // again keeps its spelling, so nothing below takes it for another relay.
+    let rejoin = group.relay.as_ref().is_some_and(|r| r.same(&info));
+    let info = if rejoin { group.relay.clone().unwrap_or(info) } else { info };
     net::relay_link::join(&info, &password, &me, &group)?;
     log::line("network", format!("joined the relay at {}", info.address));
     if let Err(e) = server.set_relay(Some(info.clone())) {
@@ -1171,7 +1174,7 @@ fn network_relay_join(app: AppHandle, state: TauriState<AppState>, address: Stri
     }
     // The save above owes the relay the group left, if another, a forget
     // (`put_group`); it is asked now, and the debt goes once it is done.
-    if let Some(old) = group.relay.clone().filter(|old| *old != info) {
+    if let Some(old) = group.relay.clone().filter(|old| !old.same(&info)) {
         let answer = net::relay_link::forget(&old, &me, group.version);
         let _ = update_config(&app, |c| settle_forget(&mut c.network.relay_forget_pending, &old, answer));
     }
@@ -1193,7 +1196,7 @@ fn retry_owed_forgets(app: &AppHandle, keep: Option<&net::relay_proto::RelayInfo
     let state = app.state::<AppState>();
     let (owed, version) = {
         let n = &state.store.lock().unwrap().config.network;
-        (n.relay_forget_pending.iter().filter(|p| Some(*p) != keep).cloned().collect::<Vec<_>>(), n.group_version)
+        (n.relay_forget_pending.iter().filter(|p| !keep.is_some_and(|k| k.same(p))).cloned().collect::<Vec<_>>(), n.group_version)
     };
     if owed.is_empty() {
         return;
@@ -1205,7 +1208,7 @@ fn retry_owed_forgets(app: &AppHandle, keep: Option<&net::relay_proto::RelayInfo
         for info in &told {
             log::line("network", format!("the relay at {} forgot the group it was owed to", info.address));
         }
-        let _ = update_config(app, |c| c.network.relay_forget_pending.retain(|p| !told.contains(p)));
+        let _ = update_config(app, |c| c.network.relay_forget_pending.retain(|p| !told.iter().any(|t| t.same(p))));
     }
 }
 
@@ -1309,7 +1312,7 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
                 |info| net::relay_link::forget(info, &*net_app::identity_of(&state)?, version),
                 |told| {
                     let told = told.clone();
-                    let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| *p != told));
+                    let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| !p.same(&told)));
                 },
             )
         },
@@ -1341,7 +1344,7 @@ fn network_new_key(app: AppHandle, state: TauriState<AppState>) -> Result<Networ
                 let _ = s.set_relay(None);
             }
             if let Some(info) = &network.relay {
-                let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| p != info));
+                let _ = update_config(&app, |c| c.network.relay_forget_pending.retain(|p| !p.same(info)));
             }
         },
     )?;
@@ -2747,6 +2750,25 @@ mod route_tests {
         settle_forget(&mut pending, &relay("b"), Err("Can't reach b".into()));
         assert_eq!(pending, vec![relay("b")]);
         settle_forget(&mut pending, &relay("b"), Err(net::relay_link::NOT_IN_RELAY_GROUP.into()));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn one_relay_spelled_two_ways_is_one_relay_to_the_debts() {
+        let relay = |a: &str| net::relay_proto::RelayInfo { address: a.into(), account: "team".into() };
+        let group = |r: Option<net::relay_proto::RelayInfo>| net::group::GroupCopy { version: 3, members: vec![], removed: vec![], relay: r };
+        let mut n = config::NetworkConfig { relay: Some(relay("relay.example.com")), ..Default::default() };
+        // Joining it again as relay.example.com:443 leaves no relay: nothing is owed.
+        put_group(&mut n, &group(Some(relay("Relay.Example.com:443"))), false);
+        assert!(n.relay_forget_pending.is_empty(), "{:?}", n.relay_forget_pending);
+        // Leaving it, then joining it again under another spelling, clears the debt.
+        put_group(&mut n, &group(None), false);
+        assert_eq!(n.relay_forget_pending.len(), 1);
+        put_group(&mut n, &group(Some(relay("relay.example.com."))), false);
+        assert!(n.relay_forget_pending.is_empty(), "{:?}", n.relay_forget_pending);
+        // A forget that is done clears the debt however it is spelled.
+        let mut pending = vec![relay("relay.example.com")];
+        settle_forget(&mut pending, &relay("wss://RELAY.example.com:443/"), Ok(()));
         assert!(pending.is_empty());
     }
 

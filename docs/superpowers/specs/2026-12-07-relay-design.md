@@ -173,7 +173,10 @@ starts and at each relay action. **New key** sends `forget` with the old key to
 each of those relays and then, on a main, to the group's relay; when one
 cannot be told, the key stays. A refusal with "not a member" counts as
 forgotten. If New key then fails on this Maya, the relay is no longer
-used here. Join, Stop, New key and Make main run one at a time.
+used here. Join, Stop, New key and Make main run one at a time. Relays
+are compared by account and canonical address (host in lower case, no
+trailing dot, no `:443`), so joining `relay.example.com` again as
+`Relay.example.com:443` is joining again, not a switch.
 
 ### 2. A connection through the relay
 

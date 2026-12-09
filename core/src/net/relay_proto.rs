@@ -18,6 +18,14 @@ pub struct RelayInfo {
     pub account: String,
 }
 
+impl RelayInfo {
+    /// Whether `other` is the same account on the same relay, however its
+    /// address is spelled (`relay_link::canonical_address`).
+    pub fn same(&self, other: &RelayInfo) -> bool {
+        self.account == other.account && super::relay_link::canonical_address(&self.address) == super::relay_link::canonical_address(&other.address)
+    }
+}
+
 /// The relay's WebSocket URL: always TLS, at the root.
 pub fn relay_url(address: &str) -> String {
     format!("wss://{address}/")

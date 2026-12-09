@@ -305,6 +305,28 @@ pub fn normalise_address(typed: &str) -> String {
     t.trim_end_matches('/').trim().to_string()
 }
 
+/// The relay `address` reaches, in one spelling, for telling whether two
+/// addresses are the same relay: tidied as `normalise_address` does, the
+/// host in lower case without a trailing dot, and without the default
+/// `:443`. Dialling still uses the address as it was typed.
+pub fn canonical_address(address: &str) -> String {
+    let a = normalise_address(address).to_ascii_lowercase();
+    let (host, port) = match a.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((h, p)) => (format!("[{h}]"), p.strip_prefix(':').map(str::to_string)),
+            None => (a.clone(), None),
+        },
+        // One colon: a port. More: a bare IPv6 address, which has none.
+        None if a.matches(':').count() == 1 => a.split_once(':').map(|(h, p)| (h.to_string(), Some(p.to_string()))).unwrap_or_default(),
+        None => (a.clone(), None),
+    };
+    let host = host.trim_end_matches('.');
+    match port.as_deref() {
+        None | Some("") | Some("443") => host.to_string(),
+        Some(p) => format!("{host}:{p}"),
+    }
+}
+
 /// The join: logs in to `info`'s account with `password`, proves `me` and
 /// hands the relay `wire_group`, which it stores in place of any group it
 /// held (with `me` in it). The password is not kept.
@@ -391,6 +413,23 @@ mod tests {
         assert_eq!(normalise_address("ws://relay.example.com:7443"), "relay.example.com:7443");
         assert_eq!(normalise_address("relay.example.com"), "relay.example.com");
         assert_eq!(normalise_address("  "), "");
+    }
+
+    #[test]
+    fn one_relay_has_one_canonical_address() {
+        let same = ["relay.example.com", "relay.example.com:443", "Relay.Example.COM", "relay.example.com.", "RELAY.example.com.:443", "https://relay.example.com/", "wss://relay.example.com:443/", " relay.example.com "];
+        for a in same {
+            assert_eq!(canonical_address(a), "relay.example.com", "{a}");
+        }
+        assert_eq!(canonical_address("relay.example.com:7443"), "relay.example.com:7443", "another port is another relay");
+        assert_eq!(canonical_address("Relay.example.com.:7443"), "relay.example.com:7443");
+        assert_eq!(canonical_address("[::1]:443"), "[::1]");
+        assert_eq!(canonical_address("[::1]:7443"), "[::1]:7443");
+        assert_eq!(canonical_address("10.0.0.2:443"), "10.0.0.2");
+        let info = |address: &str, account: &str| RelayInfo { address: address.into(), account: account.into() };
+        assert!(info("relay.example.com", "team").same(&info("Relay.Example.com:443", "team")));
+        assert!(!info("relay.example.com", "team").same(&info("relay.example.com", "other")), "another account");
+        assert!(!info("relay.example.com", "team").same(&info("relay.example.com:8443", "team")));
     }
 
     /// A TLS WebSocket echo server on localhost with a fresh certificate; returns its port and the certificate.
