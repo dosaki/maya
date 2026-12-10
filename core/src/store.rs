@@ -39,7 +39,13 @@ type OpenCodeWindows = Arc<dyn Fn(&[foreign::Proc]) -> Vec<(i32, String)> + Send
 pub struct Outside {
     pub procs: Snapshot,
     opencode: Polled,
+    /// When the listing was taken, in `GATHERED` order.
+    taken: u64,
 }
+
+/// Counts gathers, so a refresh whose listing is older than the one last
+/// merged can tell: refreshes overlap now that they gather off the lock.
+static GATHERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// OpenCode's sessions and terminals as one poll found them.
 #[derive(Default)]
@@ -81,9 +87,10 @@ impl OpenCodePoll {
 impl Gatherer {
     /// One process listing and one poll of OpenCode's server.
     pub fn gather(&self, now_ms: u64) -> Outside {
+        let taken = GATHERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let procs = (self.procs)();
         let opencode = self.opencode.poll(&procs.tree, now_ms);
-        Outside { procs, opencode }
+        Outside { procs, opencode, taken }
     }
 
     /// The poll of OpenCode's server alone, for an action on one of its cards.
@@ -135,6 +142,8 @@ pub struct Store {
     tails: TailCache,
     /// The cards of the last refresh.
     cards: Vec<Card>,
+    /// When the listing the last refresh merged was taken (`Outside::taken`).
+    merged: u64,
     /// Claude Code transcripts' running token totals.
     totals: crate::usage::TranscriptTotals,
     /// What the Claude Code status lines last recorded, every file in `maya/`.
@@ -308,6 +317,7 @@ impl Store {
             alive: Arc::new(registry::pid_alive),
             tails: TailCache::default(),
             cards: Vec::new(),
+            merged: 0,
             totals: Default::default(),
             recorded: Default::default(),
             prs: PrCache::default(),
@@ -849,8 +859,15 @@ impl Store {
         self.refresh_with(now_ms, outside)
     }
 
-    /// Builds the cards from the store's files and `outside`.
+    /// Builds the cards from the store's files and `outside`. A listing
+    /// taken before the one last merged is older than what the store has:
+    /// merged, it would drop a session found since and put back what has
+    /// gone, so the last refresh's cards stand instead.
     pub fn refresh_with(&mut self, now_ms: u64, outside: Outside) -> Vec<Card> {
+        if outside.taken < self.merged {
+            return self.cards.clone();
+        }
+        self.merged = outside.taken;
         if self.events.file_len() > self.compact_threshold_bytes || self.codex_events.file_len() > self.compact_threshold_bytes {
             self.compact_events();
         }
@@ -1400,6 +1417,29 @@ mod tests {
         let cards = store.refresh(1_000);
         assert!(cards[0].native);
         assert_eq!(counted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_refresh_that_listed_before_the_last_merged_one_does_not_overwrite_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = native_store(dir.path(), counted.clone());
+        // The first listing has no Native root above the session; the second has.
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        store = store.with_procs(move || {
+            let n = c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let parent = if n == 0 { 1 } else { 10 };
+            Snapshot { tree: vec![foreign::Proc { pid: 10, ppid: 1, tty: None, command: String::new() }, foreign::Proc { pid: 30, ppid: parent, tty: None, command: "claude".into() }], tuis: vec![] }
+        });
+        let older = store.gatherer().gather(1_000);
+        let newer = store.gatherer().gather(1_000);
+        assert!(store.refresh_with(2_000, newer)[0].native);
+        let late = store.refresh_with(2_001, older);
+        assert!(late[0].native, "the late, older listing is not merged over the newer one");
+        assert!(store.cards()[0].native);
+        // A listing taken after that merges as usual.
+        assert!(store.refresh(3_000)[0].native);
     }
 
     #[test]
