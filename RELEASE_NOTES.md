@@ -1,3 +1,9 @@
+# 0.69.3
+
+## Fixed
+
+- A session started in a Native terminal no longer fails with "command not found: claude" when Maya was opened from the Dock, at login or by a banner. Native terminals now get the same PATH as your own terminal, which includes the folders your `~/.zshrc` adds.
+
 # 0.69.2
 
 ## Fixed
