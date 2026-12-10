@@ -929,11 +929,14 @@ export function makeSendGuard(send: (text: string) => Promise<void>, lock: { inF
 
 /**
  * `lastFetchAt`: when the history was last requested (ms).
+ * `applied`: the number of the newest history read shown (see `loadTurns`).
  * `live`: the live terminal on screen and the element it was mounted in.
  * `fallback`: the timer that reads a working session's history now and then,
  * and `shown`, which does it at once when the page is shown again.
  */
-let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
+let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
+/** Numbers each history read, so an older answer never replaces a newer one. */
+let historyReads = 0;
 let progress: Progress | null = null;
 const attachments = makeAttachments();
 let unlistenDrop: (() => void) | null = null;
@@ -1280,6 +1283,7 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
   if (!current || isLive(current.model.card, theme)) return;
   const { card } = current.model;
   current.lastFetchAt = Date.now();
+  const read = ++historyReads;
   let turns: Turn[];
   try {
     turns = await invoke<Turn[]>("session_history", { sessionId: card.sessionId });
@@ -1289,6 +1293,13 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
     opts = { ...opts, force: true };
   }
   if (!current || current.model.card.sessionId !== card.sessionId) return;
+  // Two reads can be in flight (an update's and the fallback's); one that
+  // answers after a newer one was shown is older than what is on screen.
+  if (read < (current.applied ?? 0)) {
+    if (opts.force) paint({ focusInput: opts.focusInput ?? false });
+    return;
+  }
+  current.applied = read;
   const changed = !sameTurns(current.model.turns, turns);
   current.model.turns = turns;
   if (changed || opts.force) paint({ focusInput: opts.focusInput ?? false });

@@ -256,6 +256,25 @@ describe("reading the open session's history again", () => {
       }
     });
 
+    it("keeps the newer history when an older read answers after it", async () => {
+      const older: Turn[] = [{ kind: "assistant", text: "older" }];
+      const newer: Turn[] = [{ kind: "assistant", text: "newer" }];
+      const answers: ((t: Turn[]) => void)[] = [];
+      invoke.mockImplementation((cmd: string) => (cmd === "session_history" ? new Promise<Turn[]>((r) => answers.push(r)) : Promise.resolve(null)));
+      const opening = openModal(working);
+      await vi.advanceTimersByTimeAsync(0);
+      refreshModal([{ ...working, transcriptSize: 900 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answers).toHaveLength(2);
+      answers[1](newer);
+      await vi.advanceTimersByTimeAsync(0);
+      answers[0](older);
+      await opening;
+      await vi.advanceTimersByTimeAsync(0);
+      const shown = () => [...document.querySelectorAll("#modal-host .modal__history .turn__text")].map((n) => n.textContent?.trim());
+      expect(shown()).toEqual(["newer"]);
+    });
+
     it("stops reading once the window is closed", async () => {
       const opening = openModal(working);
       await vi.advanceTimersByTimeAsync(0);
