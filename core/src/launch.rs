@@ -614,6 +614,14 @@ pub fn agent_binary(name: &str) -> Option<PathBuf> {
     [home.join(".local").join("bin").join(&exe), home.join(".opencode").join("bin").join(&exe)].into_iter().find(|p| p.is_file())
 }
 
+/// Where the agents' installers put them, which `agent_binary` looks in
+/// after this process's PATH.
+#[cfg(unix)]
+pub fn install_dirs() -> Vec<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    vec![home.join(".local/bin"), home.join(".opencode/bin"), PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
+}
+
 /// The `name` binary: from this process's PATH, then the usual install
 /// locations, then the login shell's PATH.
 #[cfg(unix)]
@@ -621,10 +629,8 @@ pub fn agent_binary(name: &str) -> Option<PathBuf> {
     if let Some(p) = std::env::var("PATH").ok().and_then(|path| find_on_path(&path, name)) {
         return Some(p);
     }
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    let candidates = [home.join(".local/bin").join(name), home.join(".opencode/bin").join(name), PathBuf::from("/opt/homebrew/bin").join(name), PathBuf::from("/usr/local/bin").join(name)];
-    if let Some(p) = candidates.iter().find(|p| p.is_file()) {
-        return Some(p.clone());
+    if let Some(p) = install_dirs().into_iter().map(|d| d.join(name)).find(|p| p.is_file()) {
+        return Some(p);
     }
     let out = crate::command(LOGIN_SHELL).args(["-lc", &format!("command -v {name}")]).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
