@@ -39,7 +39,7 @@ fn machine_arg(machine: Option<String>) -> Result<String, String> {
     machine.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).ok_or_else(|| "Choose a machine first.".into())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_sessions(hub: H) -> Vec<Card> {
     hub.cards()
 }
@@ -187,7 +187,7 @@ pub fn open_pr(app: AppHandle, hub: H, session_id: String) -> Result<(), String>
     open_web(&app, &pr.url)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_machines(hub: H) -> Vec<MachineInfo> {
     hub.mirror.lock().unwrap().machines.clone()
 }
@@ -232,7 +232,7 @@ pub fn start_session(hub: H, dir: Option<String>, prompt: String, options: Launc
 }
 
 /// My Work as the hub holds it: the main's last list.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn work_state(hub: H) -> crate::hub::WorkView {
     hub.work_view()
 }
@@ -276,12 +276,12 @@ pub fn open_review_pr(app: AppHandle, hub: H, forge: Option<GitProvider>, repo: 
 }
 
 /// The main's Chat as the hub holds it: fetched on connect, then live.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_history(hub: H) -> Vec<Value> {
     hub.chat.lock().unwrap().turns.clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn brain_status(hub: H) -> Value {
     hub.chat_status()
 }
@@ -307,7 +307,7 @@ pub fn brain_stop(hub: H) {
     let _ = hub.chat_request(Request::BrainStop);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn network_status(hub: H) -> NetworkStatus {
     hub.status()
 }
@@ -319,7 +319,7 @@ pub fn listen_stop(hub: H) -> Result<NetworkStatus, String> {
 
 /// What's new at start, if anything (`maya_core::whats_new` decides). A
 /// brand-new install shows none and saves the version it started on.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn whats_new(hub: H) -> Result<Option<maya_core::whats_new::Offer>, String> {
     let (saved, existed) = {
         let s = hub.settings.lock().unwrap();
@@ -333,12 +333,12 @@ pub fn whats_new(hub: H) -> Result<Option<maya_core::whats_new::Offer>, String> 
 }
 
 /// The What's new window was closed: this version's notes have been shown.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn whats_new_seen(hub: H) -> Result<(), String> {
     hub.update_config(|c| c.last_shown_version = Some(env!("CARGO_PKG_VERSION").into())).map(|_| ())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_config(hub: H) -> Config {
     hub.settings.lock().unwrap().config.clone()
 }
@@ -387,7 +387,7 @@ fn microphone_refused(hub: &H, v: &crate::voice::Voice) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn voice_view(hub: H) -> Result<crate::voice::VoiceView, String> {
     let v = voice(&hub)?;
     v.set_offer(hub.voice_offer());
@@ -412,7 +412,7 @@ pub fn voice_open_settings(app: AppHandle) -> Result<(), String> {
     android::open_app_settings(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn voice_cancel(hub: H) -> Result<(), String> {
     voice(&hub)?.cancel();
     Ok(())
@@ -457,7 +457,7 @@ pub fn network_join(hub: H, key: String, host: String, port: u16) -> Result<Netw
     hub.join_member(&key, &host, port)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn local_addresses(app: AppHandle) -> Vec<String> {
     android::local_addresses(&app)
 }
@@ -467,7 +467,7 @@ pub fn request_battery_exemption(app: AppHandle) -> Result<(), String> {
     android::request_battery_exemption(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn notifications_allowed(app: AppHandle) -> bool {
     android::notifications_allowed(&app)
 }
@@ -540,7 +540,7 @@ mod tests {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remembered_sessions(hub: H) -> Vec<maya_core::remembered::RememberedRow> {
     hub.remembered()
 }
@@ -556,4 +556,56 @@ pub fn resume_remembered(hub: H, rows: Vec<maya_core::remembered::RememberedRow>
 pub fn forget_remembered(hub: H, rows: Vec<maya_core::remembered::RememberedRow>) {
     let hub = hub.inner().clone();
     std::thread::spawn(move || hub.forget_remembered(&rows));
+}
+
+/// Tauri runs a command that is neither `async fn` nor marked `async` on
+/// the app's main thread, where a wait on one of the hub's locks, the
+/// settings file or a call into Android freezes the whole page. These few
+/// stay there on purpose.
+#[cfg(test)]
+mod main_thread_tests {
+    /// The commands that may run on the main thread, and why.
+    const ON_MAIN_THREAD: &[(&str, &str)] = &[
+        // The main thread runs commands in the order they come.
+        ("live_input_remote", "keystrokes keep their order; it only hands them to the link"),
+        ("update_kind", "a constant"),
+        ("builtin_commands", "the phone's own copy, no lock"),
+        ("log_lines", "the log's own lock, held for one line at a time"),
+        ("log_clear", "the log's own lock, held for one line at a time"),
+        ("log_path", "a path the hub holds, no lock"),
+    ];
+
+    /// The `#[tauri::command]` functions in `text` that are not async.
+    fn sync_commands(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut lines = text.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() != "#[tauri::command]" {
+                continue;
+            }
+            let Some(sig) = lines.by_ref().map(str::trim).find(|l| !l.starts_with("#[") && !l.starts_with("//")) else { break };
+            if sig.contains("async fn") {
+                continue;
+            }
+            let name = sig.split("fn ").nth(1).and_then(|r| r.split(['(', '<']).next()).unwrap_or(sig);
+            out.push(name.to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn only_the_listed_commands_run_on_the_main_thread() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "rs") {
+                found.extend(sync_commands(&std::fs::read_to_string(&path).unwrap()));
+            }
+        }
+        found.sort();
+        let mut allowed: Vec<String> = ON_MAIN_THREAD.iter().map(|(n, _)| n.to_string()).collect();
+        allowed.sort();
+        assert_eq!(found, allowed, "a sync command runs on the main thread: mark it #[tauri::command(async)], or list it with the reason");
+    }
 }
