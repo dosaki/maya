@@ -44,10 +44,19 @@ export function coveredBy(windowOpen: () => boolean): () => boolean {
   return () => windowOpen() || document.hidden;
 }
 
-/** Paints the pane on screen once it can be seen again: its session window closed, or the page shown. */
+/**
+ * Paints the pane on screen once it can be seen again: its session window
+ * closed, or the page shown. A web view that is shown again without a
+ * `visibilitychange` (a window brought back from the menu bar) still gets
+ * focus or a `pageshow`; each paints only what missed an update, so more
+ * than one of them firing paints once.
+ */
 export function repaintWhenUncovered(panes: { uncovered(): void }, onWindowClosed: (cb: () => void) => void): void {
   onWindowClosed(() => panes.uncovered());
-  document.addEventListener("visibilitychange", () => {
+  const shown = () => {
     if (!document.hidden) panes.uncovered();
-  });
+  };
+  document.addEventListener("visibilitychange", shown);
+  window.addEventListener("focus", shown);
+  window.addEventListener("pageshow", shown);
 }

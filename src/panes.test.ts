@@ -87,4 +87,28 @@ describe("panes under a session window", () => {
     expect(board).toHaveBeenCalledTimes(3);
     delete (document as { hidden?: boolean }).hidden;
   });
+
+  it("repaint on focus too, for a page shown again without saying so", () => {
+    let hidden = true;
+    Object.defineProperty(document, "hidden", { get: () => hidden, configurable: true });
+    const board = vi.fn();
+    const panes = makePanes<"sessions">(() => "sessions", { sessions: board }, coveredBy(() => false));
+    repaintWhenUncovered(panes, () => undefined);
+    panes.paint("sessions");
+    window.dispatchEvent(new Event("focus"));
+    expect(board).not.toHaveBeenCalled();
+    // Shown again, with no visibilitychange.
+    hidden = false;
+    window.dispatchEvent(new Event("focus"));
+    expect(board).toHaveBeenCalledTimes(1);
+    // Nothing missed since: a pageshow after it paints nothing.
+    window.dispatchEvent(new Event("pageshow"));
+    expect(board).toHaveBeenCalledTimes(1);
+    hidden = true;
+    panes.paint("sessions");
+    hidden = false;
+    window.dispatchEvent(new Event("pageshow"));
+    expect(board).toHaveBeenCalledTimes(2);
+    delete (document as { hidden?: boolean }).hidden;
+  });
 });
