@@ -13,7 +13,7 @@ vi.mock("./live", () => ({
   },
 }));
 
-import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, openTermViewer, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
+import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
 import { comboLabel, defaultKeys, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
@@ -113,6 +113,38 @@ describe("historyRefetchDue", () => {
     const idle = { ...base, machine: "laptop" };
     expect(historyRefetchDue(idle, { ...idle }, 10_000, 60_000)).toBe(false);
     expect(historyRefetchDue(base, { ...base }, 10_000, 10_001)).toBe(true);
+  });
+});
+
+describe("a session window over the board", () => {
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="modal-host"></div>';
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_history" ? [] : null));
+  });
+
+  it("says while one is open, and once that it closed, not when another took its place", async () => {
+    const closed = vi.fn();
+    onSessionWindowClosed(closed);
+    expect(sessionWindowOpen()).toBe(false);
+    await openModal({ ...base, sessionId: "c1" });
+    expect(sessionWindowOpen()).toBe(true);
+    await openModal({ ...base, sessionId: "c2" });
+    await Promise.resolve();
+    expect(closed).not.toHaveBeenCalled();
+    closeModal();
+    expect(sessionWindowOpen()).toBe(false);
+    await Promise.resolve();
+    expect(closed).toHaveBeenCalledTimes(1);
+    closeModal();
+    await Promise.resolve();
+    expect(closed).toHaveBeenCalledTimes(1);
+    // A Native terminal's viewer covers it too.
+    openTermViewer(7, "/x/dev/eye");
+    expect(sessionWindowOpen()).toBe(true);
+    closeModal();
+    await Promise.resolve();
+    expect(closed).toHaveBeenCalledTimes(2);
   });
 });
 

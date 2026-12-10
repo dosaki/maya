@@ -1432,7 +1432,29 @@ export function openTermViewer(term: number, dir: string): void {
   handle.focus();
 }
 
+/** Told when no session window is open any more (see `onSessionWindowClosed`). */
+const closedListeners: (() => void)[] = [];
+
+/** True while a session's window, or the viewer of a Native terminal, is open over the board. */
+export function sessionWindowOpen(): boolean {
+  return !!current || !!bare;
+}
+
+/**
+ * Calls `cb` whenever the last session window closes, by whatever means. A
+ * window that gives way to another one (a click on a banner while one is
+ * open) is no close: the board is still covered.
+ */
+export function onSessionWindowClosed(cb: () => void): void {
+  closedListeners.push(cb);
+}
+
 export function closeModal(): void {
+  if (current || bare) {
+    queueMicrotask(() => {
+      if (!sessionWindowOpen()) for (const cb of closedListeners) cb();
+    });
+  }
   if (bare) {
     document.removeEventListener("keydown", bare.keyHandler);
     watchPanelSize(null);
