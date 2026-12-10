@@ -388,6 +388,10 @@ impl NativeHost {
                 None => cmd.env_remove(k),
             }
         }
+        // The PATH of the user's own terminal: a Maya opened from the Dock
+        // has launchd's, and `-l -c` does not read `~/.zshrc`.
+        #[cfg(unix)]
+        cmd.env("PATH", maya_core::user_path::get());
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| format!("Could not start the session: {e}"))?;
         drop(pair.slave);
         // From here on, a failure ends the program it started.
@@ -1004,6 +1008,20 @@ mod tests {
         let got = within_2s(|| has(&at.snapshot, "ready") || has(&seen.lock().unwrap().bytes, "ready"));
         host.kill_all();
         assert!(got, "neither the snapshot nor the stream showed the output");
+    }
+
+    #[test]
+    fn a_terminal_starts_with_the_users_path() {
+        let host = NativeHost::new(BATCH);
+        // It waits for a line, so the viewer is attached before it prints.
+        let term = sh(&host, "read l; printf 'P=%s=P' \"$PATH\"; cat");
+        let (seen, sink) = collector();
+        host.attach(term, SCROLLBACK, sink).unwrap();
+        host.write(term, b"go\n").unwrap();
+        let want = format!("P={}=P", maya_core::user_path::get());
+        let got = within_5s(|| has(&seen.lock().unwrap().bytes, &want));
+        host.kill_all();
+        assert!(got, "the terminal's PATH is not {want}: {}", String::from_utf8_lossy(&seen.lock().unwrap().bytes));
     }
 
     #[test]

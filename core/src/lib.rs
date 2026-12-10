@@ -50,6 +50,8 @@ pub mod terminal_tmux;
 mod test_script;
 pub mod transcript;
 pub mod usage;
+#[cfg(unix)]
+pub mod user_path;
 pub mod tty;
 pub mod update;
 pub mod voice_server;

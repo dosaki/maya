@@ -2560,6 +2560,12 @@ pub fn run() {
             let click_handle = app.handle().clone();
             notify::install_click_hook(move |click| banner_clicked(&click_handle, click));
             native_app::tell_unseen_ends(app.handle().clone());
+            // Asks the login shell for the user's PATH now, which can take
+            // seconds, so the first Native terminal does not wait for it.
+            #[cfg(unix)]
+            std::thread::spawn(|| {
+                maya_core::user_path::get();
+            });
             #[cfg(target_os = "macos")]
             dock::set_dock_icon();
             // Cmd+Q, the Dock's Quit and AppleScript end AppKit directly;
