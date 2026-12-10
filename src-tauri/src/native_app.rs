@@ -53,8 +53,9 @@ fn decode_input(data: &str) -> Result<Vec<u8>, String> {
 /// Off the main thread: the snapshot can hold 10,000 lines.
 #[tauri::command(async)]
 pub fn native_attach(state: TauriState<AppState>, pid: i32, on_frame: Channel<NativeFrame>) -> Result<NativeAttached, String> {
-    // The store lock ends with this statement: attaching must not hold it.
-    let tree = state.store.lock().unwrap().process_tree();
+    // The store lock ends with this statement: listing and attaching must not hold it.
+    let tree = state.store.lock().unwrap().tree_source();
+    let tree = tree();
     let term = term_for_pid(&tree, pid).ok_or(NOT_RUNNING)?;
     attach(term, on_frame)
 }

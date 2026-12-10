@@ -96,9 +96,13 @@ impl Executor for CliExecutor {
     }
 
     fn board(&self) -> (Vec<Card>, Vec<String>) {
+        // The processes are listed without the store's lock, held only to merge.
+        let gatherer = self.store.lock().unwrap().gatherer();
+        let now = now_ms();
+        let outside = gatherer.gather(now);
         let (mut cards, root, ttys) = {
             let mut s = self.store.lock().unwrap();
-            let cards = s.refresh(now_ms());
+            let cards = s.refresh_with(now, outside);
             let ttys: Vec<Option<String>> = cards.iter().map(|c| s.session(&c.session_id).and_then(|r| r.tty).or_else(|| s.foreign(&c.session_id).and_then(|f| f.tty))).collect();
             (cards, s.config.projects_dir_path(), ttys)
         };

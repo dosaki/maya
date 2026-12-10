@@ -85,7 +85,12 @@ fn unless_poisoned<T, R: Default>(m: &Mutex<T>, f: impl FnOnce(&mut T) -> R) -> 
 /// terminals a card shows, so `starting` comes after it. A store whose lock
 /// is poisoned has no cards to ask about.
 fn working_now(app: &AppHandle) -> Vec<String> {
-    let cards = unless_poisoned(&app.state::<AppState>().store, |store| store.refresh(crate::now_ms()));
+    let store = &app.state::<AppState>().store;
+    // The processes are listed without the lock, which is held only to merge.
+    let Ok(gatherer) = store.lock().map(|s| s.gatherer()) else { return Vec::new() };
+    let now = crate::now_ms();
+    let outside = gatherer.gather(now);
+    let cards = unless_poisoned(store, |store| store.refresh_with(now, outside));
     stopping(&cards, &crate::native::HOST.starting())
 }
 
@@ -114,7 +119,7 @@ pub fn ask_if_needed(app: &AppHandle, agreed: bool) -> bool {
 /// update's restart.
 #[tauri::command(async)]
 pub fn native_working(state: tauri::State<'_, AppState>) -> Vec<String> {
-    let cards = state.store.lock().unwrap().refresh(crate::now_ms());
+    let cards = maya_core::store::Store::refresh_shared(&state.store, crate::now_ms());
     stopping(&cards, &crate::native::HOST.starting())
 }
 

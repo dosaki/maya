@@ -1,9 +1,6 @@
 //! The terminal device a process runs on: on Linux from `/proc/<pid>/fd/0`,
-//! else (and as the fallback) from `ps`; and the terminal tab's above any
-//! shell wrapper.
-
-#[cfg(unix)]
-use std::process::Command;
+//! else (and as the fallback) from the process listing (`procs`); and the
+//! terminal tab's above any shell wrapper.
 
 /// Turns `ps -o tty= -p <pid>` output into `/dev/ttysNNN` (macOS) or
 /// `/dev/pts/N` (Linux). `??` (macOS), `?` (Linux) and `-` mean none.
@@ -61,26 +58,35 @@ pub fn tty_for_pid(pid: i32) -> Result<String, String> {
     }
 }
 
+/// `tty_for_pid` with the process tree already listed (unused on Windows,
+/// where a console is found per process).
+#[cfg(windows)]
+pub fn tty_for_pid_in(_procs: &[crate::foreign::Proc], pid: i32) -> Result<String, String> {
+    tty_for_pid(pid)
+}
+
 /// The terminal device hosting `pid`: its own, or its terminal tab's when a
 /// shell wrapper sits between them (`outer_tty`).
 #[cfg(unix)]
 pub fn tty_for_pid(pid: i32) -> Result<String, String> {
-    own_tty(pid).map(|t| outer_tty(&crate::foreign::list_process_tree(), &t))
+    tty_for_pid_in(&crate::procs::list(false).tree, pid)
 }
 
-/// The terminal device `pid` itself runs on.
+/// `tty_for_pid` with the process tree already listed.
 #[cfg(unix)]
-fn own_tty(pid: i32) -> Result<String, String> {
+pub fn tty_for_pid_in(procs: &[crate::foreign::Proc], pid: i32) -> Result<String, String> {
+    own_tty(procs, pid).map(|t| outer_tty(procs, &t))
+}
+
+/// The terminal device `pid` itself runs on: on Linux its stdin's, else
+/// (and as the fallback) the one `procs` gives it.
+#[cfg(unix)]
+fn own_tty(procs: &[crate::foreign::Proc], pid: i32) -> Result<String, String> {
     #[cfg(target_os = "linux")]
     if let Some(t) = tty_from_proc(pid) {
         return Ok(t);
     }
-    let ps = Command::new("ps")
-        .args(["-o", "tty=", "-p", &pid.to_string()])
-        .output()
-        .map_err(|e| format!("could not run ps: {e}"))?;
-    let stdout = String::from_utf8_lossy(&ps.stdout);
-    tty_from_ps(&stdout).ok_or_else(|| format!("no tty for process {pid}"))
+    procs.iter().find(|p| p.pid == pid).and_then(|p| p.tty.clone()).ok_or_else(|| format!("no tty for process {pid}"))
 }
 
 #[cfg(test)]
@@ -144,6 +150,18 @@ mod tests {
     fn a_wrapper_inside_a_wrapper_leads_to_the_outermost_tty() {
         let procs = crate::foreign::parse_ps_tree(&format!("{WRAPPED}31000 30083 ttys019 zsh (kiro-cli-term)\n31001 31000 ttys040 /bin/zsh\n31002 31001 ttys040 codex\n"));
         assert_eq!(outer_tty(&procs, "/dev/ttys040"), "/dev/ttys001");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pids_tty_from_a_listing_is_its_terminal_tabs_and_an_unlisted_pid_has_none() {
+        let procs = crate::foreign::parse_ps_tree(WRAPPED);
+        // Linux reads a live pid's stdin first: these pids are made up, so far above any real one.
+        let procs: Vec<_> = procs.into_iter().map(|mut p| { p.pid += 1_900_000_000; p.ppid += 1_900_000_000; p }).collect();
+        assert_eq!(tty_for_pid_in(&procs, 1_900_030_083), Ok("/dev/ttys001".to_string()), "a wrapped shell's agent");
+        assert_eq!(tty_for_pid_in(&procs, 1_900_088_321), Ok("/dev/ttys003".to_string()));
+        assert!(tty_for_pid_in(&procs, 1_900_013_266).is_err(), "Terminal itself has no tty");
+        assert!(tty_for_pid_in(&procs, 1_999_999_999).is_err(), "not listed");
     }
 
     #[test]

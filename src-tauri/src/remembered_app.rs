@@ -32,7 +32,7 @@ pub(crate) fn publish(app: &AppHandle) {
 #[tauri::command(async)]
 pub(crate) fn remembered_sessions(state: TauriState<AppState>) -> Vec<RememberedRow> {
     // A session that outlived a restart of Maya alone leaves the list on this refresh.
-    crate::local_cards(&mut state.store.lock().unwrap());
+    crate::local_cards(&state.store);
     rows(&state)
 }
 

@@ -88,22 +88,11 @@ pub fn tui_processes(ps: &str) -> Vec<(i32, String, Harness)> {
     let mut out = Vec::new();
     for line in ps.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(pid), Some(tty), Some(cmd)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        if tty == "??" || tty == "?" || tty == "-" {
-            continue;
-        }
+        let (Some(pid), Some(tty)) = (parts.next(), parts.next()) else { continue };
         let Ok(pid) = pid.parse::<i32>() else { continue };
-        let base = cmd.rsplit('/').next().unwrap_or(cmd);
-        let harness = match base {
-            "codex" => Harness::Codex,
-            "agy" => Harness::Antigravity,
-            _ => continue,
-        };
-        // Helpers such as `codex app-server` are not sessions.
-        if harness == Harness::Codex && parts.clone().next() == Some("app-server") {
-            continue;
+        if let Some(harness) = crate::procs::tui_of(tty, after_tokens(line, 2)) {
+            out.push((pid, format!("/dev/{tty}"), harness));
         }
-        out.push((pid, format!("/dev/{tty}"), harness));
     }
     out
 }
@@ -128,12 +117,7 @@ pub fn list_tui_processes() -> Vec<(i32, String, Harness)> {
 
 #[cfg(unix)]
 pub fn list_tui_processes() -> Vec<(i32, String, Harness)> {
-    crate::command("ps")
-        .args(["-axo", "pid=,tty=,command="])
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| tui_processes(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
+    crate::procs::snapshot().tuis
 }
 
 /// A process with its parent, terminal and program, from
@@ -164,23 +148,14 @@ pub fn parse_ps_tree(ps: &str) -> Vec<Proc> {
         .filter_map(|line| {
             let mut parts = line.split_whitespace();
             let (pid, ppid, tty) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?);
-            // The program: after the last `/` of its path, up to any argument.
-            let program = after_tokens(line, 3);
-            let base = program.rsplit('/').next().unwrap_or(program);
-            let command = base.split_whitespace().next().unwrap_or("").to_string();
-            Some(Proc { pid, ppid, tty: crate::tty::tty_from_ps(tty), command })
+            Some(Proc { pid, ppid, tty: crate::tty::tty_from_ps(tty), command: crate::procs::program_of(after_tokens(line, 3)) })
         })
         .collect()
 }
 
 #[cfg(unix)]
 pub fn list_process_tree() -> Vec<Proc> {
-    crate::command("ps")
-        .args(["-axo", "pid=,ppid=,tty=,comm="])
-        .stdin(Stdio::null())
-        .output()
-        .map(|o| parse_ps_tree(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default()
+    crate::procs::list(false).tree
 }
 
 /// On Windows a console is found per process, by attaching to it (see
