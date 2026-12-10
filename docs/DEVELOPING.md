@@ -450,7 +450,10 @@ What is different on Linux, and where:
   ElevenLabs key is in GNOME Keyring through `secret-tool`, and playback
   is `paplay`, else `ffplay` (`src-tauri/src/voice.rs`); `aplay` cannot
   decode MP3.
-- **Other agents.** As on macOS: `ps` and `lsof`.
+- **Other agents.** `lsof`, and one `ps` per refresh for the process
+  tree, with the command lines of the processes on a terminal read from
+  `/proc` (`core/src/procs.rs`; macOS reads the kernel's process list
+  instead of running `ps`).
 - **Ear.** `ear-rs/`, as on Windows: the microphone through cpal's ALSA
   host (PipeWire and PulseAudio show as ALSA devices), whisper.cpp built
   in. Settings offers only *Built-in (Whisper)* (`src/platform.ts`).

@@ -820,7 +820,7 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
         return;
     }
     let machine = this_name(&state);
-    let cards = if claimed.iter().any(|c| c.op.origin.is_some()) { crate::local_cards(&mut state.store.lock().unwrap()) } else { vec![] };
+    let cards = if claimed.iter().any(|c| c.op.origin.is_some()) { crate::local_cards(&state.store) } else { vec![] };
     let waiting = run_claimed(
         claimed,
         |op| resolve(op, &machine, &cards),

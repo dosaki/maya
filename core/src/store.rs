@@ -11,8 +11,10 @@ use crate::registry::{self, RegistrySession};
 use crate::state::{derive, DeriveInput, Prose};
 use crate::transcript::TailCache;
 use crate::usage::{AccountLimits, SessionUsage};
+use crate::procs::Snapshot;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// What finds the sessions of `(pid, tty, harness)` processes, given the
 /// Codex and Antigravity folders.
@@ -20,6 +22,70 @@ type Discover = dyn Fn(&[(i32, String, Harness)], &Path, &Path) -> Vec<ForeignSe
 
 /// Told the roots of the Native terminals a refresh found cards under.
 pub type NativeSeen = Box<dyn Fn(&[i32]) + Send>;
+
+/// Lists the machine's processes (`procs::snapshot`); replaceable in tests.
+pub type ProcsSource = Arc<dyn Fn() -> Snapshot + Send + Sync>;
+
+/// Whether a pid runs.
+type Alive = Arc<dyn Fn(i32) -> bool + Send + Sync>;
+
+/// The open OpenCode terminals as `(pid, folder)`, from the process tree.
+type OpenCodeWindows = Arc<dyn Fn(&[foreign::Proc]) -> Vec<(i32, String)> + Send + Sync>;
+
+/// What a refresh reads from outside the store: the processes, and the
+/// sessions OpenCode's server has. `Gatherer::gather` reads it without the
+/// store's lock, which `ps` (up to 0.4 s on macOS) and a slow server would
+/// otherwise hold for every command waiting on the store.
+pub struct Outside {
+    pub procs: Snapshot,
+    opencode: Polled,
+}
+
+/// OpenCode's sessions and terminals as one poll found them.
+#[derive(Default)]
+struct Polled {
+    fetched: Vec<crate::opencode::Fetched>,
+    windows: Vec<(i32, String)>,
+}
+
+/// Reads what a refresh needs from outside the store. Made under the
+/// store's lock (`Store::gatherer`), run without it.
+pub struct Gatherer {
+    procs: ProcsSource,
+    opencode: OpenCodePoll,
+}
+
+/// How to poll OpenCode's server, taken from the store.
+struct OpenCodePoll {
+    state_file: PathBuf,
+    alive: Alive,
+    windows: OpenCodeWindows,
+    data_dir: String,
+    timeout_ms: u64,
+}
+
+impl OpenCodePoll {
+    /// OpenCode's sessions, asked of its server while it runs (none
+    /// otherwise), with the terminals open on them.
+    fn poll(&self, tree: &[foreign::Proc], now_ms: u64) -> Polled {
+        let Some(svc) = crate::opencode::read_service(&self.state_file).filter(|s| (self.alive)(s.pid)) else { return Polled::default() };
+        let client = crate::opencode::Client::for_poll(&svc);
+        let windows = (self.windows)(tree);
+        // The context limit comes from the listing when one has landed; a refresh never waits for it.
+        let models: Vec<crate::agents::ModelInfo> = crate::agents::cached().unwrap_or_default().into_iter().find(|a| a.harness == Harness::OpenCode).map(|a| a.models).unwrap_or_default();
+        let fetched = crate::opencode::fetch(&client, svc.pid, &windows, &self.data_dir, now_ms, self.timeout_ms, |p, m| models.iter().find(|x| x.id == format!("{p}/{m}")).and_then(|x| x.context));
+        Polled { fetched, windows }
+    }
+}
+
+impl Gatherer {
+    /// One process listing and one poll of OpenCode's server.
+    pub fn gather(&self, now_ms: u64) -> Outside {
+        let procs = (self.procs)();
+        let opencode = self.opencode.poll(&procs.tree, now_ms);
+        Outside { procs, opencode }
+    }
+}
 
 pub struct Store {
     claude_dir: PathBuf,
@@ -33,7 +99,9 @@ pub struct Store {
     /// wherever the platform keeps it).
     opencode_state_file: PathBuf,
     /// The open OpenCode terminals as `(pid, folder)`; replaceable in tests.
-    opencode_windows: Box<dyn Fn() -> Vec<(i32, String)> + Send>,
+    opencode_windows: OpenCodeWindows,
+    /// The OpenCode terminals the last poll found.
+    opencode_windows_seen: Vec<(i32, String)>,
     /// The pids of the programs Maya started in terminals she hosts; a
     /// session under one of them is Native. Replaced by the native host.
     native_roots: Box<dyn Fn() -> Vec<i32> + Send>,
@@ -45,18 +113,17 @@ pub struct Store {
     /// Sessions of other harnesses, keyed by pid, kept between refreshes so
     /// `lsof` runs once per process rather than every five seconds.
     foreign: std::collections::HashMap<i32, ForeignSession>,
-    /// The process lister, replaceable in tests.
-    processes: Box<dyn Fn() -> Vec<(i32, String, Harness)> + Send>,
-    /// The process tree (pid, parent, tty), for agents whose session files
-    /// name a pid with no terminal of its own; replaceable in tests.
-    process_tree: Box<dyn Fn() -> Vec<foreign::Proc> + Send>,
+    /// The process lister (the Codex and Antigravity TUIs, and the tree of
+    /// pid, parent and tty for agents whose session files name a pid with
+    /// no terminal of its own); replaceable in tests.
+    procs: ProcsSource,
     /// Finds the sessions of processes not yet known, from the Codex and
     /// Antigravity folders; replaceable in tests, where no `lsof` can.
     discover: Box<Discover>,
     events: EventLog,
     codex_events: EventLog,
     pub config: Config,
-    alive: Box<dyn Fn(i32) -> bool + Send>,
+    alive: Alive,
     tails: TailCache,
     /// Claude Code transcripts' running token totals.
     totals: crate::usage::TranscriptTotals,
@@ -194,16 +261,12 @@ pub(crate) fn opencode_state_file(home: &Path) -> PathBuf {
 /// The open OpenCode terminals: `opencode` processes on a tty, with the
 /// folder each was opened in. Windows reads no process's folder.
 #[cfg(unix)]
-fn opencode_windows() -> Vec<(i32, String)> {
-    foreign::list_process_tree()
-        .into_iter()
-        .filter(|p| p.command == "opencode" && p.tty.is_some())
-        .filter_map(|p| Some((p.pid, foreign::proc_info(p.pid).cwd?)))
-        .collect()
+fn opencode_windows(tree: &[foreign::Proc]) -> Vec<(i32, String)> {
+    tree.iter().filter(|p| p.command == "opencode" && p.tty.is_some()).filter_map(|p| Some((p.pid, foreign::proc_info(p.pid).cwd?))).collect()
 }
 
 #[cfg(windows)]
-fn opencode_windows() -> Vec<(i32, String)> {
+fn opencode_windows(_tree: &[foreign::Proc]) -> Vec<(i32, String)> {
     vec![]
 }
 
@@ -223,16 +286,16 @@ impl Store {
             // `~/Library/Application Support` on macOS, `~/.local/share` on Linux, `%LOCALAPPDATA%` on Windows.
             kiro_run_dir: dirs::data_local_dir().unwrap_or_else(|| home.join(".local/share")).join("kiro-cli/run"),
             opencode_state_file: opencode_state_file(&home),
-            opencode_windows: Box::new(opencode_windows),
+            opencode_windows: Arc::new(opencode_windows),
+            opencode_windows_seen: Vec::new(),
             native_roots: Box::new(Vec::new),
             native_seen: Box::new(|_| ()),
             opencode: Vec::new(),
             foreign: std::collections::HashMap::new(),
-            processes: Box::new(foreign::list_tui_processes),
-            process_tree: Box::new(foreign::list_process_tree),
+            procs: Arc::new(crate::procs::snapshot),
             discover: Box::new(discover_sessions),
             config,
-            alive: Box::new(registry::pid_alive),
+            alive: Arc::new(registry::pid_alive),
             tails: TailCache::default(),
             totals: Default::default(),
             recorded: Default::default(),
@@ -263,15 +326,14 @@ impl Store {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_alive(mut self, alive: impl Fn(i32) -> bool + Send + 'static) -> Self {
-        self.alive = Box::new(alive);
+    pub fn with_alive(mut self, alive: impl Fn(i32) -> bool + Send + Sync + 'static) -> Self {
+        self.alive = Arc::new(alive);
         // Tests never see the machine's real codex/agy/grok sessions.
-        self.processes = Box::new(Vec::new);
-        self.process_tree = Box::new(Vec::new);
+        self.procs = Arc::new(Snapshot::default);
         self.grok_dir = PathBuf::from("/nonexistent/grok");
         self.kiro_dir = PathBuf::from("/nonexistent/kiro");
         self.opencode_state_file = PathBuf::from("/nonexistent/state/opencode/service.json");
-        self.opencode_windows = Box::new(Vec::new);
+        self.opencode_windows = Arc::new(|_| Vec::new());
         // Nor do they list the machine's agents, which runs each one.
         self.agents = std::sync::Arc::new(|| vec![crate::agents::claude()]);
         self
@@ -314,14 +376,14 @@ impl Store {
         self.kiro_dir = agy_dir.join("no-kiro");
         let pids: Vec<(i32, String, Harness)> = sessions.iter().map(|s| (s.pid, s.tty.clone().unwrap_or_default(), s.harness)).collect();
         self.foreign = sessions.into_iter().map(|s| (s.pid, s)).collect();
-        self.processes = Box::new(move || pids.clone());
+        self.set_tuis(pids);
         self
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_opencode(mut self, state_dir: PathBuf, windows: Vec<(i32, String)>) -> Self {
         self.opencode_state_file = crate::opencode::service_file(&state_dir);
-        self.opencode_windows = Box::new(move || windows.clone());
+        self.opencode_windows = Arc::new(move |_| windows.clone());
         self
     }
 
@@ -353,7 +415,12 @@ impl Store {
     /// Every process with its parent and tty, for walking from a session's
     /// tty to its terminal tab's (`tty::outer_tty`).
     pub fn process_tree(&self) -> Vec<foreign::Proc> {
-        (self.process_tree)()
+        (self.procs)().tree
+    }
+
+    /// Where the process listing comes from, to call without the store's lock.
+    pub fn procs_source(&self) -> ProcsSource {
+        self.procs.clone()
     }
 
     /// Where to ask for the pids of the programs Maya hosts, once per refresh.
@@ -366,23 +433,38 @@ impl Store {
         self.native_seen = seen;
     }
 
-    /// The newest OpenCode terminal open on `dir`.
+    /// The newest OpenCode terminal open on `dir`, as the last poll of
+    /// OpenCode's server found them.
     pub fn opencode_window(&self, dir: &str) -> Option<i32> {
-        (self.opencode_windows)().into_iter().filter(|(_, d)| d == dir).map(|(pid, _)| pid).max()
+        self.opencode_windows_seen.iter().filter(|(_, d)| d == dir).map(|(pid, _)| *pid).max()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_kiro(mut self, sessions_dir: PathBuf, run_dir: PathBuf, procs: Vec<foreign::Proc>) -> Self {
         self.kiro_dir = sessions_dir;
         self.kiro_run_dir = run_dir;
-        self.process_tree = Box::new(move || procs.clone());
-        self
+        self.with_process_tree(procs)
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_process_tree(mut self, procs: Vec<foreign::Proc>) -> Self {
-        self.process_tree = Box::new(move || procs.clone());
+    pub fn with_process_tree(mut self, tree: Vec<foreign::Proc>) -> Self {
+        let prev = self.procs.clone();
+        self.procs = Arc::new(move || Snapshot { tree: tree.clone(), ..prev() });
         self
+    }
+
+    /// Lists the machine's processes with `procs`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_procs(mut self, procs: impl Fn() -> Snapshot + Send + Sync + 'static) -> Self {
+        self.procs = Arc::new(procs);
+        self
+    }
+
+    /// Lists `tuis` as the machine's Codex and Antigravity TUIs, keeping the tree.
+    #[cfg(any(test, feature = "test-support"))]
+    fn set_tuis(&mut self, tuis: Vec<(i32, String, Harness)>) {
+        let prev = self.procs.clone();
+        self.procs = Arc::new(move || Snapshot { tuis: tuis.clone(), ..prev() });
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -400,14 +482,15 @@ impl Store {
     pub fn with_processes(mut self, sessions: Vec<ForeignSession>) -> Self {
         let mut pids: Vec<(i32, String, Harness)> = self.foreign.values().map(|s| (s.pid, s.tty.clone().unwrap_or_default(), s.harness)).collect();
         pids.extend(sessions.iter().map(|s| (s.pid, s.tty.clone().unwrap_or_default(), s.harness)));
-        self.processes = Box::new(move || pids.clone());
+        self.set_tuis(pids);
         self.discover = Box::new(move |fresh, _, _| sessions.iter().filter(|s| fresh.iter().any(|p| p.0 == s.pid)).cloned().collect());
         self
     }
 
-    /// Re-discovers foreign sessions: new pids are looked up, gone pids dropped.
-    fn refresh_foreign(&mut self) {
-        let procs = (self.processes)();
+    /// Re-discovers foreign sessions from `snapshot`: new pids are looked
+    /// up, gone pids dropped.
+    fn refresh_foreign(&mut self, snapshot: &Snapshot) {
+        let procs = snapshot.tuis.clone();
         let live: std::collections::HashSet<i32> = procs.iter().map(|p| p.0).collect();
         self.foreign.retain(|pid, _| live.contains(pid));
         // On Windows an agy process's log is re-read every refresh, cheaply, so
@@ -420,7 +503,7 @@ impl Store {
             }
         }
         // Grok keeps a registry of its own: cheap to read every refresh.
-        let grok = foreign::grok_sessions(&self.grok_dir, &*self.alive, &|pid| crate::tty::tty_for_pid(pid).ok());
+        let grok = foreign::grok_sessions(&self.grok_dir, &*self.alive, &|pid| crate::tty::tty_for_pid_in(&snapshot.tree, pid).ok());
         let grok_pids: std::collections::HashSet<i32> = grok.iter().map(|s| s.pid).collect();
         self.foreign.retain(|pid, s| s.harness != Harness::Grok || grok_pids.contains(pid));
         for s in grok {
@@ -428,7 +511,7 @@ impl Store {
             self.foreign.entry(s.pid).and_modify(|e| e.name = s.name.clone()).or_insert(s);
         }
         // Kiro's locks name a pid too, and its title changes with `/rename`.
-        let kiro = foreign::kiro_sessions(&self.kiro_dir, &(self.process_tree)(), std::process::id() as i32);
+        let kiro = foreign::kiro_sessions(&self.kiro_dir, &snapshot.tree, std::process::id() as i32);
         let kiro_pids: std::collections::HashSet<i32> = kiro.iter().map(|s| s.pid).collect();
         self.foreign.retain(|pid, s| s.harness != Harness::Kiro || kiro_pids.contains(pid));
         for s in kiro {
@@ -659,14 +742,47 @@ impl Store {
         std::fs::read_to_string(self.claude_dir.join("settings.json")).map(|t| crate::context::default_is_1m(&t)).unwrap_or(false)
     }
 
+    /// What reads the processes and OpenCode's server for a refresh,
+    /// to run without the store's lock.
+    pub fn gatherer(&self) -> Gatherer {
+        Gatherer {
+            procs: self.procs.clone(),
+            opencode: OpenCodePoll {
+                state_file: self.opencode_state_file.clone(),
+                alive: self.alive.clone(),
+                windows: self.opencode_windows.clone(),
+                data_dir: self.claude_dir.join("maya").to_string_lossy().into_owned(),
+                timeout_ms: self.config.completed_timeout_ms(),
+            },
+        }
+    }
+
+    /// Refreshes the store behind `store`, holding its lock only to merge:
+    /// the processes and OpenCode's server are read without it, so commands
+    /// waiting on the store wait for the merge alone.
+    pub fn refresh_shared(store: &Mutex<Store>, now_ms: u64) -> Vec<Card> {
+        let gatherer = store.lock().unwrap().gatherer();
+        let outside = gatherer.gather(now_ms);
+        store.lock().unwrap().refresh_with(now_ms, outside)
+    }
+
+    /// Reads everything, the processes and OpenCode's server included, then
+    /// builds the cards. Holding the store's lock across this holds it
+    /// across `gather`: shared, use `refresh_shared`.
     pub fn refresh(&mut self, now_ms: u64) -> Vec<Card> {
+        let outside = self.gatherer().gather(now_ms);
+        self.refresh_with(now_ms, outside)
+    }
+
+    /// Builds the cards from the store's files and `outside`.
+    pub fn refresh_with(&mut self, now_ms: u64, outside: Outside) -> Vec<Card> {
         if self.events.file_len() > self.compact_threshold_bytes || self.codex_events.file_len() > self.compact_threshold_bytes {
             self.compact_events();
         }
         let default_1m = self.default_window_is_1m();
         let _ = self.events.read_new();
         let _ = self.codex_events.read_new();
-        self.refresh_foreign();
+        self.refresh_foreign(&outside.procs);
         let sessions = self.registry();
         let mut cards = Vec::with_capacity(sessions.len() + self.foreign.len());
         let mut paths = Vec::with_capacity(sessions.len());
@@ -758,17 +874,8 @@ impl Store {
             }
         }
         // OpenCode's sessions live in its server: asked on every refresh while it runs.
-        self.opencode = match self.opencode_service() {
-            Some(svc) => {
-                let client = crate::opencode::Client::for_poll(&svc);
-                let windows = (self.opencode_windows)();
-                let data_dir = self.claude_dir.join("maya").to_string_lossy().into_owned();
-                // The context limit comes from the listing when one has landed; a refresh never waits for it.
-                let models: Vec<crate::agents::ModelInfo> = crate::agents::cached().unwrap_or_default().into_iter().find(|a| a.harness == Harness::OpenCode).map(|a| a.models).unwrap_or_default();
-                crate::opencode::fetch(&client, svc.pid, &windows, &data_dir, now_ms, timeout, |p, m| models.iter().find(|x| x.id == format!("{p}/{m}")).and_then(|x| x.context))
-            }
-            None => vec![],
-        };
+        self.opencode = outside.opencode.fetched;
+        self.opencode_windows_seen = outside.opencode.windows;
         cards.extend(self.opencode.iter().map(|f| {
             let mut card = f.card.clone();
             card.pr = self.prs.get(&card.cwd);
@@ -780,7 +887,7 @@ impl Store {
         }
         let roots = (self.native_roots)();
         if !roots.is_empty() {
-            let parents = crate::native::parents(&self.process_tree());
+            let parents = crate::native::parents(&outside.procs.tree);
             let mut seen = Vec::new();
             for card in &mut cards {
                 let root = crate::native::root_of(card.pid, &roots, &parents);
@@ -1197,6 +1304,54 @@ mod tests {
         assert!(tail.working);
         assert_eq!(tail.last_agent_text.as_deref(), Some("Hi"));
         assert_eq!(foreign::turns_for(&found[0], 10).len(), 1);
+    }
+
+    /// A store over one idle Claude Code session `a` (pid 30) running under
+    /// the Native root 10, whose process listings `counted` counts.
+    fn native_store(dir: &Path, counted: Arc<std::sync::atomic::AtomicUsize>) -> Store {
+        std::fs::create_dir_all(dir.join("sessions")).unwrap();
+        std::fs::write(dir.join("sessions/30.json"), r#"{"pid":30,"sessionId":"a","cwd":"/Users/x/dev/eye","name":"n","status":"idle","startedAt":1,"statusUpdatedAt":100}"#).unwrap();
+        let tree = vec![foreign::Proc { pid: 10, ppid: 1, tty: None, command: String::new() }, foreign::Proc { pid: 30, ppid: 10, tty: Some("/dev/ttys004".into()), command: "claude".into() }];
+        let mut store = Store::new(dir.to_path_buf()).with_alive(|_| true).with_procs(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Snapshot { tree: tree.clone(), tuis: vec![] }
+        });
+        store.set_native_roots(Box::new(|| vec![10]));
+        store
+    }
+
+    #[test]
+    fn a_refresh_lists_the_processes_once_for_everything_that_needs_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = native_store(dir.path(), counted.clone());
+        // Kiro's locks and Grok's registry read the tree too.
+        let kiro = dir.path().join("kiro");
+        std::fs::create_dir_all(&kiro).unwrap();
+        store.kiro_dir = kiro;
+        let cards = store.refresh(1_000);
+        assert!(cards[0].native);
+        assert_eq!(counted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_shared_refresh_lists_the_processes_without_the_stores_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shared: Arc<std::sync::OnceLock<Arc<Mutex<Store>>>> = Arc::new(std::sync::OnceLock::new());
+        let free = Arc::new(Mutex::new(Vec::new()));
+        let (s, f) = (shared.clone(), free.clone());
+        let store = native_store(dir.path(), counted).with_procs(move || {
+            if let Some(store) = s.get() {
+                f.lock().unwrap().push(store.try_lock().is_ok());
+            }
+            Snapshot::default()
+        });
+        let store = shared.get_or_init(|| Arc::new(Mutex::new(store))).clone();
+        Store::refresh_shared(&store, 1_000);
+        assert_eq!(*free.lock().unwrap(), [true], "the listing ran with the lock free");
+        store.lock().unwrap().refresh(2_000);
+        assert_eq!(*free.lock().unwrap(), [true, false], "a plain refresh holds it");
     }
 
     #[test]

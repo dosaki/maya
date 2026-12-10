@@ -35,10 +35,11 @@ impl LiveTerms for NativeTerms {
     fn attach(&self, session: &str, sink: EventSink) -> Result<TermOpened, String> {
         let state = self.app.state::<AppState>();
         // The store lock ends with this statement: attaching must not hold it.
-        let (card, tree) = {
+        let (card, procs) = {
             let mut store = state.store.lock().unwrap();
-            (store.card_for(session, now_ms()), store.process_tree())
+            (store.card_for(session, now_ms()), store.procs_source())
         };
+        let tree = procs().tree;
         let term = card.and_then(|c| term_for_pid(&tree, c.pid)).ok_or(NOT_RUNNING)?;
         let sink: Sink = Box::new(move |frame| sink(event_of(frame)));
         let attached = HOST.attach(term, REMOTE_LINES, sink)?;

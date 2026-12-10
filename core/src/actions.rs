@@ -754,9 +754,8 @@ fn open_session(l: &Local, target: &Path, how: &str, prompt: &str, options: &lau
     // discovery: one started by hand seconds ago, not yet looked up by a
     // refresh, would otherwise look new and take the name.
     let known = {
-        let mut store = l.store.lock().unwrap();
-        store.refresh(now_ms());
-        store.live_session_ids()
+        Store::refresh_shared(l.store, now_ms());
+        l.store.lock().unwrap().live_session_ids()
     };
     let terminal = l.terminal.open(&launch::session_command(target, &file, options, grok_id.as_deref()), target, &tmux_label())?;
     if let (Some(name), false) = (options.chosen_name(), options.agent == model::Harness::ClaudeCode) {
@@ -1028,9 +1027,8 @@ fn launch_in_clone(l: &Local, agent: model::Harness, clones: &Path, dir: &Path, 
     let file = launch::write_prompt_file(&maya_dir, prompt)?;
     let grok_id = (agent == model::Harness::Grok).then(launch::new_session_uuid);
     let known = {
-        let mut store = l.store.lock().unwrap();
-        store.refresh(now_ms());
-        store.live_session_ids()
+        Store::refresh_shared(l.store, now_ms());
+        l.store.lock().unwrap().live_session_ids()
     };
     let command = crate::reviews::shell_command(agent, dir, clones, &steps, session, &file, grok_id.as_deref());
     l.terminal.open_for_folder(&command, clones, dir, &tmux_label())?;

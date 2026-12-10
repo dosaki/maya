@@ -230,7 +230,7 @@ pub fn run_on(mut store: Store, agents: fn() -> Vec<AgentInfo>, terminal: Arc<dy
         let mut seen = config_stamp(&path);
         std::thread::spawn(move || {
             watcher::run(&sessions_dir, &md, Duration::from_secs(5), || {
-                s.lock().unwrap().refresh(now_ms());
+                maya_core::store::Store::refresh_shared(&s, now_ms());
                 // Typed into the panes once the refresh has released the store.
                 actions::run_due_renames(&actions::Local { store: &s, terminal: &*term });
                 due.store(true, Ordering::SeqCst);

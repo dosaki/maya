@@ -463,8 +463,8 @@ impl Executor for TauriExecutor {
     fn board(&self) -> (Vec<Card>, Vec<String>) {
         let (cards, root) = {
             let state = self.app.state::<AppState>();
-            let mut store = state.store.lock().unwrap();
-            let cards = crate::local_cards(&mut store);
+            let cards = crate::local_cards(&state.store);
+            let store = state.store.lock().unwrap();
             (maya_core::notify::mask_judging(&cards, &store.judging_sessions()), store.config.projects_dir_path())
         };
         let dirs = root.filter(|r| r.is_dir()).map(|r| crate::launch::list_project_dirs(&r)).unwrap_or_default();

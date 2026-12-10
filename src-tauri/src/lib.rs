@@ -908,14 +908,26 @@ pub(crate) fn voice_chain(wanted: Vec<WantedVoice>) -> Vec<notify::RemoteVoice> 
         .collect()
 }
 
-/// The local cards as the board shows them: on Linux each carries the name
-/// of the tmux session it runs in, so the page knows which ones a terminal
-/// window can attach to.
-pub(crate) fn local_cards(store: &mut store::Store) -> Vec<Card> {
-    #[allow(unused_mut)]
-    let mut cards = store.refresh(now_ms());
+/// The local cards as the board shows them, refreshed: on Linux each
+/// carries the name of the tmux session it runs in, so the page knows which
+/// ones a terminal window can attach to. The processes and OpenCode's server
+/// are read without the store's lock, which is held only to merge them.
+pub(crate) fn local_cards(store: &Mutex<store::Store>) -> Vec<Card> {
+    let now = now_ms();
+    let gatherer = store.lock().unwrap().gatherer();
+    let outside = gatherer.gather(now);
     #[cfg(target_os = "linux")]
-    fill_terminal_names(store, &mut cards);
+    let tree = outside.procs.tree.clone();
+    let mut s = store.lock().unwrap();
+    #[allow(unused_mut)]
+    let mut cards = s.refresh_with(now, outside);
+    #[cfg(target_os = "linux")]
+    {
+        // The tty from the registry (or the foreign session), looked up under the lock.
+        let known: Vec<Option<String>> = cards.iter().map(|c| s.session(&c.session_id).and_then(|r| r.tty).or_else(|| s.foreign(&c.session_id).and_then(|f| f.tty))).collect();
+        drop(s);
+        fill_terminal_names(&tree, known, &mut cards);
+    }
     cards
 }
 
@@ -927,21 +939,21 @@ fn prune_ttys(cache: &mut std::collections::HashMap<i32, Option<String>>, live_p
 }
 
 /// Sets each card's `terminal` to its tmux session's name, as the CLI's
-/// board does: the tty from the registry (or the foreign session), else
-/// from the pid, cached per pid (a pid with no terminal too, so it is not
-/// asked again each refresh); then one `tmux list-panes` for them all.
+/// board does: the `known` tty (from the registry or the foreign session,
+/// one per card), else the pid's in `tree`, cached per pid (a pid with no
+/// terminal too, so it is not asked again each refresh); then one
+/// `tmux list-panes` for them all.
 #[cfg(target_os = "linux")]
-fn fill_terminal_names(store: &store::Store, cards: &mut [Card]) {
+fn fill_terminal_names(tree: &[maya_core::foreign::Proc], known: Vec<Option<String>>, cards: &mut [Card]) {
     static TTYS: Mutex<Option<std::collections::HashMap<i32, Option<String>>>> = Mutex::new(None);
     let mut cache = TTYS.lock().unwrap();
     let cache = cache.get_or_insert_with(Default::default);
     prune_ttys(cache, &cards.iter().map(|c| c.pid).collect());
     let mut ttys = Vec::with_capacity(cards.len());
-    for c in cards.iter() {
-        let known = store.session(&c.session_id).and_then(|s| s.tty).or_else(|| store.foreign(&c.session_id).and_then(|f| f.tty));
+    for (c, known) in cards.iter().zip(known) {
         let tty = match known {
             Some(t) => Some(t),
-            None => cache.entry(c.pid).or_insert_with(|| tty::tty_for_pid(c.pid).ok()).clone(),
+            None => cache.entry(c.pid).or_insert_with(|| tty::tty_for_pid_in(tree, c.pid).ok()).clone(),
         };
         ttys.push(tty);
     }
@@ -966,7 +978,7 @@ fn announcement(speak_notifications: bool, muted: bool, focus: bool) -> (bool, b
 /// The remote cards join after the store lock is released (lock order).
 pub(crate) fn board_cards(app: &AppHandle) -> Vec<Card> {
     let state = app.state::<AppState>();
-    let cards = local_cards(&mut state.store.lock().unwrap());
+    let cards = local_cards(&state.store);
     merge::merged(cards, &remote_boards(&state), now_ms())
 }
 
@@ -1051,7 +1063,7 @@ pub(crate) fn refresh_and_emit(app: &AppHandle) {
 /// releasing it before `remote_boards` takes `network` (lock order: never
 /// hold `store` while taking `network`).
 pub(crate) fn merged_cards(state: &AppState) -> Vec<Card> {
-    let cards = local_cards(&mut state.store.lock().unwrap());
+    let cards = local_cards(&state.store);
     merge::merged(cards, &remote_boards(state), now_ms())
 }
 
