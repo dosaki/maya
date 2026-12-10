@@ -49,19 +49,34 @@ pub fn tui_of(tty: &str, command: &str) -> Option<Harness> {
     Some(harness)
 }
 
-/// The processes now.
-#[cfg(target_os = "macos")]
+/// The processes now, the TUIs among them.
 pub fn snapshot() -> Snapshot {
-    mac::snapshot()
+    list(true)
 }
 
-/// The processes now: one `ps` for the tree, then the command line of each
-/// process on a terminal from `/proc` (what `ps -o command=` prints).
+/// The processes now; the TUIs only with `tuis` (else none are listed),
+/// where finding them costs more than the tree: on Windows each one's
+/// console is attached to.
+#[cfg(target_os = "macos")]
+pub fn list(tuis: bool) -> Snapshot {
+    // The arguments that name a TUI are read for the tree's programs anyway.
+    let mut snap = mac::snapshot();
+    if !tuis {
+        snap.tuis.clear();
+    }
+    snap
+}
+
+/// The processes now: one `ps` for the tree, then with `tuis` the command
+/// line of each process on a terminal from `/proc` (what `ps -o command=` prints).
 #[cfg(target_os = "linux")]
-pub fn snapshot() -> Snapshot {
+pub fn list(tuis: bool) -> Snapshot {
     let out = crate::command("ps").args(["-axo", "pid=,ppid=,tty=,comm="]).stdin(std::process::Stdio::null()).output();
     let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let tree = crate::foreign::parse_ps_tree(&text);
+    if !tuis {
+        return Snapshot { tree, tuis: vec![] };
+    }
     let tuis = tree
         .iter()
         .filter_map(|p| {
@@ -75,17 +90,18 @@ pub fn snapshot() -> Snapshot {
     Snapshot { tree, tuis }
 }
 
-/// Another Unix: the two `ps` listings.
+/// Another Unix: the `ps` listings.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-pub fn snapshot() -> Snapshot {
+pub fn list(tuis: bool) -> Snapshot {
     let ps = |fields: &str| crate::command("ps").args(["-axo", fields]).stdin(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    Snapshot { tree: crate::foreign::parse_ps_tree(&ps("pid=,ppid=,tty=,comm=")), tuis: crate::foreign::tui_processes(&ps("pid=,tty=,command=")) }
+    Snapshot { tree: crate::foreign::parse_ps_tree(&ps("pid=,ppid=,tty=,comm=")), tuis: if tuis { crate::foreign::tui_processes(&ps("pid=,tty=,command=")) } else { vec![] } }
 }
 
-/// Windows: the toolhelp listing, which is cheap.
+/// Windows: the toolhelp listing, which is cheap; a TUI's console key
+/// attaches to its console, so only with `tuis`.
 #[cfg(windows)]
-pub fn snapshot() -> Snapshot {
-    Snapshot { tree: crate::foreign::list_process_tree(), tuis: crate::foreign::list_tui_processes() }
+pub fn list(tuis: bool) -> Snapshot {
+    Snapshot { tree: crate::foreign::list_process_tree(), tuis: if tuis { crate::foreign::list_tui_processes() } else { vec![] } }
 }
 
 #[cfg(target_os = "macos")]
@@ -342,10 +358,12 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         };
         let named = found.as_ref().map(|t| crate::tty::tty_from_ps(&ps("tty=", t.0)));
+        let tree_only = list(false);
         let _ = child.kill();
         let _ = child.wait();
         let (_, tty, harness) = found.expect("the codex program is a TUI");
         assert_eq!(harness, Harness::Codex);
         assert_eq!(named, Some(Some(tty)), "the tty ps names");
+        assert!(tree_only.tuis.is_empty() && !tree_only.tree.is_empty(), "the tree alone");
     }
 }

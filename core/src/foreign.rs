@@ -155,7 +155,7 @@ pub fn parse_ps_tree(ps: &str) -> Vec<Proc> {
 
 #[cfg(unix)]
 pub fn list_process_tree() -> Vec<Proc> {
-    crate::procs::snapshot().tree
+    crate::procs::list(false).tree
 }
 
 /// On Windows a console is found per process, by attaching to it (see

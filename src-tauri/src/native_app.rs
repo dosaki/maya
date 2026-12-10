@@ -54,8 +54,8 @@ fn decode_input(data: &str) -> Result<Vec<u8>, String> {
 #[tauri::command(async)]
 pub fn native_attach(state: TauriState<AppState>, pid: i32, on_frame: Channel<NativeFrame>) -> Result<NativeAttached, String> {
     // The store lock ends with this statement: listing and attaching must not hold it.
-    let procs = state.store.lock().unwrap().procs_source();
-    let tree = procs().tree;
+    let tree = state.store.lock().unwrap().tree_source();
+    let tree = tree();
     let term = term_for_pid(&tree, pid).ok_or(NOT_RUNNING)?;
     attach(term, on_frame)
 }

@@ -69,7 +69,7 @@ pub fn tty_for_pid_in(_procs: &[crate::foreign::Proc], pid: i32) -> Result<Strin
 /// shell wrapper sits between them (`outer_tty`).
 #[cfg(unix)]
 pub fn tty_for_pid(pid: i32) -> Result<String, String> {
-    tty_for_pid_in(&crate::procs::snapshot().tree, pid)
+    tty_for_pid_in(&crate::procs::list(false).tree, pid)
 }
 
 /// `tty_for_pid` with the process tree already listed.

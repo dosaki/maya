@@ -23,8 +23,12 @@ type Discover = dyn Fn(&[(i32, String, Harness)], &Path, &Path) -> Vec<ForeignSe
 /// Told the roots of the Native terminals a refresh found cards under.
 pub type NativeSeen = Box<dyn Fn(&[i32]) + Send>;
 
-/// Lists the machine's processes (`procs::snapshot`); replaceable in tests.
-pub type ProcsSource = Arc<dyn Fn() -> Snapshot + Send + Sync>;
+/// Lists the machine's processes, the TUIs only when asked (`procs::list`);
+/// replaceable in tests.
+type ProcsSource = Arc<dyn Fn(bool) -> Snapshot + Send + Sync>;
+
+/// Lists the process tree alone.
+pub type TreeSource = Arc<dyn Fn() -> Vec<foreign::Proc> + Send + Sync>;
 
 /// Whether a pid runs.
 type Alive = Arc<dyn Fn(i32) -> bool + Send + Sync>;
@@ -88,14 +92,14 @@ impl Gatherer {
     /// One process listing and one poll of OpenCode's server.
     pub fn gather(&self, now_ms: u64) -> Outside {
         let taken = GATHERED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let procs = (self.procs)();
+        let procs = (self.procs)(true);
         let opencode = self.opencode.poll(&procs.tree, now_ms);
         Outside { procs, opencode, taken }
     }
 
     /// The poll of OpenCode's server alone, for an action on one of its cards.
     pub fn gather_opencode(&self, now_ms: u64) -> OpenCodeNow {
-        OpenCodeNow(self.opencode.poll(&(self.procs)().tree, now_ms))
+        OpenCodeNow(self.opencode.poll(&(self.procs)(false).tree, now_ms))
     }
 }
 
@@ -311,7 +315,7 @@ impl Store {
             native_seen: Box::new(|_| ()),
             opencode: Vec::new(),
             foreign: std::collections::HashMap::new(),
-            procs: Arc::new(crate::procs::snapshot),
+            procs: Arc::new(crate::procs::list),
             discover: Box::new(discover_sessions),
             config,
             alive: Arc::new(registry::pid_alive),
@@ -350,7 +354,7 @@ impl Store {
     pub fn with_alive(mut self, alive: impl Fn(i32) -> bool + Send + Sync + 'static) -> Self {
         self.alive = Arc::new(alive);
         // Tests never see the machine's real codex/agy/grok sessions.
-        self.procs = Arc::new(Snapshot::default);
+        self.procs = Arc::new(|_| Snapshot::default());
         self.grok_dir = PathBuf::from("/nonexistent/grok");
         self.kiro_dir = PathBuf::from("/nonexistent/kiro");
         self.opencode_state_file = PathBuf::from("/nonexistent/state/opencode/service.json");
@@ -436,12 +440,14 @@ impl Store {
     /// Every process with its parent and tty, for walking from a session's
     /// tty to its terminal tab's (`tty::outer_tty`).
     pub fn process_tree(&self) -> Vec<foreign::Proc> {
-        (self.procs)().tree
+        (self.procs)(false).tree
     }
 
-    /// Where the process listing comes from, to call without the store's lock.
-    pub fn procs_source(&self) -> ProcsSource {
-        self.procs.clone()
+    /// Lists the process tree (no TUIs, whose listing on Windows attaches
+    /// to each one's console), to call without the store's lock.
+    pub fn tree_source(&self) -> TreeSource {
+        let procs = self.procs.clone();
+        Arc::new(move || procs(false).tree)
     }
 
     /// Where to ask for the pids of the programs Maya hosts, once per refresh.
@@ -470,14 +476,20 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_process_tree(mut self, tree: Vec<foreign::Proc>) -> Self {
         let prev = self.procs.clone();
-        self.procs = Arc::new(move || Snapshot { tree: tree.clone(), ..prev() });
+        self.procs = Arc::new(move |tuis| Snapshot { tree: tree.clone(), ..prev(tuis) });
         self
     }
 
     /// Lists the machine's processes with `procs`.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn with_procs(mut self, procs: impl Fn() -> Snapshot + Send + Sync + 'static) -> Self {
-        self.procs = Arc::new(procs);
+    pub fn with_procs(self, procs: impl Fn() -> Snapshot + Send + Sync + 'static) -> Self {
+        self.with_listing(move |_| procs())
+    }
+
+    /// Lists the machine's processes with `list(tuis)`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_listing(mut self, list: impl Fn(bool) -> Snapshot + Send + Sync + 'static) -> Self {
+        self.procs = Arc::new(list);
         self
     }
 
@@ -485,7 +497,7 @@ impl Store {
     #[cfg(any(test, feature = "test-support"))]
     fn set_tuis(&mut self, tuis: Vec<(i32, String, Harness)>) {
         let prev = self.procs.clone();
-        self.procs = Arc::new(move || Snapshot { tuis: tuis.clone(), ..prev() });
+        self.procs = Arc::new(move |want| Snapshot { tuis: if want { tuis.clone() } else { vec![] }, ..prev(want) });
     }
 
     #[cfg(any(test, feature = "test-support"))]

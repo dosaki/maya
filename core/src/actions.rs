@@ -35,14 +35,14 @@ struct TtyLookup {
     /// The tty the harness or the registry recorded.
     known: Option<String>,
     pid: i32,
-    procs: crate::store::ProcsSource,
+    tree: crate::store::TreeSource,
 }
 
 impl TtyLookup {
     /// The recorded tty, else the one `pid` runs on; either way its
     /// terminal tab's when a shell wrapper sits between them (`tty::outer_tty`).
     fn resolve(self) -> Result<String, String> {
-        let tree = (self.procs)().tree;
+        let tree = (self.tree)();
         match self.known {
             Some(t) => Ok(tty::outer_tty(&tree, &t)),
             None => tty::tty_for_pid_in(&tree, self.pid),
@@ -56,7 +56,7 @@ fn session_tty(store: &Store, session_id: &str, pid: i32) -> TtyLookup {
         Some(f) => f.tty,
         None => store.session(session_id).and_then(|s| s.tty),
     };
-    TtyLookup { known, pid, procs: store.procs_source() }
+    TtyLookup { known, pid, tree: store.tree_source() }
 }
 
 /// How long Codex must see no keys before an Enter submits instead of adding a line.
@@ -2488,15 +2488,16 @@ mod tests {
         let shared: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<Mutex<Store>>>> = Default::default();
         let listings = std::sync::Arc::new(Mutex::new(Vec::new()));
         let (s, seen) = (shared.clone(), listings.clone());
-        let store = store.into_inner().unwrap().with_procs(move || {
-            seen.lock().unwrap().push(s.get().is_some_and(|m| m.try_lock().is_ok()));
+        let store = store.into_inner().unwrap().with_listing(move |tuis| {
+            seen.lock().unwrap().push((s.get().is_some_and(|m| m.try_lock().is_ok()), tuis));
             crate::procs::Snapshot::default()
         });
         let store = shared.get_or_init(|| std::sync::Arc::new(Mutex::new(store))).clone();
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
         stop_session(&l, "s1").unwrap();
-        assert_eq!(*listings.lock().unwrap(), [true], "one listing, for the tty, with the lock free: no refresh");
+        // The tree alone: on Windows listing the TUIs attaches to each one's console.
+        assert_eq!(*listings.lock().unwrap(), [(true, false)], "one listing of the tree, for the tty, with the lock free: no refresh");
         assert_eq!(*fake.calls.lock().unwrap(), vec![Call::Keys { tty: "/dev/pts/3".into(), keys: "\x1b".into() }]);
     }
 
