@@ -1612,10 +1612,11 @@ pub(crate) fn local(state: &AppState) -> actions::Local<'_> {
     actions::Local { store: &state.store, terminal: terminal() }
 }
 
-/// Brings forward the terminal of the local session running as `pid`.
+/// Brings forward the terminal of the local session running as `pid`: a
+/// card on the board (the last refresh's) has one; else the pid's own.
 #[tauri::command(async)]
 fn focus_session(state: TauriState<AppState>, pid: i32) -> Result<(), String> {
-    let session_id = state.store.lock().unwrap().refresh(now_ms()).into_iter().find(|c| c.pid == pid && c.machine.is_none()).map(|c| c.session_id);
+    let session_id = state.store.lock().unwrap().cards().iter().find(|c| c.pid == pid && c.machine.is_none()).map(|c| c.session_id.clone());
     match session_id {
         Some(id) => actions::focus_session(&local(&state), &id),
         None => term::focus_pid(pid),

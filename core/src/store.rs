@@ -85,7 +85,15 @@ impl Gatherer {
         let opencode = self.opencode.poll(&procs.tree, now_ms);
         Outside { procs, opencode }
     }
+
+    /// The poll of OpenCode's server alone, for an action on one of its cards.
+    pub fn gather_opencode(&self, now_ms: u64) -> OpenCodeNow {
+        OpenCodeNow(self.opencode.poll(&(self.procs)().tree, now_ms))
+    }
 }
+
+/// What OpenCode's server says now, for `Store::set_opencode`.
+pub struct OpenCodeNow(Polled);
 
 pub struct Store {
     claude_dir: PathBuf,
@@ -125,6 +133,8 @@ pub struct Store {
     pub config: Config,
     alive: Alive,
     tails: TailCache,
+    /// The cards of the last refresh.
+    cards: Vec<Card>,
     /// Claude Code transcripts' running token totals.
     totals: crate::usage::TranscriptTotals,
     /// What the Claude Code status lines last recorded, every file in `maya/`.
@@ -297,6 +307,7 @@ impl Store {
             config,
             alive: Arc::new(registry::pid_alive),
             tails: TailCache::default(),
+            cards: Vec::new(),
             totals: Default::default(),
             recorded: Default::default(),
             prs: PrCache::default(),
@@ -589,8 +600,66 @@ impl Store {
     }
 
     /// The current card for one session, or None when it is not running.
+    /// Only that session is read: its state (working, waiting on the user,
+    /// free) from its own files now, the rest of the card (its name, usage,
+    /// Native terminal) as the last refresh found it. An OpenCode card's
+    /// state is the last poll's; an action on one asks the server first
+    /// (`Gatherer::gather_opencode`).
     pub fn card_for(&mut self, session_id: &str, now_ms: u64) -> Option<Card> {
-        self.refresh(now_ms).into_iter().find(|c| c.session_id == session_id)
+        if self.hidden_session.as_deref() == Some(session_id) {
+            return None;
+        }
+        let fresh = if let Some(f) = self.foreign(session_id) {
+            if !(self.alive)(f.pid) {
+                return None;
+            }
+            let tail = self.foreign_tail(&f, now_ms);
+            let text = tail.last_agent_text.as_deref().filter(|_| !tail.working);
+            let prose = self.prose_for(&f.session_id, text).map_or(Prose::Unjudged, |(_, p)| p);
+            foreign::derive(&f, &tail, &prose, now_ms, self.config.completed_timeout_ms())
+        } else if let Some(c) = self.claude_card(session_id, now_ms) {
+            c
+        } else {
+            self.opencode_card(session_id)?
+        };
+        let mut card = match self.cards.iter().find(|c| c.session_id == session_id) {
+            Some(last) => Card {
+                pid: fresh.pid,
+                cwd: fresh.cwd,
+                state: fresh.state,
+                state_since: fresh.state_since,
+                snippet: fresh.snippet,
+                awaiting: fresh.awaiting,
+                has_inbox: fresh.has_inbox,
+                shell: fresh.shell,
+                ..last.clone()
+            },
+            None => fresh,
+        };
+        card.pr = self.prs.get(&card.cwd);
+        card.branch = self.prs.branch(&card.cwd);
+        Some(card)
+    }
+
+    /// The cards of the last refresh.
+    pub fn cards(&self) -> &[Card] {
+        &self.cards
+    }
+
+    /// A foreign session's tail, with what Kiro's run folder and Codex's
+    /// hooks add to it.
+    fn foreign_tail(&mut self, s: &ForeignSession, now_ms: u64) -> foreign::ForeignTail {
+        let mut tail = foreign::tail_for(s);
+        if s.harness == Harness::Kiro {
+            crate::kiro::apply_live(&mut tail, &self.kiro_run_dir, s.pid, &s.transcript_path, now_ms);
+            let meta = self.names.read(&s.transcript_path.with_extension("json"));
+            crate::kiro::apply_credits(&mut tail, &meta);
+        }
+        if s.harness == Harness::Codex {
+            let _ = self.codex_events.read_new();
+            crate::codex_hooks::apply(&mut tail, self.codex_events.events_for(&s.session_id));
+        }
+        tail
     }
 
     /// One Claude Code session's card, without refreshing the other agents
@@ -757,6 +826,12 @@ impl Store {
         }
     }
 
+    /// What OpenCode's server said in `gather_opencode`, kept as the last poll.
+    pub fn set_opencode(&mut self, now: OpenCodeNow) {
+        self.opencode = now.0.fetched;
+        self.opencode_windows_seen = now.0.windows;
+    }
+
     /// Refreshes the store behind `store`, holding its lock only to merge:
     /// the processes and OpenCode's server are read without it, so commands
     /// waiting on the store wait for the merge alone.
@@ -840,15 +915,7 @@ impl Store {
         let timeout = self.config.completed_timeout_ms();
         let foreign: Vec<ForeignSession> = self.foreign.values().cloned().collect();
         for s in &foreign {
-            let mut tail = foreign::tail_for(s);
-            if s.harness == Harness::Kiro {
-                crate::kiro::apply_live(&mut tail, &self.kiro_run_dir, s.pid, &s.transcript_path, now_ms);
-                let meta = self.names.read(&s.transcript_path.with_extension("json"));
-                crate::kiro::apply_credits(&mut tail, &meta);
-            }
-            if s.harness == Harness::Codex {
-                crate::codex_hooks::apply(&mut tail, self.codex_events.events_for(&s.session_id));
-            }
+            let tail = self.foreign_tail(s, now_ms);
             let text = tail.last_agent_text.as_deref().filter(|_| !tail.working);
             let looked = self.prose_for(&s.session_id, text);
             let mut card = foreign::derive(s, &tail, looked.as_ref().map_or(&Prose::Unjudged, |(_, p)| p), now_ms, timeout);
@@ -906,6 +973,7 @@ impl Store {
         self.save_memory();
         self.asks.retain(&used);
         self.save_asks();
+        self.cards = cards.clone();
         cards
     }
 
@@ -1352,6 +1420,25 @@ mod tests {
         assert_eq!(*free.lock().unwrap(), [true], "the listing ran with the lock free");
         store.lock().unwrap().refresh(2_000);
         assert_eq!(*free.lock().unwrap(), [true, false], "a plain refresh holds it");
+    }
+
+    #[test]
+    fn card_for_reads_one_sessions_state_now_and_keeps_the_rest_of_its_last_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let counted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut store = native_store(dir.path(), counted.clone());
+        store.set_pr("/Users/x/dev/eye", Some(PullRequest { number: 7, url: "https://example.com/pr/7".into(), state: "open".into(), forge: Default::default() }), 1);
+        assert!(store.refresh(1_000)[0].native);
+        // The session starts a turn after that refresh.
+        std::fs::write(dir.path().join("sessions/30.json"), r#"{"pid":30,"sessionId":"a","cwd":"/Users/x/dev/eye","name":"n","status":"busy","startedAt":1,"statusUpdatedAt":2000}"#).unwrap();
+        let card = store.card_for("a", 2_500).unwrap();
+        assert_eq!(card.state, State::Working, "its state as of now");
+        assert!(card.native, "the Native terminal the last refresh found");
+        assert_eq!(card.pr.map(|p| p.number), Some(7));
+        assert_eq!(counted.load(std::sync::atomic::Ordering::SeqCst), 1, "no process listing: only the refresh's");
+        assert!(store.card_for("gone", 2_500).is_none());
+        store.hide_session(Some("a".into()));
+        assert!(store.card_for("a", 2_500).is_none(), "a hidden session has no card");
     }
 
     #[test]

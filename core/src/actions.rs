@@ -28,15 +28,35 @@ pub struct StartResult {
     pub terminal: Option<String>,
 }
 
-/// The terminal device of a live session: the one the harness or the registry
-/// recorded, else the one `ps` reports for `pid`; either way its terminal
-/// tab's when a shell wrapper sits between them (`tty::outer_tty`).
-fn session_tty(store: &Store, session_id: &str, pid: i32) -> Result<String, String> {
+/// How to find a live session's terminal device: looked up under the
+/// store's lock (`session_tty`), resolved after it is released, since
+/// resolving lists the machine's processes.
+struct TtyLookup {
+    /// The tty the harness or the registry recorded.
+    known: Option<String>,
+    pid: i32,
+    procs: crate::store::ProcsSource,
+}
+
+impl TtyLookup {
+    /// The recorded tty, else the one `pid` runs on; either way its
+    /// terminal tab's when a shell wrapper sits between them (`tty::outer_tty`).
+    fn resolve(self) -> Result<String, String> {
+        let tree = (self.procs)().tree;
+        match self.known {
+            Some(t) => Ok(tty::outer_tty(&tree, &t)),
+            None => tty::tty_for_pid_in(&tree, self.pid),
+        }
+    }
+}
+
+/// The terminal device of a live session, to `resolve` without the store's lock.
+fn session_tty(store: &Store, session_id: &str, pid: i32) -> TtyLookup {
     let known = match store.foreign(session_id) {
         Some(f) => f.tty,
         None => store.session(session_id).and_then(|s| s.tty),
     };
-    known.map(|t| tty::outer_tty(&store.process_tree(), &t)).map_or_else(|| tty::tty_for_pid(pid), Ok)
+    TtyLookup { known, pid, procs: store.procs_source() }
 }
 
 /// How long Codex must see no keys before an Enter submits instead of adding a line.
@@ -86,20 +106,31 @@ struct ServerCard {
     live: crate::opencode::Live,
 }
 
+/// Asks OpenCode's server for its sessions now, when `session_id` is one of
+/// them as of the last refresh, without the store's lock; true when it is.
+/// Another agent's action must not wait on OpenCode's server.
+fn poll_opencode_for(l: &Local, session_id: &str) -> bool {
+    let gatherer = {
+        let store = l.store.lock().unwrap();
+        if store.opencode_card(session_id).is_none() {
+            return false;
+        }
+        store.gatherer()
+    };
+    let now = gatherer.gather_opencode(now_ms());
+    l.store.lock().unwrap().set_opencode(now);
+    true
+}
+
 /// The server behind `session_id` when it is an OpenCode session, as of the
 /// last refresh; None for every other card (and for an id no card has,
-/// which the caller reports). With `fresh` the board is refreshed first,
-/// for the actions whose answer depends on the session's state right now.
+/// which the caller reports). With `fresh` the server is asked first, for
+/// the actions whose answer depends on the session's state right now.
 fn server_card(l: &Local, session_id: &str, fresh: bool) -> Result<Option<ServerCard>, String> {
-    let mut store = l.store.lock().unwrap();
-    // Only an OpenCode card is worth a refresh here: another agent's action
-    // must not wait on OpenCode's server.
-    if store.opencode_card(session_id).is_none() {
+    if fresh && !poll_opencode_for(l, session_id) {
         return Ok(None);
     }
-    if fresh {
-        store.refresh(now_ms());
-    }
+    let store = l.store.lock().unwrap();
     let Some(card) = store.opencode_card(session_id) else { return Ok(None) };
     let service = store.opencode_service().ok_or("OpenCode's server is not running.")?;
     let (session, live) = store.opencode_session(session_id).ok_or("Session is no longer running.")?;
@@ -179,7 +210,8 @@ pub fn send_reply(l: &Local, session_id: &str, text: &str) -> Result<Route, Stri
         if line.is_empty() {
             return Err("Message is empty.".into());
         }
-        let tty = session_tty(&l.store.lock().unwrap(), session_id, f.pid)?;
+        let tty = session_tty(&l.store.lock().unwrap(), session_id, f.pid);
+        let tty = tty.resolve()?;
         return type_line_for(l, f.harness, &tty, &line).map(|()| Route::Typed);
     }
     if text.trim().is_empty() {
@@ -202,8 +234,9 @@ pub fn send_reply(l: &Local, session_id: &str, text: &str) -> Result<Route, Stri
         let card = store.claude_card(session_id, now_ms()).ok_or("Session is no longer running.")?;
         answer::check_free(&card)?;
         let s = store.session(session_id).ok_or("Session is no longer running.")?;
-        (session_tty(&store, session_id, s.pid).ok(), s.messaging_socket_path.clone().map(|p| (p, s.pid)))
+        (session_tty(&store, session_id, s.pid), s.messaging_socket_path.clone().map(|p| (p, s.pid)))
     };
+    let tty = tty.resolve().ok();
     let typed = match &tty {
         Some(tty) => type_reply(l, tty, &lines),
         None => Err(TypeFail::NotReached("no terminal found for the session".into())),
@@ -263,10 +296,11 @@ pub fn answer_pick(l: &Local, session_id: &str, ask_id: u64, question: usize, pi
         let mut store = l.store.lock().unwrap();
         let card = store.card_for(session_id, now_ms()).ok_or("Session is no longer running.")?;
         answer::check_pick(&card, ask_id, question, pick, now_ms())?;
-        let tty = session_tty(&store, session_id, card.pid)?;
+        let tty = session_tty(&store, session_id, card.pid);
         let questions = &card.awaiting.as_ref().ok_or("This session is not waiting for a question.")?.questions;
         (answer::steps_for_pick(&questions[question], question, questions.len(), pick), tty, card.harness == model::Harness::ClaudeCode)
     };
+    let tty = tty.resolve()?;
     // All the steps of one pick under one hold of `TYPING`; the store is not locked.
     let _typing = TYPING.lock().unwrap_or_else(|e| e.into_inner());
     for step in steps {
@@ -307,9 +341,10 @@ pub fn stop_session(l: &Local, session_id: &str) -> Result<(), String> {
         let mut store = l.store.lock().unwrap();
         let card = store.card_for(session_id, now_ms()).ok_or("Session is no longer running.")?;
         check_stoppable(&card)?;
-        let tty = session_tty(&store, session_id, card.pid)?;
+        let tty = session_tty(&store, session_id, card.pid);
         (card, tty)
     };
+    let tty = tty.resolve()?;
     // Esc alone, never an Enter after it. One key press at a time, like typed lines: see `TYPING`.
     let pressed = {
         let _typing = TYPING.lock().unwrap_or_else(|e| e.into_inner());
@@ -363,6 +398,8 @@ pub fn close_session(l: &Local, session_id: &str) -> Result<(), String> {
 fn close_session_with(l: &Local, session_id: &str, exited: impl Fn(i32) -> bool) -> Result<(), String> {
     // Everything is looked up before `/exit`: once the agent exits, its
     // registry entry goes, and on Windows so does the console key found through it.
+    // An OpenCode card's state is the server's now, not the last poll's.
+    poll_opencode_for(l, session_id);
     let (harness, pid, tty) = {
         let mut store = l.store.lock().unwrap();
         let card = store.card_for(session_id, now_ms()).ok_or("Session is no longer running.")?;
@@ -376,8 +413,9 @@ fn close_session_with(l: &Local, session_id: &str, exited: impl Fn(i32) -> bool)
         if card.harness == model::Harness::OpenCode && store.opencode_window(&card.cwd).is_none() {
             return Err("No OpenCode window is open for that folder.".into());
         }
-        (card.harness, card.pid, session_tty(&store, session_id, card.pid)?)
+        (card.harness, card.pid, session_tty(&store, session_id, card.pid))
     };
+    let tty = tty.resolve()?;
     // Asked before `/exit` too: a terminal that closes with the agent is gone after it.
     let after = l.terminal.reach_after_exit(&tty);
     let closes_itself = l.terminal.closes_with_agent(&tty);
@@ -421,31 +459,29 @@ pub fn rename_session(l: &Local, session_id: &str, name: &str) -> Result<(), Str
         }
         // The user's own name wins over one still waiting from the start.
         store.forget_pending_name(session_id);
-        (card.harness, session_tty(&store, session_id, card.pid)?)
+        (card.harness, session_tty(&store, session_id, card.pid))
     };
-    type_command_for(l, harness, &tty, &line)
+    type_command_for(l, harness, &tty.resolve()?, &line)
 }
 
 /// Types `/rename` into the sessions whose pending name is due. Looked up
 /// under the store's lock, typed after it is released. A name was due when
 /// some refresh saw its session free, up to a tick ago; the session may have
 /// started a turn or opened a prompt since, where the keys would act as
-/// shortcuts, so each is checked against a fresh card and put back to wait
+/// shortcuts, so each is checked against its card now and put back to wait
 /// when busy. Every other rename is logged, typed or not: it is taken once
 /// and never comes back.
 pub fn run_due_renames(l: &Local) {
-    let due: Vec<(String, model::Harness, String, String)> = {
+    let due: Vec<(String, model::Harness, TtyLookup, String)> = {
         let mut store = l.store.lock().unwrap();
         let due = store.take_due_renames();
         if due.is_empty() {
             return;
         }
-        // One refresh for all of them; any it makes due are left for the next tick.
-        let cards = store.refresh(now_ms());
         due.into_iter()
             .filter_map(|(id, name)| {
-                let card = cards.iter().find(|c| c.session_id == id);
-                if let Some(c) = card.filter(|c| !crate::pending_names::is_free(c)) {
+                let card = store.card_for(&id, now_ms());
+                if let Some(c) = card.as_ref().filter(|c| !crate::pending_names::is_free(c)) {
                     crate::log::line("rename", format!("not typing {name:?} into {id} yet: it is {:?} again; retrying once it is free", c.state));
                     store.requeue_rename(&id);
                     return None;
@@ -453,7 +489,7 @@ pub fn run_due_renames(l: &Local) {
                 let found = (|| {
                     card.ok_or("the session is gone")?;
                     let f = store.foreign(&id).ok_or("the session is gone")?;
-                    Ok::<_, String>((f.harness, session_tty(&store, &id, f.pid)?, answer::rename_command(&name)?))
+                    Ok::<_, String>((f.harness, session_tty(&store, &id, f.pid), answer::rename_command(&name)?))
                 })();
                 match found {
                     Ok((harness, tty, line)) => Some((id, harness, tty, line)),
@@ -466,6 +502,13 @@ pub fn run_due_renames(l: &Local) {
             .collect()
     };
     for (id, harness, tty, line) in due {
+        let tty = match tty.resolve() {
+            Ok(tty) => tty,
+            Err(e) => {
+                crate::log::line("rename", format!("could not rename {id}: {e}"));
+                continue;
+            }
+        };
         crate::log::line(
             "rename",
             match type_command_for(l, harness, &tty, &line) {
@@ -581,8 +624,9 @@ fn type_into_session(l: &Local, session_id: &str, text: &str, typed: Typed, cont
         } else if !crate::pending_names::is_free(&card) {
             return Err("Wait until the session is free.".into());
         }
-        (card.harness, session_tty(&store, session_id, card.pid)?)
+        (card.harness, session_tty(&store, session_id, card.pid))
     };
+    let tty = tty.resolve()?;
     match typed {
         Typed::Line => type_command_for(l, harness, &tty, text),
         Typed::Keys => type_line_for(l, harness, &tty, text),
@@ -1047,9 +1091,9 @@ pub fn focus_session(l: &Local, session_id: &str) -> Result<(), String> {
             (None, Some(c)) => c.pid,
             (None, None) => store.session(session_id).ok_or("Session is no longer running.")?.pid,
         };
-        session_tty(&store, session_id, pid)?
+        session_tty(&store, session_id, pid)
     };
-    l.terminal.focus(&tty)
+    l.terminal.focus(&tty.resolve()?)
 }
 
 /// The configured projects directory, which must exist.
@@ -1345,6 +1389,7 @@ mod tests {
         let (_d, store, hits) = opencode_store(routes);
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
+        store.lock().unwrap().refresh(now_ms());
         let card = store.lock().unwrap().card_for(SES, now_ms()).unwrap();
         assert_eq!(card.state, State::Awaiting);
         assert_eq!(card.awaiting.as_ref().unwrap().kind, crate::model::AwaitKind::Text, "no buttons: the composer answers");
@@ -1432,6 +1477,7 @@ mod tests {
         let (_d, store, hits) = opencode_store(base_routes("{\"data\":{\"ses_efe57d285ffeRMX70aswKZ9qCO\":{\"type\":\"running\"}}}", include_str!("../fixtures/opencode/permission.json")));
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
+        store.lock().unwrap().refresh(now_ms());
         let card = store.lock().unwrap().card_for(SES, now_ms()).unwrap();
         assert_eq!(card.state, State::Awaiting);
         let ask = card.state_since;
@@ -1456,6 +1502,8 @@ mod tests {
         let (_d, store, _hits) = opencode_store(base_routes("{\"data\":{}}", "{\"data\":[]}"));
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
+        // The card is on the board: a refresh found it.
+        store.lock().unwrap().refresh(now_ms());
         // The window's pid (31) has no tty in a test: the lookup says so rather than typing anywhere.
         let err = close_session_with(&l, SES, |_| true).unwrap_err();
         assert!(err.contains("tty") || err.contains("console") || err.contains("terminal"), "{err}");
@@ -2431,6 +2479,24 @@ mod tests {
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
         stop_session(&l, "s1").unwrap();
+        assert_eq!(*fake.calls.lock().unwrap(), vec![Call::Keys { tty: "/dev/pts/3".into(), keys: "\x1b".into() }]);
+    }
+
+    #[test]
+    fn a_card_action_reads_one_session_and_lists_the_processes_without_the_stores_lock() {
+        let (_d, store) = store_with_status("busy");
+        let shared: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<Mutex<Store>>>> = Default::default();
+        let listings = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (s, seen) = (shared.clone(), listings.clone());
+        let store = store.into_inner().unwrap().with_procs(move || {
+            seen.lock().unwrap().push(s.get().is_some_and(|m| m.try_lock().is_ok()));
+            crate::procs::Snapshot::default()
+        });
+        let store = shared.get_or_init(|| std::sync::Arc::new(Mutex::new(store))).clone();
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        stop_session(&l, "s1").unwrap();
+        assert_eq!(*listings.lock().unwrap(), [true], "one listing, for the tty, with the lock free: no refresh");
         assert_eq!(*fake.calls.lock().unwrap(), vec![Call::Keys { tty: "/dev/pts/3".into(), keys: "\x1b".into() }]);
     }
 
