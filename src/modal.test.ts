@@ -234,6 +234,28 @@ describe("reading the open session's history again", () => {
       void flush;
     });
 
+    it("reads nothing while the page is hidden, and once when it is shown again", async () => {
+      let hidden = false;
+      Object.defineProperty(document, "hidden", { get: () => hidden, configurable: true });
+      try {
+        const opening = openModal(working);
+        await vi.advanceTimersByTimeAsync(0);
+        await opening;
+        expect(history()).toBe(1);
+        hidden = true;
+        await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS * 5);
+        expect(history()).toBe(1);
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(history()).toBe(2);
+        await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS - 600);
+        expect(history()).toBe(2);
+      } finally {
+        delete (document as { hidden?: boolean }).hidden;
+      }
+    });
+
     it("stops reading once the window is closed", async () => {
       const opening = openModal(working);
       await vi.advanceTimersByTimeAsync(0);

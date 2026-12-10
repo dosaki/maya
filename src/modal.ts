@@ -930,9 +930,10 @@ export function makeSendGuard(send: (text: string) => Promise<void>, lock: { inF
 /**
  * `lastFetchAt`: when the history was last requested (ms).
  * `live`: the live terminal on screen and the element it was mounted in.
- * `fallback`: the timer that reads a working session's history now and then.
+ * `fallback`: the timer that reads a working session's history now and then,
+ * and `shown`, which does it at once when the page is shown again.
  */
-let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval> } | null = null;
+let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
 let progress: Progress | null = null;
 const attachments = makeAttachments();
 let unlistenDrop: (() => void) | null = null;
@@ -1359,9 +1360,14 @@ export async function openModal(card: Card): Promise<void> {
   };
   current = { model: { card, turns: [], status: null, draft: drafts.get(card.sessionId) ?? "" }, keyHandler, lastFetchAt: 0 };
   const me = current;
-  me.fallback = setInterval(() => {
-    if (current === me && historyFallbackDue(me.model.card, me.lastFetchAt, Date.now()) && !isLive(me.model.card, theme)) void loadTurns();
-  }, HISTORY_FALLBACK_TICK_MS);
+  // Not while the page is hidden (the phone's app in the background): each
+  // read would be a round trip to the main. Shown again, one read if due.
+  const fallback = () => {
+    if (current === me && !document.hidden && historyFallbackDue(me.model.card, me.lastFetchAt, Date.now()) && !isLive(me.model.card, theme)) void loadTurns();
+  };
+  me.fallback = setInterval(fallback, HISTORY_FALLBACK_TICK_MS);
+  me.shown = fallback;
+  document.addEventListener("visibilitychange", fallback);
   attachments.clear();
   document.addEventListener("keydown", keyHandler);
   void watchDrops();
@@ -1466,6 +1472,7 @@ export function closeModal(): void {
   if (enableTimer) clearTimeout(enableTimer);
   enableTimer = undefined;
   if (current.fallback) clearInterval(current.fallback);
+  if (current.shown) document.removeEventListener("visibilitychange", current.shown);
   document.removeEventListener("keydown", current.keyHandler);
   watchPanelSize(null);
   current.live?.handle.dispose();
