@@ -28,32 +28,29 @@ pub fn probe(shell: &str, limit: Duration) -> Option<String> {
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
-    // The read ends when every process holding the pipe has gone, which a
-    // child the rc files leave running can put off: it is not waited for.
+    // Read up to the end marker, not to the end of the pipe: a process the
+    // rc files leave running can hold the pipe open long after the shell.
     std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut out);
+        let end = format!("\n{}", crate::forge::env::END);
+        let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = std::io::Read::read(&mut stdout, &mut buf) {
+            out.extend_from_slice(&buf[..n]);
+            if String::from_utf8_lossy(&out).contains(&end) {
+                break;
+            }
+        }
         let _ = tx.send(out);
     });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
-            _ => break None,
-        }
-    };
-    if !status.is_some_and(|s| s.success()) {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // SAFETY: signals the probe's own session, led by its shell.
-            unsafe { libc::kill(-pid, libc::SIGKILL) };
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
+    let out = rx.recv_timeout(limit).ok();
+    // Whatever the probe started ends with it, said or not. The shell is not
+    // reaped until after this, so its pid still names the probe's session.
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: signals the probe's own session, led by its shell.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
     }
-    let out = rx.recv_timeout(limit.saturating_sub(started.elapsed())).ok()?;
-    crate::forge::env::parse_probe(&String::from_utf8_lossy(&out), "PATH")
+    let _ = child.kill();
+    let _ = child.wait();
+    crate::forge::env::parse_probe(&String::from_utf8_lossy(&out?), "PATH")
 }
 
 /// `shell_path` when the shell said one, else `own`; then each of `extra`
@@ -119,6 +116,25 @@ mod tests {
         let started = Instant::now();
         assert_eq!(probe(&shell(d.path(), "sleep 30"), Duration::from_millis(300)), None);
         assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn what_the_rc_files_leave_running_neither_holds_up_the_answer_nor_outlives_it() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        // The sleep keeps the shell's stdout open after the shell exits.
+        let sh = shell(d.path(), &format!(r#"sleep 30 & echo $! > '{}'; PATH=/a; eval "$2""#, pid_file.display()));
+        let started = Instant::now();
+        assert_eq!(probe(&sh, Duration::from_secs(5)).as_deref(), Some("/a"));
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process exists.
+        let gone = || unsafe { libc::kill(pid, 0) } != 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !gone() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(gone(), "the rc's sleep {pid} was left running");
     }
 
     #[test]

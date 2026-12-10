@@ -12,7 +12,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const BEGIN: &str = "MAYA-ENV-BEGIN";
-const END: &str = "MAYA-ENV-END";
+/// The line after the probed value.
+pub const END: &str = "MAYA-ENV-END";
 
 /// The shell line that prints `NAME=value` between two marker lines, so
 /// whatever the rc files print around it is told apart. Each item starts a
