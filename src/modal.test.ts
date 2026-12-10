@@ -1,3 +1,4 @@
+import DOMPurify from "dompurify";
 import styles from "./styles.css?raw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -112,6 +113,27 @@ describe("historyRefetchDue", () => {
     const idle = { ...base, machine: "laptop" };
     expect(historyRefetchDue(idle, { ...idle }, 10_000, 60_000)).toBe(false);
     expect(historyRefetchDue(base, { ...base }, 10_000, 10_001)).toBe(true);
+  });
+});
+
+describe("repainting a history", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("parses the markdown of new turns only, and patches in only what changed", () => {
+    const sanitize = vi.spyOn(DOMPurify, "sanitize");
+    const id = Math.random();
+    const said: Turn[] = Array.from({ length: 20 }, (_, i) => ({ kind: i % 2 ? "assistant" : "user", text: `**turn ${i}** of ${id}` }) as Turn);
+    const root = renderModal({ card: base, turns: said, status: null, draft: "" }, handlers());
+    expect(sanitize).toHaveBeenCalledTimes(20);
+    const before = [...root.querySelectorAll(".modal__history > .turn")];
+    const more: Turn[] = [...said, { kind: "assistant", text: `**new** of ${id}` }];
+    patchModal(root, renderModal({ card: base, turns: more, status: null, draft: "" }, handlers()));
+    expect(sanitize).toHaveBeenCalledTimes(21);
+    const after = [...root.querySelectorAll(".modal__history > .turn")];
+    expect(after).toHaveLength(21);
+    // The turns already shown are the same nodes, so a hover or selection in them survives.
+    expect(after.slice(0, 20).every((n, i) => n === before[i])).toBe(true);
+    expect(after[20].querySelector("strong")?.textContent).toBe("new");
   });
 });
 

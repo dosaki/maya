@@ -40,11 +40,31 @@ marked.use({
   },
 });
 
+/** How many rendered texts are kept: a window's history holds at most a few hundred turns. */
+const KEPT = 400;
+/** Each text rendered lately, as a node never put on the page, newest last. */
+const rendered = new Map<string, HTMLElement>();
+
 /**
  * Markdown to a sanitised element. Scripts, event handlers, images and
  * other remote media, form widgets and javascript: links are dropped; what remains is inert text and links.
+ * A text seen lately is not parsed again: every repaint of a session's
+ * window renders its whole history, and only the newest turn is new. Each
+ * call gets its own copy.
  */
 export function renderMarkdown(text: string): HTMLElement {
+  let kept = rendered.get(text);
+  if (kept) rendered.delete(text);
+  else kept = parse(text);
+  rendered.set(text, kept);
+  if (rendered.size > KEPT) rendered.delete(rendered.keys().next().value!);
+  const copy = kept.cloneNode(true) as HTMLElement;
+  // A copy has no listeners: its Copy buttons are wired afresh.
+  for (const button of copy.querySelectorAll<HTMLButtonElement>("pre > button.md__copy")) wireCopy(button, button.parentElement!.querySelector("code")!);
+  return copy;
+}
+
+function parse(text: string): HTMLElement {
   const root = document.createElement("div");
   root.className = "md";
   const html = marked.parse(text, { async: false }) as string;
@@ -60,7 +80,7 @@ export function renderMarkdown(text: string): HTMLElement {
   }
   // Added after sanitising, which drops every button the text might carry.
   // Only a fenced block has a <code> inside; a raw <pre> in the text has none.
-  for (const code of root.querySelectorAll("pre > code")) code.parentElement!.append(copyButton(code));
+  for (const code of root.querySelectorAll("pre > code")) code.parentElement!.append(copyButton());
   return root;
 }
 
@@ -68,16 +88,21 @@ export function renderMarkdown(text: string): HTMLElement {
 const COPIED_MS = 1500;
 
 /**
- * A Copy button for a code block, in its corner: a click puts the block's text
- * on the clipboard. Its label is its accessible name, so a screen reader hears
- * "Copied" too.
+ * A Copy button for a code block, in its corner: once `wireCopy` wired it, a
+ * click puts the block's text on the clipboard. Its label is its accessible
+ * name, so a screen reader hears "Copied" too.
  */
-function copyButton(code: Element): HTMLButtonElement {
+function copyButton(): HTMLButtonElement {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "md__copy";
   button.title = "Copy code";
   button.textContent = "Copy";
+  return button;
+}
+
+/** Makes `button` copy `code`'s text on a click. */
+function wireCopy(button: HTMLButtonElement, code: Element): void {
   let restore = 0;
   button.addEventListener("click", () => {
     void navigator.clipboard?.writeText(code.textContent ?? "").then(() => {
@@ -86,5 +111,4 @@ function copyButton(code: Element): HTMLButtonElement {
       restore = window.setTimeout(() => { button.textContent = "Copy"; }, COPIED_MS);
     });
   });
-  return button;
 }

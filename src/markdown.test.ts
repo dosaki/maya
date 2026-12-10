@@ -1,3 +1,4 @@
+import DOMPurify from "dompurify";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderMarkdown } from "./markdown";
 import styles from "./styles.css?raw";
@@ -127,5 +128,36 @@ describe("copying a code block", () => {
   it("leaves the block's own text untouched by the button", () => {
     const el = renderMarkdown("```\nx\n```");
     expect(el.querySelector("pre code")?.textContent).toBe("x\n");
+  });
+});
+
+describe("rendering a text seen before", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("parses it once, and gives each call its own equal nodes", () => {
+    const sanitize = vi.spyOn(DOMPurify, "sanitize");
+    const text = `# Seen ${Math.random()}\n\nSome **bold**, [a link](https://example.com) and\n\n\`\`\`ts\nconst x = 1;\n\`\`\``;
+    const a = renderMarkdown(text);
+    const b = renderMarkdown(text);
+    expect(sanitize).toHaveBeenCalledTimes(1);
+    expect(b).not.toBe(a);
+    expect(b.isEqualNode(a)).toBe(true);
+    // Changing one leaves the next one whole.
+    a.querySelector("h1")!.textContent = "changed";
+    expect(renderMarkdown(text).querySelector("h1")?.textContent).toMatch(/^Seen /);
+    renderMarkdown(`${text} and more`);
+    expect(sanitize).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives the copy's code blocks a Copy button that copies", () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    const text = `\`\`\`\necho ${Math.random()}\n\`\`\``;
+    renderMarkdown(text);
+    const again = renderMarkdown(text);
+    again.querySelector<HTMLButtonElement>("pre > button.md__copy")!.click();
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(writeText.mock.calls[0][0]).toMatch(/^echo /);
+    expect(again.querySelectorAll("pre > button.md__copy")).toHaveLength(1);
   });
 });
