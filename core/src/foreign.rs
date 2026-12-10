@@ -79,7 +79,7 @@ pub fn derive(s: &ForeignSession, t: &ForeignTail, prose: &Prose, now_ms: u64, c
         machine: None,
         machine_address: None, machine_platform: None,
         terminal: None,
-        stale: false, model: t.model.clone(), branch: None, brain: false, native: false, shell: false, usage: t.usage.clone(), limits: t.limits.clone(), status_line: None, live: false
+        stale: false, model: t.model.clone(), branch: None, brain: false, native: false, shell: false, usage: t.usage.clone(), limits: t.limits.clone(), status_line: None, live: false, transcript_size: None
     }
 }
 
@@ -301,14 +301,30 @@ pub fn tail_for(s: &ForeignSession) -> ForeignTail {
     }
 }
 
+/// The file a foreign session's turns are read from; None for an agent
+/// whose history is not in a file of its own.
+pub fn history_path(s: &ForeignSession) -> Option<std::path::PathBuf> {
+    match s.harness {
+        Harness::Codex | Harness::Antigravity | Harness::Kiro => Some(s.transcript_path.clone()),
+        Harness::Grok => Some(s.transcript_path.with_file_name("chat_history.jsonl")),
+        Harness::ClaudeCode | Harness::OpenCode | Harness::Other => None,
+    }
+}
+
+/// How long that file is now, for the card's `transcript_size`.
+pub fn history_size(s: &ForeignSession) -> Option<u64> {
+    std::fs::metadata(history_path(s)?).ok().map(|m| m.len())
+}
+
 /// Conversation turns for a foreign session, read from its files by harness.
 pub fn turns_for(s: &ForeignSession, max_turns: usize) -> Vec<crate::transcript::Turn> {
-    let big = crate::transcript::TURNS_TAIL_BYTES;
+    let Some(path) = history_path(s) else { return vec![] };
+    let text = tail_of(&path, crate::transcript::TURNS_TAIL_BYTES);
     match s.harness {
-        Harness::Codex => crate::codex::parse_turns(&tail_of(&s.transcript_path, big), max_turns),
-        Harness::Antigravity => crate::antigravity::parse_turns(&tail_of(&s.transcript_path, big), max_turns),
-        Harness::Grok => crate::grok::parse_turns(&tail_of(&s.transcript_path.with_file_name("chat_history.jsonl"), big), max_turns),
-        Harness::Kiro => crate::kiro::parse_turns(&tail_of(&s.transcript_path, big), max_turns),
+        Harness::Codex => crate::codex::parse_turns(&text, max_turns),
+        Harness::Antigravity => crate::antigravity::parse_turns(&text, max_turns),
+        Harness::Grok => crate::grok::parse_turns(&text, max_turns),
+        Harness::Kiro => crate::kiro::parse_turns(&text, max_turns),
         Harness::ClaudeCode | Harness::OpenCode | Harness::Other => vec![],
     }
 }
@@ -419,6 +435,22 @@ mod tests {
 
     fn session() -> ForeignSession {
         ForeignSession { harness: Harness::Codex, pid: 9, tty: Some("/dev/ttys002".into()), session_id: "s".into(), cwd: "/Users/x/dev/one".into(), name: "Say Hello".into(), transcript_path: "/t.jsonl".into() }
+    }
+
+    #[test]
+    fn the_history_size_is_that_of_the_file_its_turns_come_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let codex = ForeignSession { transcript_path: dir.path().join("rollout.jsonl"), ..session() };
+        assert_eq!(history_size(&codex), None, "no file yet");
+        std::fs::write(&codex.transcript_path, "12345").unwrap();
+        assert_eq!(history_size(&codex), Some(5));
+        // Grok's turns are in chat_history.jsonl beside the events it is found by.
+        let grok = ForeignSession { harness: Harness::Grok, transcript_path: dir.path().join("events.jsonl"), ..session() };
+        std::fs::write(dir.path().join("events.jsonl"), "1234567").unwrap();
+        std::fs::write(dir.path().join("chat_history.jsonl"), "12").unwrap();
+        assert_eq!(history_size(&grok), Some(2));
+        let opencode = ForeignSession { harness: Harness::OpenCode, ..codex };
+        assert_eq!(history_size(&opencode), None);
     }
 
     #[test]

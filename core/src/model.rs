@@ -177,6 +177,11 @@ pub struct Card {
     /// This card's live terminal can be opened from the Maya showing it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live: bool,
+    /// How long the session's transcript is, in bytes, when Maya reads one:
+    /// the open window reads the history again only once it moved. Not a
+    /// change the window needs to be sent on its own (see `last_sent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_size: Option<u64>,
 }
 
 #[cfg(test)]
@@ -210,6 +215,7 @@ impl Card {
             limits: None,
             status_line: None,
             live: false,
+            transcript_size: None,
         }
     }
 }
@@ -316,7 +322,7 @@ mod tests {
             machine: None,
             machine_address: None, machine_platform: None,
             terminal: None,
-            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false
+            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None
         };
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["context"]["percent"], 62);

@@ -827,7 +827,7 @@ mod tests {
         let session = Card {
             session_id: "s".into(), pid: 1, name: "issue acme/api#7".into(), cwd: "/c/api-issue-7".into(), state: State::Working, state_since: 0, snippet: String::new(),
             awaiting: None, has_inbox: false, harness: Harness::ClaudeCode, pr: None, context: None, machine: None, machine_address: None, machine_platform: None,
-            terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false,
+            terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None,
         };
         assert!(!still_starting(&young, "github:acme/api#7", &[session], now), "its session is on the board");
     }

@@ -1042,7 +1042,7 @@ pub(crate) fn refresh_and_emit(app: &AppHandle) {
     shown.extend(brain_app::card(&app.state::<AppState>()));
     // The window repaints on every list it is sent. Most refreshes change
     // nothing it shows (a status line rewrote its file): those send nothing.
-    let changed = app.state::<AppState>().sessions_sent.lock().unwrap().changed(&shown);
+    let changed = app.state::<AppState>().sessions_sent.lock().unwrap().cards_changed(&shown);
     if changed {
         let _ = app.emit("sessions", &shown);
     }
@@ -2771,7 +2771,7 @@ mod route_tests {
             machine: Some("laptop".into()),
             machine_address: None, machine_platform: None,
             terminal: None,
-            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false };
+            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None };
         assert_eq!(pr_link(&card(" https://github.com/o/r/pull/7 ")), Ok("https://github.com/o/r/pull/7".to_string()));
         assert_eq!(pr_link(&card("file:///Applications/Calculator.app")).unwrap_err(), "That pull request's link is not a web address.");
         assert_eq!(pr_link(&card("/Applications/Calculator.app")).unwrap_err(), "That pull request's link is not a web address.");

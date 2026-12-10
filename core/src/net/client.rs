@@ -849,7 +849,7 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
         if since.map_or(true, |d| d >= BOARD_GAP) && (board_wanted || refresh) {
             board_wanted = false;
             let (cards, dirs) = exec.board();
-            let frame = encode(&Up::Board { cards, dirs, agents: exec.agents(), remembered: exec.remembered() });
+            let frame = encode(&Up::Board { cards: board_up(cards), dirs, agents: exec.agents(), remembered: exec.remembered() });
             if refresh || last_board.as_ref().map_or(true, |(_, f)| *f != frame) {
                 ch.send(&frame).map_err(|e| format!("Lost the connection to the main Maya: {e}"))?;
                 last_board = Some((Instant::now(), frame));
@@ -987,6 +987,13 @@ fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, 
 }
 
 /// `handle` for a test of one frame, with no request lane and no group seen.
+/// The cards a board sends the main. Without their transcript sizes: one
+/// moves with every tool result, and each would send the whole board again;
+/// the main reads a remote session's history by its own rule.
+fn board_up(cards: Vec<Card>) -> Vec<Card> {
+    cards.into_iter().map(|c| Card { transcript_size: None, ..c }).collect()
+}
+
 #[cfg(test)]
 pub(crate) fn handle_for_test(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, tx: &Sender<Up>, config: &NetworkConfig, key: &str) -> Result<(), String> {
     handle(down, exec, notify, &None, tx, &Arc::new(AtomicBool::new(false)), config, key, "", &mut None, &mut Streams { terms: None, subs: HashMap::new() })
@@ -1136,6 +1143,13 @@ mod tests {
     use crate::config::NewSessionTerminal;
     use crate::net::live::{EventSink, TermOpened};
     use std::net::TcpListener;
+
+    #[test]
+    fn a_board_leaves_out_the_transcript_sizes() {
+        let card = Card { transcript_size: Some(512), ..Card::test_default() };
+        let up = board_up(vec![card.clone()]);
+        assert_eq!(up, vec![Card { transcript_size: None, ..card }]);
+    }
 
     #[test]
     fn frames_from_the_main_are_small_until_welcome() {

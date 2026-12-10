@@ -205,6 +205,8 @@ export interface Card {
   statusLine?: string | null;
   /** This card's live terminal can be opened from the Maya showing it. */
   live?: boolean;
+  /** How long the session's transcript is, in bytes, when its Maya reads one: an open window reads the history again once it moved. */
+  transcriptSize?: number | null;
 }
 
 export interface TokenCounts {
