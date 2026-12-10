@@ -1271,7 +1271,7 @@ pub(crate) fn window_cancel(app: AppHandle) {
 }
 
 /// The whole conversation, voice and typed, oldest first.
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn chat_history(state: TauriState<AppState>) -> Vec<ChatTurn> {
     state.chat.lock().unwrap().last(maya_core::brain::chat::KEEP)
 }
@@ -1294,18 +1294,18 @@ pub(crate) fn chat_send(app: AppHandle, text: String) -> Result<(), String> {
 }
 
 /// The user has looked at Chat: the dot stops being "unread".
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn chat_seen(app: AppHandle) {
     app.state::<AppState>().chat.lock().unwrap().seen(now_ms());
     crate::brain_app::emit_status(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn voice_status(state: TauriState<AppState>) -> VoiceStatus {
     page_status(&state)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn voice_history(state: TauriState<AppState>) -> Vec<VoiceTurn> {
     let turns = state.chat.lock().unwrap().last(40);
     turns.into_iter().map(|t| VoiceTurn { who: t.who, text: t.text, at: t.at }).collect()

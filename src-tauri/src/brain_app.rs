@@ -234,7 +234,7 @@ pub(crate) fn emit_status(app: &AppHandle) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub(crate) fn brain_status(app: AppHandle) -> BrainStatus {
     status(&app)
 }

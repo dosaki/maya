@@ -11,7 +11,7 @@ const RUNNING: &str = env!("CARGO_PKG_VERSION");
 
 /// The window to show at start, if any. A brand-new install shows none
 /// and saves the version it started on.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn whats_new(app: AppHandle, state: State<AppState>) -> Result<Option<Offer>, String> {
     let saved = state.store.lock().unwrap().config.last_shown_version.clone();
     let (offer, save) = at_start(saved.as_deref(), RUNNING, state.config_existed);
@@ -22,7 +22,7 @@ pub fn whats_new(app: AppHandle, state: State<AppState>) -> Result<Option<Offer>
 }
 
 /// The window was closed: this version's notes have been shown.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn whats_new_seen(app: AppHandle) -> Result<(), String> {
     crate::update_config(&app, |c| c.last_shown_version = Some(RUNNING.into())).map(|_| ())
 }

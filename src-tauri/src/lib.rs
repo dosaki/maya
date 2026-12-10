@@ -151,7 +151,7 @@ fn start_kind_for(dir: Option<String>, prompt: String, options: launch::LaunchOp
     CommandKind::Start { dir, prompt, options }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_machines(state: TauriState<AppState>) -> Vec<MachineInfo> {
     machines_of(&network_status_of(&state))
 }
@@ -608,12 +608,12 @@ fn log_clear() {
 }
 
 /// Where this launch's log file is.
-#[tauri::command]
+#[tauri::command(async)]
 fn log_path(state: TauriState<AppState>) -> String {
     state.store.lock().unwrap().claude_dir().join("maya").join("maya.log").display().to_string()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn list_whisper_models(state: TauriState<AppState>) -> Vec<models::ModelInfo> {
     let claude = state.store.lock().unwrap().claude_dir().to_path_buf();
     models::list(&claude)
@@ -658,7 +658,7 @@ fn download_whisper_model(app: AppHandle, state: TauriState<AppState>, id: Strin
     })
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn remove_whisper_model(state: TauriState<AppState>, id: String) -> Result<(), String> {
     let (claude, in_use) = {
         let store = state.store.lock().unwrap();
@@ -671,7 +671,7 @@ fn remove_whisper_model(state: TauriState<AppState>, id: String) -> Result<(), S
 }
 
 /// The clones directory with `~` expanded, so the page can recognise review clones.
-#[tauri::command]
+#[tauri::command(async)]
 fn clones_dir(state: TauriState<AppState>) -> String {
     state.store.lock().unwrap().config.clones_dir_path().to_string_lossy().into_owned()
 }
@@ -1106,13 +1106,13 @@ pub(crate) fn network_status_of(state: &AppState) -> NetworkStatus {
     status
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn network_status(state: TauriState<AppState>) -> NetworkStatus {
     network_status_of(&state)
 }
 
 /// Opens pairing, or regenerates the code when it is already open.
-#[tauri::command]
+#[tauri::command(async)]
 fn network_pairing_code(state: TauriState<AppState>) -> Result<NetworkStatus, String> {
     let (server, main_error) = {
         let n = state.network.lock().unwrap();
@@ -1132,7 +1132,7 @@ fn network_pairing_code(state: TauriState<AppState>) -> Result<NetworkStatus, St
 /// Forgets a paired assistant; a connected one is told and closed. The
 /// shorter list is saved first: if that fails, nothing changes and the
 /// page gets the error.
-#[tauri::command]
+#[tauri::command(async)]
 fn network_remove_assistant(app: AppHandle, state: TauriState<AppState>, id: String) -> Result<NetworkStatus, String> {
     // The handle is cloned out so the network lock is not held while the
     // server notifies (its adapter takes `network` again to repaint).
@@ -1303,7 +1303,7 @@ fn network_relay_forget(app: AppHandle, state: TauriState<AppState>) -> Result<N
 /// Makes this Maya an assistant of another device of the group; the
 /// client starts through the config change. Nothing is saved when the
 /// device cannot be the main.
-#[tauri::command]
+#[tauri::command(async)]
 fn network_join(app: AppHandle, state: TauriState<AppState>, key: String, host: String, port: u16) -> Result<NetworkStatus, String> {
     let my_key = net_app::identity_of(&state)?.public_b64();
     let mut joined = state.store.lock().unwrap().config.network.clone();
@@ -1421,7 +1421,7 @@ fn network_forget_main(app: AppHandle, state: TauriState<AppState>) -> Result<Ne
 
 /// Lets a paired Maya see and control every session, or stops it. With the
 /// server down only the saved list changes.
-#[tauri::command]
+#[tauri::command(async)]
 fn network_set_mirror(app: AppHandle, state: TauriState<AppState>, id: String, on: bool) -> Result<NetworkStatus, String> {
     let server = state.network.lock().unwrap().server.clone();
     match server {
@@ -2224,7 +2224,7 @@ fn open_full_disk_access() -> Result<(), String> {
     Err("Full Disk Access is a macOS setting.".into())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_config(state: TauriState<AppState>) -> Config {
     state.store.lock().unwrap().config.clone()
 }
@@ -2966,5 +2966,61 @@ mod route_tests {
         let grok_only = Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]);
         assert!(check_remote_agent(Harness::Grok, &grok_only, "laptop").is_ok());
         assert!(check_remote_agent(Harness::Codex, &grok_only, "laptop").unwrap_err().contains("not installed"));
+    }
+}
+
+/// Tauri 2 runs a command that is neither `async fn` nor marked `async` on
+/// the app's main thread, where a wait on a lock or a disk freezes the
+/// whole window. These few stay there on purpose.
+#[cfg(test)]
+mod main_thread_tests {
+    use std::path::Path;
+
+    /// The commands that may run on the main thread, and why.
+    const ON_MAIN_THREAD: &[(&str, &str)] = &[
+        // Keystrokes: the main thread runs commands in the order they come.
+        ("native_input", "keystrokes keep their order; it only queues them"),
+        ("live_input_remote", "keystrokes keep their order; it only hands them to the server"),
+        ("update_kind", "a constant"),
+        ("quit_confirmed", "a flag, then the exit"),
+        ("log_lines", "the log's own lock, held for one line at a time"),
+        ("log_clear", "the log's own lock, held for one line at a time"),
+    ];
+
+    /// The `#[tauri::command]` functions in `dir` that are not async.
+    fn sync_commands(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sync_commands(&path, out);
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                if line.trim() != "#[tauri::command]" {
+                    continue;
+                }
+                let Some(sig) = lines.by_ref().map(str::trim).find(|l| !l.starts_with("#[") && !l.starts_with("//")) else { break };
+                if sig.contains("async fn") {
+                    continue;
+                }
+                let name = sig.split("fn ").nth(1).and_then(|r| r.split(['(', '<']).next()).unwrap_or(sig);
+                out.push(name.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_listed_commands_run_on_the_main_thread() {
+        let mut found = Vec::new();
+        sync_commands(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        found.sort();
+        let mut allowed: Vec<String> = ON_MAIN_THREAD.iter().map(|(n, _)| n.to_string()).collect();
+        allowed.sort();
+        assert_eq!(found, allowed, "a sync command runs on the main thread: mark it #[tauri::command(async)], or list it with the reason");
     }
 }
