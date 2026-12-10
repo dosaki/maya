@@ -1,3 +1,15 @@
+# 0.69.2
+
+## Fixed
+
+- Maya's window no longer stops for a moment when you press Mute, switch a session window between the chat and terminal looks, open New session or Resume, or open Settings while sessions are working.
+- The phone's screen no longer stops for a moment while the app reads its settings, the session list or its network status, for example while it saves a setting or reconnects to the main.
+- A session window shows tool results while the session works, at most a few seconds late. Before, they could wait until something else on the card changed.
+- A session window reads the history again only when the session wrote something new. The phone no longer asks the main for the history on every update, so an open session uses less battery and data.
+- A session window with a long history updates with less work: the turns already shown are not prepared again.
+- While a session window is open, or Maya's window is hidden, the board and My Work are not redrawn behind it. They catch up at once when you can see them again. The counts on the tabs still follow every change.
+- On the phone, only the tab on screen is redrawn when sessions change.
+
 # 0.69.1
 
 ## Fixed

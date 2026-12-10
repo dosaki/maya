@@ -1,3 +1,4 @@
+import DOMPurify from "dompurify";
 import styles from "./styles.css?raw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -12,7 +13,7 @@ vi.mock("./live", () => ({
   },
 }));
 
-import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, openTermViewer, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
+import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
 import { comboLabel, defaultKeys, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
@@ -112,6 +113,176 @@ describe("historyRefetchDue", () => {
     const idle = { ...base, machine: "laptop" };
     expect(historyRefetchDue(idle, { ...idle }, 10_000, 60_000)).toBe(false);
     expect(historyRefetchDue(base, { ...base }, 10_000, 10_001)).toBe(true);
+  });
+});
+
+describe("a session window over the board", () => {
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="modal-host"></div>';
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_history" ? [] : null));
+  });
+
+  it("says while one is open, and once that it closed, not when another took its place", async () => {
+    const closed = vi.fn();
+    onSessionWindowClosed(closed);
+    expect(sessionWindowOpen()).toBe(false);
+    await openModal({ ...base, sessionId: "c1" });
+    expect(sessionWindowOpen()).toBe(true);
+    await openModal({ ...base, sessionId: "c2" });
+    await Promise.resolve();
+    expect(closed).not.toHaveBeenCalled();
+    closeModal();
+    expect(sessionWindowOpen()).toBe(false);
+    await Promise.resolve();
+    expect(closed).toHaveBeenCalledTimes(1);
+    closeModal();
+    await Promise.resolve();
+    expect(closed).toHaveBeenCalledTimes(1);
+    // A Native terminal's viewer covers it too.
+    openTermViewer(7, "/x/dev/eye");
+    expect(sessionWindowOpen()).toBe(true);
+    closeModal();
+    await Promise.resolve();
+    expect(closed).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("repainting a history", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("parses the markdown of new turns only, and patches in only what changed", () => {
+    const sanitize = vi.spyOn(DOMPurify, "sanitize");
+    const id = Math.random();
+    const said: Turn[] = Array.from({ length: 20 }, (_, i) => ({ kind: i % 2 ? "assistant" : "user", text: `**turn ${i}** of ${id}` }) as Turn);
+    const root = renderModal({ card: base, turns: said, status: null, draft: "" }, handlers());
+    expect(sanitize).toHaveBeenCalledTimes(20);
+    const before = [...root.querySelectorAll(".modal__history > .turn")];
+    const more: Turn[] = [...said, { kind: "assistant", text: `**new** of ${id}` }];
+    patchModal(root, renderModal({ card: base, turns: more, status: null, draft: "" }, handlers()));
+    expect(sanitize).toHaveBeenCalledTimes(21);
+    const after = [...root.querySelectorAll(".modal__history > .turn")];
+    expect(after).toHaveLength(21);
+    // The turns already shown are the same nodes, so a hover or selection in them survives.
+    expect(after.slice(0, 20).every((n, i) => n === before[i])).toBe(true);
+    expect(after[20].querySelector("strong")?.textContent).toBe("new");
+  });
+});
+
+describe("reading the open session's history again", () => {
+  it("refetches a card that says how long its transcript is only once it moved, or its state, state time or snippet did", () => {
+    const sized = { ...base, transcriptSize: 100 };
+    const due = (before: Card, fresh: Card) => historyRefetchDue(before, fresh, 0, 60_000);
+    expect(due(sized, { ...sized, context: { used: 1, window: 2, percent: 50 }, statusLine: "$1" })).toBe(false);
+    expect(due(sized, { ...sized, transcriptSize: 612 })).toBe(true);
+    expect(due(sized, { ...sized, state: "working" })).toBe(true);
+    expect(due(sized, { ...sized, snippet: "done" })).toBe(true);
+    // Read every few seconds while it works, unless its machine stopped reporting.
+    expect(historyFallbackDue({ ...sized, state: "working" }, 0, HISTORY_FALLBACK_MS)).toBe(true);
+    expect(historyFallbackDue({ ...sized, state: "working" }, 1, HISTORY_FALLBACK_MS)).toBe(false);
+    expect(historyFallbackDue({ ...sized, state: "working", machine: "laptop", stale: true }, 0, 60_000)).toBe(false);
+    expect(historyFallbackDue(sized, 0, 60_000)).toBe(false);
+    // On the phone a session on the main has no machine; its size decides too.
+    const working = { ...sized, state: "working" as const };
+    expect(due(working, { ...working })).toBe(false);
+  });
+
+  describe("while a session works", () => {
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    const history = () => invoke.mock.calls.filter((c) => c[0] === "session_history").length;
+    const working: Card = { ...base, sessionId: "w1", state: "working", stateSince: 1, transcriptSize: 100 };
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
+      document.body.innerHTML = '<div id="modal-host"></div>';
+      invoke.mockReset();
+      invoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_history" ? turns : null));
+    });
+    afterEach(() => {
+      closeModal();
+      vi.useRealTimers();
+    });
+
+    it("reads it on an update only when the transcript moved", async () => {
+      const opening = openModal(working);
+      await vi.advanceTimersByTimeAsync(0);
+      await opening;
+      expect(history()).toBe(1);
+      refreshModal([{ ...working, context: { used: 1, window: 2, percent: 50 } }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(history()).toBe(1);
+      refreshModal([{ ...working, transcriptSize: 700 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(history()).toBe(2);
+    });
+
+    it("still reads it every few seconds, for what moved no card", async () => {
+      const opening = openModal(working);
+      await vi.advanceTimersByTimeAsync(0);
+      await opening;
+      expect(history()).toBe(1);
+      await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS - 100);
+      expect(history()).toBe(1);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(history()).toBe(2);
+      // An idle session's history waits for its card to move.
+      refreshModal([{ ...working, state: "idle", stateSince: 9 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(history()).toBe(3);
+      await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS * 5);
+      expect(history()).toBe(3);
+      void flush;
+    });
+
+    it("reads nothing while the page is hidden, and once when it is shown again", async () => {
+      let hidden = false;
+      Object.defineProperty(document, "hidden", { get: () => hidden, configurable: true });
+      try {
+        const opening = openModal(working);
+        await vi.advanceTimersByTimeAsync(0);
+        await opening;
+        expect(history()).toBe(1);
+        hidden = true;
+        await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS * 5);
+        expect(history()).toBe(1);
+        hidden = false;
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(0);
+        expect(history()).toBe(2);
+        await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS - 600);
+        expect(history()).toBe(2);
+      } finally {
+        delete (document as { hidden?: boolean }).hidden;
+      }
+    });
+
+    it("keeps the newer history when an older read answers after it", async () => {
+      const older: Turn[] = [{ kind: "assistant", text: "older" }];
+      const newer: Turn[] = [{ kind: "assistant", text: "newer" }];
+      const answers: ((t: Turn[]) => void)[] = [];
+      invoke.mockImplementation((cmd: string) => (cmd === "session_history" ? new Promise<Turn[]>((r) => answers.push(r)) : Promise.resolve(null)));
+      const opening = openModal(working);
+      await vi.advanceTimersByTimeAsync(0);
+      refreshModal([{ ...working, transcriptSize: 900 }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(answers).toHaveLength(2);
+      answers[1](newer);
+      await vi.advanceTimersByTimeAsync(0);
+      answers[0](older);
+      await opening;
+      await vi.advanceTimersByTimeAsync(0);
+      const shown = () => [...document.querySelectorAll("#modal-host .modal__history .turn__text")].map((n) => n.textContent?.trim());
+      expect(shown()).toEqual(["newer"]);
+    });
+
+    it("stops reading once the window is closed", async () => {
+      const opening = openModal(working);
+      await vi.advanceTimersByTimeAsync(0);
+      await opening;
+      closeModal();
+      await vi.advanceTimersByTimeAsync(HISTORY_FALLBACK_MS * 5);
+      expect(history()).toBe(1);
+    });
   });
 });
 

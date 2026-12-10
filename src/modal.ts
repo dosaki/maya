@@ -928,10 +928,15 @@ export function makeSendGuard(send: (text: string) => Promise<void>, lock: { inF
 }
 
 /**
- * `lastRemoteFetchAt`: when a remote card's history was last requested (ms).
+ * `lastFetchAt`: when the history was last requested (ms).
+ * `applied`: the number of the newest history read shown (see `loadTurns`).
  * `live`: the live terminal on screen and the element it was mounted in.
+ * `fallback`: the timer that reads a working session's history now and then,
+ * and `shown`, which does it at once when the page is shown again.
  */
-let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastRemoteFetchAt: number; live?: { el: HTMLElement; handle: LiveHandle } } | null = null;
+let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
+/** Numbers each history read, so an older answer never replaces a newer one. */
+let historyReads = 0;
 let progress: Progress | null = null;
 const attachments = makeAttachments();
 let unlistenDrop: (() => void) | null = null;
@@ -1277,7 +1282,8 @@ const guardedCommand = makeSendGuard(async (text: string) => {
 async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): Promise<void> {
   if (!current || isLive(current.model.card, theme)) return;
   const { card } = current.model;
-  if (card.machine) current.lastRemoteFetchAt = Date.now();
+  current.lastFetchAt = Date.now();
+  const read = ++historyReads;
   let turns: Turn[];
   try {
     turns = await invoke<Turn[]>("session_history", { sessionId: card.sessionId });
@@ -1287,6 +1293,13 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
     opts = { ...opts, force: true };
   }
   if (!current || current.model.card.sessionId !== card.sessionId) return;
+  // Two reads can be in flight (an update's and the fallback's); one that
+  // answers after a newer one was shown is older than what is on screen.
+  if (read < (current.applied ?? 0)) {
+    if (opts.force) paint({ focusInput: opts.focusInput ?? false });
+    return;
+  }
+  current.applied = read;
   const changed = !sameTurns(current.model.turns, turns);
   current.model.turns = turns;
   if (changed || opts.force) paint({ focusInput: opts.focusInput ?? false });
@@ -1356,7 +1369,16 @@ export async function openModal(card: Card): Promise<void> {
     // Escape in the live terminal is the program's.
     if (e.key === "Escape" && !(e.target instanceof Element && e.target.closest(".modal__live"))) dismissModal();
   };
-  current = { model: { card, turns: [], status: null, draft: drafts.get(card.sessionId) ?? "" }, keyHandler, lastRemoteFetchAt: 0 };
+  current = { model: { card, turns: [], status: null, draft: drafts.get(card.sessionId) ?? "" }, keyHandler, lastFetchAt: 0 };
+  const me = current;
+  // Not while the page is hidden (the phone's app in the background): each
+  // read would be a round trip to the main. Shown again, one read if due.
+  const fallback = () => {
+    if (current === me && !document.hidden && historyFallbackDue(me.model.card, me.lastFetchAt, Date.now()) && !isLive(me.model.card, theme)) void loadTurns();
+  };
+  me.fallback = setInterval(fallback, HISTORY_FALLBACK_TICK_MS);
+  me.shown = fallback;
+  document.addEventListener("visibilitychange", fallback);
   attachments.clear();
   document.addEventListener("keydown", keyHandler);
   void watchDrops();
@@ -1365,7 +1387,6 @@ export async function openModal(card: Card): Promise<void> {
   // A window opening on stale account limits has them read again.
   void invoke("nudge_limits", { sessionId: card.sessionId }).catch(() => undefined);
   if (card.harness !== "claude-code") {
-    const me = current;
     void invoke<{ agents: AgentInfo[] }>("list_agents", { machine: card.machine ?? "" })
       .then((r) => {
         if (current !== me) return;
@@ -1428,7 +1449,29 @@ export function openTermViewer(term: number, dir: string): void {
   handle.focus();
 }
 
+/** Told when no session window is open any more (see `onSessionWindowClosed`). */
+const closedListeners: (() => void)[] = [];
+
+/** True while a session's window, or the viewer of a Native terminal, is open over the board. */
+export function sessionWindowOpen(): boolean {
+  return !!current || !!bare;
+}
+
+/**
+ * Calls `cb` whenever the last session window closes, by whatever means. A
+ * window that gives way to another one (a click on a banner while one is
+ * open) is no close: the board is still covered.
+ */
+export function onSessionWindowClosed(cb: () => void): void {
+  closedListeners.push(cb);
+}
+
 export function closeModal(): void {
+  if (current || bare) {
+    queueMicrotask(() => {
+      if (!sessionWindowOpen()) for (const cb of closedListeners) cb();
+    });
+  }
   if (bare) {
     document.removeEventListener("keydown", bare.keyHandler);
     watchPanelSize(null);
@@ -1439,6 +1482,8 @@ export function closeModal(): void {
   if (!current) return;
   if (enableTimer) clearTimeout(enableTimer);
   enableTimer = undefined;
+  if (current.fallback) clearInterval(current.fallback);
+  if (current.shown) document.removeEventListener("visibilitychange", current.shown);
   document.removeEventListener("keydown", current.keyHandler);
   watchPanelSize(null);
   current.live?.handle.dispose();
@@ -1456,6 +1501,24 @@ export function closeModal(): void {
 /** How often a working remote card's history is refetched when nothing on the card moved. */
 export const REMOTE_WORKING_REFETCH_MS = 3_000;
 
+/**
+ * How long a working session's history goes unread at most. A tool result
+ * grows the transcript without moving anything on the card, and no board
+ * update comes for it; this catches it.
+ */
+export const HISTORY_FALLBACK_MS = 3_000;
+/** How often the open window checks whether that time has passed. */
+const HISTORY_FALLBACK_TICK_MS = 500;
+
+/**
+ * Whether the open window reads a working session's history now, because it
+ * went unread for `HISTORY_FALLBACK_MS`. Not from a machine that stopped
+ * reporting: the read would only fail.
+ */
+export function historyFallbackDue(card: Card, lastFetchAt: number, now: number): boolean {
+  return card.state === "working" && !card.stale && now - lastFetchAt >= HISTORY_FALLBACK_MS;
+}
+
 /** Moves the open panel's working line on to `nowMs` without a repaint. */
 function tickWorking(nowMs: number): void {
   if (!current) return;
@@ -1465,17 +1528,20 @@ function tickWorking(nowMs: number): void {
 }
 
 /**
- * Whether a board refresh should refetch the open card's history. A local
- * card's is a cheap file read, so always; a remote card's is a round trip
- * to its assistant (pushed about once a second while it works), so only
- * when its state, state time or snippet moved, or while it works (tool
- * calls change none of those) once `REMOTE_WORKING_REFETCH_MS` passed since
- * `lastRemoteFetchAt`.
+ * Whether a board refresh should refetch the open card's history: when its
+ * state, state time or snippet moved, or its transcript did. A card that
+ * says how long its transcript is is read again only once that moved (on
+ * the phone every update was a round trip to the main for nothing). Without
+ * it, a local card is a cheap file read, so always; a remote card's is a
+ * round trip to its assistant (pushed about once a second while it works),
+ * so while it works (tool calls move nothing on it) once
+ * `REMOTE_WORKING_REFETCH_MS` passed since `lastFetchAt`.
  */
-export function historyRefetchDue(before: Card, fresh: Card, lastRemoteFetchAt: number, now: number): boolean {
-  if (!fresh.machine) return true;
+export function historyRefetchDue(before: Card, fresh: Card, lastFetchAt: number, now: number): boolean {
   if (fresh.state !== before.state || fresh.stateSince !== before.stateSince || fresh.snippet !== before.snippet) return true;
-  return fresh.state === "working" && now - lastRemoteFetchAt >= REMOTE_WORKING_REFETCH_MS;
+  if (typeof fresh.transcriptSize === "number") return fresh.transcriptSize !== before.transcriptSize;
+  if (!fresh.machine) return true;
+  return fresh.state === "working" && now - lastFetchAt >= REMOTE_WORKING_REFETCH_MS;
 }
 
 /** Called on every board refresh: keeps the open modal's card and history current. */
@@ -1489,7 +1555,7 @@ export function refreshModal(cards: Card[]): void {
   }
   const stateChanged =
     fresh.state !== current.model.card.state || fresh.stateSince !== current.model.card.stateSince || fresh.hasInbox !== current.model.card.hasInbox;
-  const refetch = historyRefetchDue(current.model.card, fresh, current.lastRemoteFetchAt, Date.now());
+  const refetch = historyRefetchDue(current.model.card, fresh, current.lastFetchAt, Date.now());
   current.model.card = fresh;
   tickWorking(Date.now());
   // Limits, cost and the recorded status line move without a repaint: an idle session's window still shows them.

@@ -1973,7 +1973,7 @@ mod tests {
         Card {
             session_id: id.into(), pid: 0, name: "hexgrid".into(), cwd: "/w".into(), state: maya_core::model::State::Working, state_since: 1, snippet: String::new(), awaiting: None, has_inbox: true,
             harness: maya_core::model::Harness::ClaudeCode, pr: None, context: None, machine: Some("laptop".into()), machine_address: None, machine_platform: None, terminal: None, stale: false,
-            model: None, branch: None, brain: false, native: true, shell: false, usage: None, limits: None, status_line: None, live,
+            model: None, branch: None, brain: false, native: true, shell: false, usage: None, limits: None, status_line: None, live, transcript_size: None,
         }
     }
 

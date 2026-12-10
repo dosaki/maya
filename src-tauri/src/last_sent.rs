@@ -29,12 +29,36 @@ impl LastSent {
         self.0 = Some(digest);
         true
     }
+
+    /// `changed` for the session list, leaving out each card's transcript
+    /// size: it moves with every tool result, which the window shows only
+    /// in an open session's history, and that reads it again on its own.
+    pub fn cards_changed(&mut self, cards: &[maya_core::model::Card]) -> bool {
+        let shown: Vec<maya_core::model::Card> = cards.iter().map(|c| maya_core::model::Card { transcript_size: None, ..c.clone() }).collect();
+        self.changed(&shown)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::LastSent;
     use serde_json::json;
+
+    #[test]
+    fn a_session_list_whose_transcripts_alone_moved_is_not_sent_again() {
+        use maya_core::model::Card;
+        let card = |size: Option<u64>, snippet: &str| {
+            let mut c: Card = serde_json::from_value(json!({"sessionId": "a", "pid": 1, "name": "a", "cwd": "/a", "state": "working", "stateSince": 1, "snippet": snippet, "awaiting": null, "hasInbox": false, "harness": "claude-code", "pr": null, "context": null})).unwrap();
+            c.transcript_size = size;
+            c
+        };
+        let mut last = LastSent::default();
+        assert!(last.cards_changed(&[card(Some(10), "hi")]));
+        // A tool result grew the transcript: nothing the window shows moved.
+        assert!(!last.cards_changed(&[card(Some(20), "hi")]));
+        // The next change it shows goes out, with the size as it is now.
+        assert!(last.cards_changed(&[card(Some(30), "done")]));
+    }
 
     #[test]
     fn the_first_value_is_always_sent() {

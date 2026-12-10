@@ -1162,7 +1162,7 @@ mod tests {
         let card = maya_core::model::Card {
             session_id: "s-42".into(), pid: 42, name: "coral-sync".into(), cwd: "/work/coral".into(), state: maya_core::model::State::Working, state_since: 0, snippet: String::new(),
             awaiting: None, has_inbox: true, harness: maya_core::model::Harness::ClaudeCode, pr: None, context: None, machine: None,
-            machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false,
+            machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None,
         };
         let mut op = Op { id: "a".into(), at: 1, by: CreatedBy::Agent { harness: maya_core::model::Harness::Other, label: None }, kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by: None }, origin: Some(maya_core::work::action::Origin { pid: 42, cwd: "/work/coral".into() }) };
         resolve(&mut op, "desk", &[card]);

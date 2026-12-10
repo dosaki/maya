@@ -648,6 +648,12 @@ impl TailCache {
         tail
     }
 
+    /// The size `path` had when `get` last read it: the transcript's length
+    /// without another look at the disk. None when it had no file.
+    pub fn size(&self, path: &Path) -> Option<u64> {
+        self.entries.get(path).map(|(len, _, _)| *len)
+    }
+
     /// Drops entries for paths no longer in use.
     pub fn retain(&mut self, live: &[std::path::PathBuf]) {
         self.entries.retain(|p, _| live.contains(p));

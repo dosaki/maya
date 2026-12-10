@@ -12,13 +12,14 @@ import { initDebug } from "../debug";
 import { setLocalMachine } from "../machines";
 import { morph } from "../morph";
 import { renderMyWork, type MyWorkDeps } from "../mywork";
-import { closeModal, openModal, refreshModal, setComposerOptions, setOnDismiss, setPanelResizable, setProgress } from "../modal";
+import { closeModal, onSessionWindowClosed, openModal, refreshModal, sessionWindowOpen, setComposerOptions, setOnDismiss, setPanelResizable, setProgress } from "../modal";
 import { closeNewSession, openNewSession } from "../newsession";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "../options";
+import { coveredBy, makePanes, repaintWhenUncovered } from "../panes";
 import { makeProgress } from "../progress";
 import { initRemembered } from "../remembered";
 import { closeResume, openResume } from "../resume";
-import { makeTabs } from "../tabs";
+import { makeTabs, type Tab } from "../tabs";
 import { showToast } from "../toast";
 import type { Card, CardState, Pick, WorkView } from "../types";
 import { updates } from "../update";
@@ -96,7 +97,19 @@ function paintStrip(): void {
   host.replaceChildren(renderStrip(counts(), visibleColumns(active, columns), (i) => boardEl()?.scrollTo({ left: scrollLeftFor(i, colWidth), behavior: "smooth" })));
 }
 
+/**
+ * The board and My Work are drawn only while their tab is on screen and no
+ * session covers them (the phone shows one pane at a time); one that missed
+ * an update is drawn once when it can be seen again.
+ */
+const panes = makePanes<Tab>(() => tabs?.current() ?? null, { sessions: drawBoard, mywork: drawMyWork }, coveredBy(sessionWindowOpen));
+repaintWhenUncovered(panes, onSessionWindowClosed);
+
 function paint(): void {
+  panes.paint("sessions");
+}
+
+function drawBoard(): void {
   if (!guard.canPaint(Date.now())) {
     if (!retry) retry = setTimeout(() => { retry = undefined; paint(); }, 200);
     return;
@@ -215,8 +228,12 @@ const myWorkDeps: MyWorkDeps = {
   nextFor: (c) => progress.next(c),
 };
 
-/** Paints the My Work strip and its shown column, patching both in place. */
 function paintMyWork(): void {
+  panes.paint("mywork");
+}
+
+/** Paints the My Work strip and its shown column, patching both in place. */
+function drawMyWork(): void {
   const host = document.getElementById("mywork");
   const stripHost = document.getElementById("mywork-strip");
   if (!host || !stripHost) return;
@@ -264,6 +281,8 @@ async function start(): Promise<void> {
     const voice = document.getElementById("voice-host");
     if (voice) voice.hidden = !withSessions;
     if (rememberedHost) rememberedHost.hidden = !withSessions;
+    // Not while the tabs are made: the first board waits for the sessions.
+    if (tabs) panes.shown(tab);
   });
   // A session or dialog is a pane under the top bar: tapping a tab leaves none of them over the pane it shows.
   closeOverlaysOnTabTaps();

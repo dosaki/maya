@@ -407,7 +407,7 @@ mod tests {
             terminal: None,
             stale: false,
             model: None,
-            branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false,
+            branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None,
         }
     }
 

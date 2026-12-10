@@ -4,7 +4,7 @@ import { cardActionFor } from "./actions";
 import { answerGuard, stopGuard } from "./answer";
 import { boardCards, countable, renderBoard, swapBoard, wireCards } from "./board";
 import { makeClickGuard, paintUnder } from "./clickguard";
-import { openModal, openTermViewer, refreshModal, setProgress } from "./modal";
+import { onSessionWindowClosed, openModal, openTermViewer, refreshModal, sessionWindowOpen, setProgress } from "./modal";
 import { bannerCard, endedText, localNativeCard, openStarted, setNativeOpener } from "./nativeopen";
 import { closeNewSession, openNewSession } from "./newsession";
 import { closeResume, openResume, openResumeAt } from "./resume";
@@ -14,7 +14,7 @@ import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
 import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
-import { makePanes } from "./panes";
+import { coveredBy, makePanes, repaintWhenUncovered } from "./panes";
 import { makeTabs, type Tab } from "./tabs";
 import { myWorkCount, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { OpenTarget } from "./mywork-model";
@@ -57,14 +57,23 @@ const workGuard = makeClickGuard();
 let workPointer: { x: number; y: number } | null = null;
 let workRetry: ReturnType<typeof setTimeout> | undefined;
 
-/** Each pane is drawn only while its tab is on screen; the tab counts always update. */
-const panes = makePanes<Tab>(() => tabs?.current() ?? null, {
-  sessions: drawBoard,
-  mywork: drawMyWork,
-  reviews: drawReviews,
-  issues: drawWorkItems,
-  deployments: drawDeployments,
-});
+/**
+ * Each pane is drawn only while its tab is on screen and no session window
+ * covers it; the tab counts always update. A pane that missed an update is
+ * drawn once when it can be seen again.
+ */
+const panes = makePanes<Tab>(
+  () => tabs?.current() ?? null,
+  {
+    sessions: drawBoard,
+    mywork: drawMyWork,
+    reviews: drawReviews,
+    issues: drawWorkItems,
+    deployments: drawDeployments,
+  },
+  coveredBy(sessionWindowOpen),
+);
+repaintWhenUncovered(panes, onSessionWindowClosed);
 
 function paintReviews(): void {
   tabs?.setCount(waitingCount(reviews.prs));

@@ -897,6 +897,7 @@ impl Store {
         for s in &sessions {
             let path = self.transcript_path_for(s);
             let tail = self.tails.get(&path);
+            let transcript_size = self.tails.size(&path);
             let totals = self.totals.get(&path, &mut budget);
             paths.push(path);
             let text = claude_text(&tail);
@@ -931,6 +932,7 @@ impl Store {
             // Nothing counted yet is no usage, not zeros.
             card.usage = (counted || recorded_cost.is_some()).then_some(usage);
             card.status_line = rec.map(|r| r.line).filter(|l| !l.is_empty());
+            card.transcript_size = transcript_size;
             cards.push(card);
         }
         self.tails.retain(&paths);
@@ -948,6 +950,7 @@ impl Store {
             let text = tail.last_agent_text.as_deref().filter(|_| !tail.working);
             let looked = self.prose_for(&s.session_id, text);
             let mut card = foreign::derive(s, &tail, looked.as_ref().map_or(&Prose::Unjudged, |(_, p)| p), now_ms, timeout);
+            card.transcript_size = foreign::history_size(s);
             if let Some((key, prose)) = looked {
                 self.track_prose(&mut used, &s.session_id, text, key, &prose, &card);
             }
@@ -1934,6 +1937,26 @@ mod tests {
         let usage = card.usage.unwrap();
         assert_eq!(usage.cost, Some(Cost { micros: 4_123_400, unit: CostUnit::Usd, estimated: false, models: vec![] }));
         assert_eq!(usage.tokens, TokenCounts { input: 105, output: 21, ..Default::default() });
+    }
+
+    #[test]
+    fn a_card_carries_how_long_its_transcript_is_so_the_window_knows_when_it_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join(".claude");
+        let first = assistant_line("claude-opus-5-5", 1, 1);
+        claude_session(&claude, 7, SID_A, std::slice::from_ref(&first));
+        let mut store = Store::new(claude.clone()).with_alive(|_| true);
+        let size = |cards: Vec<Card>| cards.into_iter().find(|c| c.session_id == SID_A).unwrap().transcript_size;
+        assert_eq!(size(store.refresh(1)), Some(first.len() as u64 + 1));
+        // A tool result moves nothing else on the card, but the transcript grew.
+        let path = claude.join(format!("projects/-Users-x-dev-eye/{SID_A}.jsonl"));
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"content\":\"ok\"}]}}\n");
+        std::fs::write(&path, &body).unwrap();
+        assert_eq!(size(store.refresh(2)), Some(body.len() as u64));
+        // No transcript yet: nothing to say.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(size(store.refresh(3)), None);
     }
 
     #[test]
