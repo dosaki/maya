@@ -1,3 +1,12 @@
+# 0.69.1
+
+## Fixed
+
+- A session window opens with its history at once, and the history keeps up while the session works. Before, it could show "No transcript found." for a second or more while sessions were working.
+- Replies, the buttons on a card (Stop, Close, Rename, answers to questions) and bringing a session's terminal forward respond without a pause while sessions are working.
+- The phone and your other Mayas get answers from this Mac without that pause too.
+- Maya uses much less processor time on the Mac to keep the board up to date.
+
 # 0.69.0
 
 ## New
