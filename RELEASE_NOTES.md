@@ -1,3 +1,9 @@
+# 0.70.0
+
+## New
+
+- New session can start in any folder, not only one in your projects directory. Choose "Other folder…" at the end of the Directory list and type the folder's full path, for example `~/work/api` or `/srv/app`. On another machine, the path is a folder on that machine. Maya keeps the last path you typed for the next time.
+
 # 0.69.3
 
 ## Fixed

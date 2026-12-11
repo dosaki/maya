@@ -132,6 +132,10 @@ export function presetMachine(name: string | null, choices: MachineChoice[]): st
 export interface NewSessionModel {
   dirs: string[];
   dir: string | null;
+  /** Other folder… is chosen: the session starts in `typedDir`, not a listed folder. */
+  otherDir?: boolean;
+  /** The path in Other folder…'s box, kept while another choice is shown. */
+  typedDir?: string;
   prompt: string;
   options: Partial<SessionOptions>;
   status: { ok: boolean; text: string } | null;
@@ -328,7 +332,7 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
 
   const remoteMachine = m.machine !== "";
   // Maya cannot choose on a remote machine: a folder is always picked there.
-  if (remoteMachine && !m.dir && m.dirs.length > 0) m.dir = m.dirs[0];
+  if (remoteMachine && !m.dir && !m.otherDir && m.dirs.length > 0) m.dir = m.dirs[0];
   const dirLabel = el("label", "newsession__field");
   dirLabel.append(el("span", "newsession__label", "Directory"));
   const select = el("select", "newsession__select");
@@ -344,8 +348,36 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
     o.textContent = d;
     select.append(o);
   }
-  select.value = m.dir ?? "";
+  // Last, so it never takes the place of a folder; told apart by its mark, not its value.
+  const otherOption = document.createElement("option");
+  otherOption.value = "";
+  otherOption.textContent = "Other folder…";
+  otherOption.dataset.other = "true";
+  select.append(otherOption);
+  if (m.otherDir) otherOption.selected = true;
+  else select.value = m.dir ?? "";
+  const isOther = () => select.options[select.selectedIndex]?.dataset.other === "true";
+  const pathInput = el("input", "newsession__select");
+  pathInput.name = "dirPath";
+  pathInput.type = "text";
+  pathInput.spellcheck = false;
+  pathInput.autocomplete = "off";
+  pathInput.setAttribute("autocapitalize", "off");
+  pathInput.placeholder = "~/projects/app";
+  pathInput.value = m.typedDir ?? "";
+  const machineName = m.machines.find((mm) => mm.value === m.machine)?.name ?? m.machine;
+  const pathHint = el("p", "newsession__hint", remoteMachine ? `A full path on ${machineName}, starting with / or ~.` : "A full path, starting with / or ~.");
+  // The box is in the form only while Other folder… is chosen.
+  const showPath = () => {
+    if (isOther()) {
+      if (!pathInput.isConnected) select.after(pathInput, pathHint);
+    } else {
+      pathInput.remove();
+      pathHint.remove();
+    }
+  };
   dirLabel.append(select);
+  showPath();
   if (remoteMachine) dirLabel.append(el("p", "newsession__hint", "Maya can't choose for you on a remote machine; pick a folder."));
 
   // An older Maya over there would ignore a name, so it is not offered.
@@ -421,16 +453,23 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   if (!m.agentsLoaded) start.title = "Finding the agents on this machine…";
   if (m.findingMachine) start.title = "Finding the item's machine…";
   const sync = () => {
-    start.disabled = m.busy || waitsForCheck(m) || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || (remoteMachine && select.value === "");
+    const noFolder = isOther() ? pathInput.value.trim() === "" : remoteMachine && select.value === "";
+    start.disabled = m.busy || waitsForCheck(m) || !m.agentsLoaded || !!m.findingMachine || ta.value.trim() === "" || noFolder;
   };
   const tryStart = () => {
     if (start.disabled) return;
     const prompt = ta.value.trim();
     if (!prompt) return;
-    h.onStart(m.machine, select.value || null, prompt, readChoices());
+    h.onStart(m.machine, isOther() ? pathInput.value.trim() : select.value || null, prompt, readChoices());
   };
   ta.addEventListener("input", sync);
-  select.addEventListener("change", sync);
+  pathInput.addEventListener("input", sync);
+  pathInput.addEventListener("keydown", (ev) => composerKey(ev, pathInput, tryStart));
+  select.addEventListener("change", () => {
+    showPath();
+    sync();
+    if (isOther()) pathInput.focus();
+  });
   ta.addEventListener("keydown", (ev) => composerKey(ev, ta, tryStart));
   const name = nameInput;
   name?.addEventListener("keydown", (ev) => composerKey(ev, name, tryStart));
@@ -541,6 +580,8 @@ function renderOwnStart(m: NewSessionModel, h: NewSessionHandlers): HTMLElement 
 let current: { model: NewSessionModel; keyHandler: (e: KeyboardEvent) => void; preset: NewSessionPreset | null } | null = null;
 let draft = "";
 let draftName = "";
+/** Other folder…'s last path; like the options it outlives a start. */
+let typedDir = "";
 /** The last options per agent; unlike the prompt they are kept after a start. */
 const lastOptions: Partial<Record<Harness, SessionOptions>> = {};
 const EMPTY: SessionOptions = { model: "", effort: "", mode: "" };
@@ -584,7 +625,12 @@ function capture(): void {
   const worktree = host.querySelector<HTMLInputElement>("input[name=worktree]");
   if (worktree) m.worktree = worktree.checked;
   const sel = host.querySelector<HTMLSelectElement>("select[name=dir]");
-  if (sel) m.dir = sel.value || null;
+  if (sel) {
+    m.otherDir = sel.options[sel.selectedIndex]?.dataset.other === "true";
+    m.dir = m.otherDir ? null : sel.value || null;
+  }
+  const path = host.querySelector<HTMLInputElement>("input[name=dirPath]");
+  if (path) m.typedDir = typedDir = path.value;
   const sendTo = host.querySelector<HTMLSelectElement>("select[name=sendTo]");
   if (sendTo) m.sendTarget = sendTo.value || null;
   const terminal = host.querySelector<HTMLSelectElement>("select[name=terminal]");
@@ -721,6 +767,8 @@ async function chooseMachine(machine: string): Promise<void> {
   const m = current.model;
   m.machine = machine;
   m.dir = null;
+  // A path names a folder on the machine it was typed for; it stays in the box for coming back.
+  m.otherDir = false;
   m.dirs = [];
   // Setup belongs to the machine that needed it; `loadDirs` decides again for this one.
   m.needsSetup = false;
@@ -837,6 +885,7 @@ export async function openNewSession(preset?: NewSessionPreset): Promise<void> {
     model: {
       dirs: [],
       dir: null,
+      typedDir,
       prompt: preset ? preset.prompt : draft,
       options: optionsFor("claude-code"),
       status: null,
@@ -905,6 +954,8 @@ export function closeNewSession(): void {
   // A form opened from an item is not the + form: it leaves the draft alone.
   if (ta && !current.model.done && !current.preset) draft = ta.value;
   if (name && !current.model.done && !current.preset) draftName = name.value;
+  const path = host?.querySelector<HTMLInputElement>("input[name=dirPath]");
+  if (path) typedDir = path.value;
   if (host) saveOptions(host, current.model.agent);
   document.removeEventListener("keydown", current.keyHandler);
   current = null;

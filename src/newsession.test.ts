@@ -64,8 +64,56 @@ describe("renderNewSession", () => {
   it("lists Let Maya choose first, then the folders", () => {
     const el = renderNewSession(base, handlers());
     const opts = [...el.querySelectorAll<HTMLOptionElement>("select[name=dir] option")];
-    expect(opts.map((o) => o.textContent)).toEqual(["Let Maya choose", "a", "sonarqube"]);
+    expect(opts.map((o) => o.textContent)).toEqual(["Let Maya choose", "a", "sonarqube", "Other folder…"]);
     expect(opts[0].value).toBe("");
+  });
+
+  it("ends the folders with Other folder…, which shows a path box and its hint only while chosen", () => {
+    const el = renderNewSession(base, handlers());
+    const select = el.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    expect(select.options[select.options.length - 1].textContent).toBe("Other folder…");
+    expect(el.querySelector("input[name=dirPath]")).toBeNull();
+    expect(el.querySelector(".newsession__hint")).toBeNull();
+    select.selectedIndex = select.options.length - 1;
+    select.dispatchEvent(new Event("change"));
+    expect(el.querySelector("input[name=dirPath]")).not.toBeNull();
+    expect(el.querySelector(".newsession__hint")?.textContent).toBe("A full path, starting with / or ~.");
+    select.value = "a";
+    select.dispatchEvent(new Event("change"));
+    expect(el.querySelector("input[name=dirPath]")).toBeNull();
+    expect(el.querySelector(".newsession__hint")).toBeNull();
+  });
+
+  it("with Other folder… starts in the typed path, and only once there is one", () => {
+    const h = handlers();
+    const el = renderNewSession({ ...base, prompt: "go", otherDir: true, typedDir: "" }, h);
+    const start = el.querySelector<HTMLButtonElement>("button[data-action=start]")!;
+    const path = el.querySelector<HTMLInputElement>("input[name=dirPath]")!;
+    expect(start.disabled).toBe(true);
+    path.value = "  ~/work/api  ";
+    path.dispatchEvent(new Event("input"));
+    expect(start.disabled).toBe(false);
+    path.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(h.onStart).toHaveBeenCalledWith("", "~/work/api", "go", defaults);
+  });
+
+  it("shows a remembered path when Other folder… is chosen again", () => {
+    const el = renderNewSession({ ...base, typedDir: "/srv/app" }, handlers());
+    const select = el.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    expect(select.value).toBe("");
+    select.selectedIndex = select.options.length - 1;
+    select.dispatchEvent(new Event("change"));
+    expect(el.querySelector<HTMLInputElement>("input[name=dirPath]")!.value).toBe("/srv/app");
+  });
+
+  it("on a remote machine takes a typed path over there, saying so", () => {
+    const h = handlers();
+    const el = renderNewSession({ ...base, machines: twoMachines, machine: "laptop", prompt: "go", otherDir: true, typedDir: "~/api" }, h);
+    const select = el.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    expect(select.options[select.selectedIndex].textContent).toBe("Other folder…");
+    expect([...el.querySelectorAll(".newsession__hint")].map((p) => p.textContent)).toContain("A full path on laptop, starting with / or ~.");
+    el.querySelector<HTMLButtonElement>("button[data-action=start]")!.click();
+    expect(h.onStart).toHaveBeenCalledWith("laptop", "~/api", "go", defaults);
   });
 
   it("starts only with a non-blank prompt, passing the machine, selected folder or null", () => {
