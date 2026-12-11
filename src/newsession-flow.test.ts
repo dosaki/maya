@@ -9,6 +9,11 @@ import { setNativeOpener } from "./nativeopen";
 import type { Card } from "./types";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
+/** The Directory choice on screen, by its label. */
+const chosenDir = () => {
+  const s = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+  return s.options[s.selectedIndex]?.textContent;
+};
 
 describe("new-session options", () => {
   beforeEach(() => {
@@ -296,7 +301,7 @@ describe("new-session machine picker", () => {
     machineSel.dispatchEvent(new Event("change"));
     await flush();
     expect(document.querySelector(".modal__setup")).toBeNull();
-    expect([...document.querySelectorAll<HTMLOptionElement>("select[name=dir] option")].map((o) => o.value)).toEqual(["", "remote-proj"]);
+    expect([...document.querySelectorAll<HTMLOptionElement>("select[name=dir] option")].map((o) => o.textContent)).toEqual(["Let Maya choose", "remote-proj", "Other folder…"]);
     expect(document.querySelector<HTMLSelectElement>("select[name=dir]")!.value).toBe("remote-proj");
     // Back on this Mac, the setup hint returns.
     const again = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
@@ -304,6 +309,86 @@ describe("new-session machine picker", () => {
     again.dispatchEvent(new Event("change"));
     await flush();
     expect(document.querySelector(".modal__setup")?.textContent).toContain("Set a projects directory in Settings first.");
+  });
+
+  it("keeps a typed path through repaints and the next open, but not Other folder… across a machine switch", async () => {
+    let dirs: (v: unknown) => void = () => {};
+    invoke.mockImplementation((cmd: string, args: { machine?: string }) => {
+      if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "laptop.local", platform: "macos", connected: true }]);
+      if (cmd === "list_project_dirs") return args.machine ? Promise.resolve(["remote-proj"]) : new Promise((r) => { dirs = r; });
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true });
+      if (cmd === "start_session") return Promise.resolve({ dir: "/srv/app", how: "chosen" });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    void openNewSession();
+    await flush();
+    const select = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    select.selectedIndex = select.options.length - 1;
+    select.dispatchEvent(new Event("change"));
+    document.querySelector<HTMLInputElement>("input[name=dirPath]")!.value = "/srv/app";
+    // The folders land late and repaint the form.
+    dirs(["a"]);
+    await flush();
+    expect(chosenDir()).toBe("Other folder…");
+    expect(document.querySelector<HTMLInputElement>("input[name=dirPath]")!.value).toBe("/srv/app");
+    const ta = document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!;
+    ta.value = "go";
+    ta.dispatchEvent(new Event("input"));
+    document.querySelector<HTMLButtonElement>("button[data-action=start]")!.click();
+    expect(invoke).toHaveBeenCalledWith("start_session", expect.objectContaining({ dir: "/srv/app", machine: "" }));
+    await flush();
+    closeNewSession();
+    // Next time the folders come first again, with the path kept for Other folder….
+    dirs = () => {};
+    invoke.mockImplementation((cmd: string, args: { machine?: string }) => {
+      if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "laptop.local", platform: "macos", connected: true }]);
+      if (cmd === "list_project_dirs") return Promise.resolve(args.machine ? ["remote-proj"] : ["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    const next = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    expect(chosenDir()).toBe("Let Maya choose");
+    next.selectedIndex = next.options.length - 1;
+    next.dispatchEvent(new Event("change"));
+    expect(document.querySelector<HTMLInputElement>("input[name=dirPath]")!.value).toBe("/srv/app");
+    // A path on this Mac means nothing on the laptop: the laptop starts on its first folder.
+    const machineSel = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
+    machineSel.value = "laptop";
+    machineSel.dispatchEvent(new Event("change"));
+    await flush();
+    expect(document.querySelector<HTMLSelectElement>("select[name=dir]")!.value).toBe("remote-proj");
+    expect(document.querySelector("input[name=dirPath]")).toBeNull();
+    // Leave the remembered path empty for the other tests.
+    const last = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    last.selectedIndex = last.options.length - 1;
+    last.dispatchEvent(new Event("change"));
+    document.querySelector<HTMLInputElement>("input[name=dirPath]")!.value = "";
+  });
+
+  it("keeps a typed path when the form is closed without a start", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    const chooseOther = () => {
+      const s = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+      s.selectedIndex = s.options.length - 1;
+      s.dispatchEvent(new Event("change"));
+      return document.querySelector<HTMLInputElement>("input[name=dirPath]")!;
+    };
+    await openNewSession();
+    await flush();
+    chooseOther().value = "~/scratch";
+    closeNewSession();
+    await openNewSession();
+    await flush();
+    const path = chooseOther();
+    expect(path.value).toBe("~/scratch");
+    path.value = "";
   });
 
   it("says to set the projects directory on the assistant when a remote machine lists no folders", async () => {

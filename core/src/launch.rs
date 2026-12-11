@@ -780,13 +780,35 @@ pub fn new_session_uuid() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-/// Where the session starts and why: the user's choice, the classifier's pick,
-/// or the projects directory itself.
+/// A folder the user typed in full, as this machine reads it: an absolute
+/// path, or one from home (`~`, `~/…`). None for a bare name, which must be a
+/// listed folder of the projects directory, so `..` cannot climb out of it.
+fn typed_path(d: &str) -> Option<PathBuf> {
+    let home = d == "~" || d.starts_with("~/") || (cfg!(windows) && d.starts_with("~\\"));
+    if home {
+        let rest = d[1..].trim_start_matches(['/', '\\']);
+        let home = dirs::home_dir()?;
+        return Some(if rest.is_empty() { home } else { home.join(rest) });
+    }
+    Path::new(d).is_absolute().then(|| PathBuf::from(d))
+}
+
+/// Where the session starts and why: the user's choice (a listed folder or a
+/// typed path), the classifier's pick, or the projects directory itself.
 pub fn resolve_target(root: &Path, dirs: &[String], dir: Option<&str>, picked: Option<&str>) -> Result<(PathBuf, &'static str), String> {
     match (dir, picked) {
         (Some(d), _) => {
             if dirs.iter().any(|x| x == d) {
                 Ok((root.join(d), "chosen"))
+            } else if let Some(path) = typed_path(d) {
+                if path.is_dir() {
+                    Ok((path, "chosen"))
+                } else {
+                    Err(format!("No folder at {d}."))
+                }
+            } else if d.contains(['/', '\\']) || d.starts_with('.') {
+                // Relative to where Maya runs means nothing to the person typing it.
+                Err("Type a full path, starting with / or ~.".into())
             } else {
                 Err("That folder is not in the projects directory.".into())
             }
@@ -1219,9 +1241,48 @@ mod tests {
         let root = Path::new("/r");
         let d = dirs();
         assert_eq!(resolve_target(root, &d, Some("b"), None).unwrap(), (PathBuf::from("/r/b"), "chosen"));
-        assert!(resolve_target(root, &d, Some("../.."), None).unwrap_err().contains("not in the projects directory"));
+        assert!(resolve_target(root, &d, Some("zzz"), None).unwrap_err().contains("not in the projects directory"));
         assert_eq!(resolve_target(root, &d, None, Some("sonarqube")).unwrap(), (PathBuf::from("/r/sonarqube"), "classifier"));
         assert_eq!(resolve_target(root, &d, None, None).unwrap(), (PathBuf::from("/r"), "fallback"));
+    }
+
+    #[test]
+    fn resolve_target_takes_a_typed_full_path_to_a_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let elsewhere = t.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let typed = elsewhere.to_string_lossy().into_owned();
+        assert_eq!(resolve_target(Path::new("/r"), &dirs(), Some(&typed), None).unwrap(), (elsewhere, "chosen"));
+    }
+
+    #[test]
+    fn resolve_target_expands_a_typed_home_path() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(resolve_target(Path::new("/r"), &dirs(), Some("~"), None).unwrap(), (home.clone(), "chosen"));
+        // Any folder under home will do; the test cannot make one there.
+        let child = std::fs::read_dir(&home).unwrap().flatten().find(|e| e.path().is_dir()).expect("a folder in home");
+        let name = child.file_name().to_string_lossy().into_owned();
+        assert_eq!(resolve_target(Path::new("/r"), &dirs(), Some(&format!("~/{name}")), None).unwrap(), (home.join(&name), "chosen"));
+    }
+
+    #[test]
+    fn resolve_target_refuses_a_typed_path_that_is_not_a_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let file = t.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        for p in [t.path().join("missing"), file] {
+            let typed = p.to_string_lossy().into_owned();
+            let err = resolve_target(Path::new("/r"), &dirs(), Some(&typed), None).unwrap_err();
+            assert_eq!(err, format!("No folder at {typed}."));
+        }
+    }
+
+    #[test]
+    fn resolve_target_asks_for_a_full_path_when_a_typed_one_is_relative() {
+        for typed in ["../..", "work/api", "./a"] {
+            let err = resolve_target(Path::new("/r"), &dirs(), Some(typed), None).unwrap_err();
+            assert_eq!(err, "Type a full path, starting with / or ~.", "{typed}");
+        }
     }
 
     fn oneshot_fixture(name: &str) -> String {
