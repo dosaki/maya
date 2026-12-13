@@ -279,10 +279,12 @@ pub fn pick_dir(reply: &str, dirs: &[String]) -> Option<String> {
     dirs.iter().find(|d| d.eq_ignore_ascii_case(cleaned)).cloned()
 }
 
-/// Environment for spawned `claude` processes: Maya's own, minus the variables
-/// a nested Claude session exports (they break auth and mark the run as a child).
+/// Environment for the agents Maya runs in the background: Maya's own, minus
+/// the variables a nested Claude session exports (they break auth and mark
+/// the run as a child), plus `BACKGROUND_ENV`.
 pub fn clean_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
-    vars.filter(|(k, _)| k != "ANTHROPIC_API_KEY" && k != "CLAUDECODE" && !k.starts_with("CLAUDE_CODE_")).collect()
+    let background = crate::BACKGROUND_ENV.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    vars.filter(|(k, _)| k != "ANTHROPIC_API_KEY" && k != "CLAUDECODE" && !k.starts_with("CLAUDE_CODE_") && !crate::BACKGROUND_ENV.iter().any(|(b, _)| b == k)).chain(background).collect()
 }
 
 /// The variables to drop from a session Maya starts in a terminal it hosts,
@@ -996,7 +998,19 @@ mod tests {
             ("HOME".to_string(), "/h".to_string()),
         ];
         let kept: Vec<String> = clean_env(vars.into_iter()).into_iter().map(|(k, _)| k).collect();
-        assert_eq!(kept, vec!["PATH", "HOME"]);
+        let background: Vec<&str> = crate::BACKGROUND_ENV.iter().map(|(k, _)| *k).collect();
+        assert_eq!(kept, [vec!["PATH", "HOME"], background].concat());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_agents_are_told_not_to_start_antigravitys_updater() {
+        let on = ("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "true".to_string());
+        // Whatever the user's own environment says: `agy` reads only "true".
+        let env = clean_env(vec![("AGY_CLI_DISABLE_AUTO_UPDATE".to_string(), "0".to_string())].into_iter());
+        assert_eq!(env, vec![on.clone()]);
+        let cmd = crate::command("agy");
+        assert!(cmd.get_envs().any(|(k, v)| k == on.0.as_str() && v == Some(on.1.as_ref())));
     }
 
     #[test]
