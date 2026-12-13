@@ -7,9 +7,9 @@
 //! lock and is undone before it is released.
 
 use std::sync::Mutex;
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HWND, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING};
-use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow, WriteConsoleInputW, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, ENHANCED_KEY, SHIFT_PRESSED};
+use windows_sys::Win32::System::Console::{AttachConsole, FreeConsole, GetConsoleProcessList, GetConsoleWindow, GetStdHandle, SetStdHandle, WriteConsoleInputW, INPUT_RECORD, KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, ENHANCED_KEY, SHIFT_PRESSED, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_VSC, VK_DOWN, VK_ESCAPE, VK_PACKET, VK_RETURN, VK_TAB};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOTOWNER};
 
@@ -91,19 +91,42 @@ pub fn records(keys: &[Key]) -> Vec<INPUT_RECORD> {
         .collect()
 }
 
+const STD_IDS: [u32; 3] = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
+
+/// The process's standard input, output and error handles.
+fn std_handles() -> [HANDLE; 3] {
+    // SAFETY: GetStdHandle only reads the process's own table.
+    STD_IDS.map(|id| unsafe { GetStdHandle(id) })
+}
+
+fn set_std_handles(handles: [HANDLE; 3]) {
+    for (id, h) in STD_IDS.into_iter().zip(handles) {
+        // SAFETY: SetStdHandle stores the value; it does not use the handle.
+        unsafe { SetStdHandle(id, h) };
+    }
+}
+
 /// Runs `f` while attached to `pid`'s console.
 fn attached<T>(pid: u32, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let _guard = ATTACH.lock().unwrap_or_else(|e| e.into_inner());
+    // A process with no standard handles (Maya, a windowed app) is given
+    // the console's by the attach, and the detach closes them but leaves
+    // their numbers in place: a child started later that inherits them
+    // fails with "The handle is invalid". So they are put back as they were.
+    let before = std_handles();
     // SAFETY: plain Win32 calls; the attach is undone before the lock is released.
     unsafe {
         FreeConsole();
         if AttachConsole(pid) == 0 {
-            return Err(format!("Could not reach the console of process {pid}: {}.", std::io::Error::last_os_error()));
+            let e = std::io::Error::last_os_error();
+            set_std_handles(before);
+            return Err(format!("Could not reach the console of process {pid}: {e}."));
         }
     }
     let out = f();
     // SAFETY: detaches from the console attached above.
     unsafe { FreeConsole() };
+    set_std_handles(before);
     out
 }
 
@@ -249,8 +272,39 @@ mod tests {
         std::process::Command::new("cmd.exe").arg("/c").raw_arg(script).creation_flags(CREATE_NO_WINDOW).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap()
     }
 
+    /// The tests that attach to a console or change the standard handles,
+    /// which are the whole process's, run one at a time.
+    static CONSOLE: Mutex<()> = Mutex::new(());
+
+    /// Maya is a windowed app with no standard handles. An attach gives the
+    /// process the console's, and the detach closes them: left in place,
+    /// the next child that inherits them fails with "The handle is invalid".
+    #[test]
+    fn a_child_still_starts_after_an_attach() {
+        use std::os::windows::process::CommandExt;
+        let _one = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = reader(&dir.path().join("line.txt"));
+        let before = std_handles();
+        set_std_handles([std::ptr::null_mut(); 3]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut typed = false;
+        while !typed && std::time::Instant::now() < deadline {
+            typed = type_line(child.id(), "x").is_ok();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let after = std_handles();
+        let started = std::process::Command::new("cmd.exe").args(["/c", "exit"]).creation_flags(0x0800_0000).status();
+        set_std_handles(before);
+        let _ = child.kill();
+        assert!(typed, "could not attach to the reader's console");
+        assert_eq!(after, [std::ptr::null_mut(); 3], "the attach left its handles behind");
+        assert!(started.is_ok(), "{started:?}");
+    }
+
     #[test]
     fn types_a_line_into_another_process_console() {
+        let _one = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("line.txt");
         let mut child = reader(&out);
@@ -273,6 +327,7 @@ mod tests {
 
     #[test]
     fn a_dead_pid_has_no_console() {
+        let _one = CONSOLE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(type_line(2_000_000_000, "x").unwrap_err().contains("Could not reach the console"));
         assert!(console_window(2_000_000_000).is_err());
     }

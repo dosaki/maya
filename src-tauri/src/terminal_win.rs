@@ -7,7 +7,7 @@ use maya_core::terminal::Terminal;
 use maya_core::win_console;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -51,8 +51,12 @@ pub fn wt_args(bash: &Path, script: &Path, cwd: &Path, title: &str) -> Vec<Strin
 pub fn open_terminal_in(cmd: &str, cwd: &Path, title: &str) -> Result<(), String> {
     let bash = maya_core::launch::git_bash().ok_or("Git for Windows is not installed; Maya needs its bash to start sessions (https://git-scm.com/download/win).")?;
     let script = launch_script(&maya_core::claude_dir().join("maya").join("launch"), cmd)?;
+    // wt.exe is given no standard handles, which it does not need: Maya has
+    // none of its own, and inheriting a stale one fails the start with
+    // "The handle is invalid". (bash below must inherit: with none to
+    // inherit it takes its new console's.)
     let result = match windows_terminal() {
-        Some(wt) => Command::new(wt).args(wt_args(&bash, &script, cwd, title)).creation_flags(CREATE_NO_WINDOW).spawn().map(drop),
+        Some(wt) => Command::new(wt).args(wt_args(&bash, &script, cwd, title)).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop),
         // Without Windows Terminal, a console window of its own, in `cwd`
         // when there is one (a review's script changes folder itself).
         None => {
