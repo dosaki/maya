@@ -1,3 +1,11 @@
+# 0.70.1
+
+## Fixed
+
+- On Windows, New session and Resume no longer fail with "could not open a terminal: The handle is invalid. (os error 6)". It could happen once Maya had reached a session's terminal, for example to type a reply or to bring the terminal forward.
+- On Windows, a terminal window no longer appears for a moment now and then while Maya is open. It was Antigravity's updater, which started whenever Maya asked `agy` for its models or its usage. Maya no longer starts it; `agy` still updates itself when you run it in a terminal.
+- Maya asks the installed agents for their models far less often. An assistant used to ask every ten minutes all day, for the board it sends its main; now it asks every six hours, and when you open New session or start a session with a list over ten minutes old.
+
 # 0.70.0
 
 ## New

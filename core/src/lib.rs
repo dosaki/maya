@@ -81,12 +81,25 @@ pub fn claude_dir_of(home: Option<std::path::PathBuf>) -> std::path::PathBuf {
     home.unwrap_or_else(|| std::path::PathBuf::from("/")).join(".claude")
 }
 
+/// Variables for every program Maya runs in the background. On Windows
+/// they stop Antigravity's updater: `agy` starts it detached, with no
+/// console, and the `agy --version` it runs then opens a console window of
+/// its own, which `CREATE_NO_WINDOW` on `agy` itself cannot prevent. (The
+/// value must be `true`, in lower case.) A session the user runs in a
+/// terminal is not started with these, so `agy` still updates itself there.
+#[cfg(windows)]
+pub const BACKGROUND_ENV: &[(&str, &str)] = &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")];
+#[cfg(not(windows))]
+pub const BACKGROUND_ENV: &[(&str, &str)] = &[];
+
 /// A `Command` for `program` that, on Windows, opens no console window:
 /// Maya is a windowed app, and every console program it runs (git,
-/// curl, claude -p) would otherwise flash one up.
+/// curl, claude -p) would otherwise flash one up. It carries
+/// `BACKGROUND_ENV`; a caller that clears the environment adds it back
+/// (`launch::clean_env` does).
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    #[allow(unused_mut)]
     let mut cmd = std::process::Command::new(program);
+    cmd.envs(BACKGROUND_ENV.iter().copied());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

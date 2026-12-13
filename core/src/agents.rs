@@ -2,7 +2,9 @@
 //! agents' own listings (`codex debug models`, `agy models`, `grok models`,
 //! `kiro-cli chat --list-models -f json`).
 //! A listing can take seconds (`agy models` asks a server), so the list is
-//! cached for ten minutes and refreshed in the background.
+//! cached. It is listed again when someone needs it (a start form, a
+//! session starting) and it is over ten minutes old; on its own, for the
+//! board an assistant sends its main, only every six hours.
 
 use crate::launch;
 use crate::model::Harness;
@@ -234,7 +236,16 @@ pub fn run_listing(binary: &Path, args: &[&str], timeout: Duration) -> Option<St
     status.success().then_some(out)
 }
 
+/// How old the list may be when it is asked for by a form or a start.
 const MAX_AGE: Duration = Duration::from_secs(600);
+/// How old it may be when nobody asked: every listing starts each agent's
+/// program, so the board that goes out all day does not keep them fresh.
+const IDLE_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
+
+/// Whether a list taken `age` ago (never, when `None`) is due again.
+fn stale(age: Option<Duration>, max_age: Duration) -> bool {
+    age.is_none_or(|a| a >= max_age)
+}
 
 struct Cache {
     list: Option<Vec<AgentInfo>>,
@@ -245,9 +256,10 @@ struct Cache {
 static CACHE: Mutex<Cache> = Mutex::new(Cache { list: None, at: None, fetching: false });
 static READY: Condvar = Condvar::new();
 
-/// Starts a listing on a thread of its own when the last is missing or stale.
-fn refresh_if_stale(c: &mut Cache) {
-    if c.fetching || c.at.is_some_and(|at| at.elapsed() < MAX_AGE) {
+/// Starts a listing on a thread of its own when the last is missing or
+/// older than `max_age`.
+fn refresh_if_stale(c: &mut Cache, max_age: Duration) {
+    if c.fetching || !stale(c.at.map(|at| at.elapsed()), max_age) {
         return;
     }
     c.fetching = true;
@@ -279,18 +291,21 @@ pub fn cached() -> Option<Vec<AgentInfo>> {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).list.clone()
 }
 
-/// The agents as last listed, starting a new listing when that one is over
-/// ten minutes old. Never waits: before the first listing it is Claude Code alone.
+/// The agents as last listed, for a reader nobody is waiting on (the
+/// board, the app's start): a new listing starts only when that one is
+/// over six hours old. Never waits: before the first listing it is Claude
+/// Code alone.
 pub fn snapshot() -> Vec<AgentInfo> {
     let mut c = CACHE.lock().unwrap();
-    refresh_if_stale(&mut c);
+    refresh_if_stale(&mut c, IDLE_MAX_AGE);
     c.list.clone().unwrap_or_else(|| vec![claude()])
 }
 
-/// The agents, waiting for the first listing when there is none yet.
+/// The agents, for a form or a start: a new listing starts when the last
+/// is over ten minutes old, and only the first listing is waited for.
 pub fn current() -> Vec<AgentInfo> {
     let mut c = CACHE.lock().unwrap();
-    refresh_if_stale(&mut c);
+    refresh_if_stale(&mut c, MAX_AGE);
     while c.list.is_none() {
         c = READY.wait(c).unwrap();
     }
@@ -304,6 +319,17 @@ mod tests {
 
     fn fixture(rel: &str) -> String {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(rel)).unwrap()
+    }
+
+    #[test]
+    fn a_list_nobody_asked_for_is_kept_far_longer_than_one_a_form_needs() {
+        let mins = |m: u64| Some(Duration::from_secs(m * 60));
+        assert!(stale(None, IDLE_MAX_AGE), "never listed");
+        assert!(stale(mins(11), MAX_AGE), "a form lists again after ten minutes");
+        assert!(!stale(mins(9), MAX_AGE));
+        assert!(!stale(mins(11), IDLE_MAX_AGE), "the board does not");
+        assert!(!stale(mins(359), IDLE_MAX_AGE));
+        assert!(stale(mins(360), IDLE_MAX_AGE));
     }
 
     #[test]
