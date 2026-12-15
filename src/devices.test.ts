@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pending } from "./pending";
 import css from "./styles.css?raw";
 import { morph } from "./morph";
 import { renderDevices, type DevicesHandlers, type DevicesModel, type DeviceRow } from "./devices";
@@ -376,9 +377,7 @@ describe("the Relay row", () => {
     expect(old.querySelector<HTMLButtonElement>("[data-action=relay-join]")!.disabled).toBe(false);
     old.querySelector<HTMLButtonElement>("[data-action=relay-join]")!.click();
     ok(true);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(old.querySelector<HTMLInputElement>("input[name=relay-password]")!.value).toBe("");
+    await vi.waitFor(() => expect(old.querySelector<HTMLInputElement>("input[name=relay-password]")!.value).toBe(""));
     expect(old.querySelector<HTMLInputElement>("input[name=relay-address]")!.value).toBe("relay.example.com");
   });
 
@@ -478,3 +477,34 @@ describe("the Relay row", () => {
     expect(el.querySelector("[data-row=relay] [data-for=relay-error]")!.textContent).toBe("Could not reach relay.example.com");
   });
 });
+
+describe("the relay join while it waits", () => {
+  it("carries its name and shows the spinner 150 ms into a pending join", async () => {
+    vi.useFakeTimers();
+    try {
+      const me2 = { ...me, isMain: true };
+      const net: NetworkStatus = { role: "main", code: null, assistants: [], devices: [me2], assistant: { connected: false, mainName: null, error: null } };
+      const m = model();
+      m.relayDraft = { address: "relay.example.com", account: "team", hasPassword: true };
+      const h = handlers();
+      let finish: (ok: boolean) => void = () => undefined;
+      h.onRelayJoin = vi.fn(() => new Promise<boolean>((r) => { finish = r; }));
+      const el = renderDevices(net, m, h, 1000);
+      document.body.replaceChildren(el);
+      const join = () => el.querySelector<HTMLButtonElement>("[data-action=relay-join]")!;
+      expect(join().getAttribute("data-pending")).toBe("relay-join");
+      join().click();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(join().classList.contains("is-pending")).toBe(true);
+      join().disabled = false;
+      join().click();
+      expect(h.onRelayJoin).toHaveBeenCalledTimes(1);
+      finish(false);
+      await vi.advanceTimersByTimeAsync(400);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+afterEach(() => pending.reset());

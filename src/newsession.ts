@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { showToast } from "./toast";
+import { pending } from "./pending";
 import { openStarted } from "./nativeopen";
 import { composerKey, sendShortcut } from "./keys";
 import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, type MachineInfo } from "./machines";
@@ -450,6 +451,7 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   const start = el("button", "card__btn card__btn--primary", m.busy ? "Starting…" : "Start");
   start.type = "button";
   start.dataset.action = "start";
+  start.dataset.pending = "new-start";
   if (!m.agentsLoaded) start.title = "Finding the agents on this machine…";
   if (m.findingMachine) start.title = "Finding the item's machine…";
   const sync = () => {
@@ -541,6 +543,7 @@ function renderSendForm(m: NewSessionModel, target: Card, h: NewSessionHandlers)
   const send = el("button", "card__btn card__btn--primary", m.busy ? "Sending…" : "Send");
   send.type = "button";
   send.dataset.action = "send";
+  send.dataset.pending = "new-send";
   if (waitsForCheck(m)) send.title = "Maya is checking…";
   const sync = () => {
     send.disabled = m.busy || waitsForCheck(m) || ta.value.trim() === "";
@@ -566,6 +569,7 @@ function renderOwnStart(m: NewSessionModel, h: NewSessionHandlers): HTMLElement 
   const start = el("button", "card__btn card__btn--primary", "Start");
   start.type = "button";
   start.dataset.action = "start";
+  start.dataset.pending = "new-start";
   start.disabled = m.busy || waitsForCheck(m);
   if (waitsForCheck(m)) start.title = "Maya is checking…";
   start.addEventListener("click", () => {
@@ -684,6 +688,7 @@ function repaint(): void {
       onModel: () => paint(),
     }),
   );
+  pending.apply(host);
   const again = focused ? host.querySelector<HTMLElement>(`[name="${focused}"]`) : null;
   if (!again) {
     host.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")?.focus();
@@ -799,7 +804,8 @@ async function start(machine: string, dir: string | null, prompt: string, choice
   me.model.status = { ok: true, text: dir ? "Starting…" : "Choosing a repository…" };
   paint();
   try {
-    const r = await invoke<StartResult>("start_session", { dir, prompt, options: choices, machine });
+    const r = await pending.run("new-start", () => invoke<StartResult>("start_session", { dir, prompt, options: choices, machine }));
+    if (!r) return;
     if (!me.preset) {
       draft = "";
       draftName = "";
@@ -842,7 +848,8 @@ async function send(sessionId: string, prompt: string): Promise<void> {
   me.model.status = { ok: true, text: "Sending…" };
   repaint();
   try {
-    await invoke("send_reply", { sessionId, text: prompt, attachments: [] });
+    const sent = await pending.run("new-send", () => invoke("send_reply", { sessionId, text: prompt, attachments: [] }).then(() => true));
+    if (!sent) return;
     me.model.done = true;
     if (current === me) closeNewSession();
     showToast(`Sent to ${name}`);

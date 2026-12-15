@@ -2,6 +2,7 @@
 // the phone, so nothing here may import desktop-only code.
 
 import { formatAge } from "./format";
+import { pending } from "./pending";
 import { promoteLines } from "./promote";
 import type { NetworkStatus } from "./settings";
 
@@ -48,7 +49,7 @@ export interface DevicesHandlers {
   onPromoteCancel(): void;
   /** Resolves true once the relay is joined (the password field is then cleared). */
   onRelayJoin?(address: string, account: string, password: string): Promise<boolean> | void;
-  onRelayForget(): void;
+  onRelayForget(): void | Promise<unknown>;
 }
 
 export const DEFAULT_PORT = 4127;
@@ -121,7 +122,9 @@ function relayForm(draft: { address: string; account: string; hasPassword: boole
   const form = div("settings__relay-form");
   form.dataset.for = "relay-form";
   form.append(relayInput("address", "Address", "text", draft.address, busy), relayInput("account", "Account", "text", draft.account, busy), relayInput("password", "Password", "password", "", busy));
-  return [form, button("relay-join", busy ? "Joining…" : label, {}, !relayFilled(draft) || busy)];
+  const join = button("relay-join", busy ? "Joining…" : label, {}, !relayFilled(draft) || busy);
+  join.dataset.pending = "relay-join";
+  return [form, join];
 }
 
 /** The group's relay: a form to join one (main, none yet), what the main joined, or where a device goes when away. Null when there is nothing to show. */
@@ -164,7 +167,9 @@ function relayRow(net: NetworkStatus, m: DevicesModel, h: DevicesHandlers): HTML
       extra.push(form);
       actions.append(join);
     }
-    actions.append(button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger"));
+    const forget = button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger");
+    forget.dataset.pending = "devices-relay-forget";
+    actions.append(forget);
   }
   if (m.relayError) {
     const err = div("settings__hint settings__hint--error", m.relayError);
@@ -353,12 +358,15 @@ function delegate(list: HTMLElement, h: DevicesHandlers): void {
       case "make-main": return h.onMakeMain(id);
       case "promote-confirm": return h.onPromote(id);
       case "promote-cancel": return h.onPromoteCancel();
-      case "relay-forget": return h.onRelayForget();
+      case "relay-forget": return void pending.run("devices-relay-forget", async () => { await h.onRelayForget(); });
       case "relay-join": {
         const form = b.closest(".settings__relay");
         const field = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`);
-        const done = h.onRelayJoin?.(field("address")?.value.trim() ?? "", field("account")?.value.trim() ?? "", field("password")?.value ?? "");
-        if (done) void done.then((ok) => {
+        const address = field("address")?.value.trim() ?? "";
+        const account = field("account")?.value.trim() ?? "";
+        const password = field("password")?.value ?? "";
+        const done = pending.run("relay-join", async () => (await h.onRelayJoin?.(address, account, password)) === true);
+        void done.then((ok) => {
           const pw = field("password");
           if (ok && pw) {
             pw.value = "";

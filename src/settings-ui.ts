@@ -4,6 +4,8 @@
 // They return plain elements with stable structure and ids derived from the
 // control's name, so a repaint with `morph` keeps hover and focus.
 
+import { pending } from "./pending";
+
 type Content = string | Node;
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, content?: Content): HTMLElementTagNameMap[K] {
@@ -147,13 +149,20 @@ export function state(text: string, tone: "on" | "main" | "off"): HTMLElement {
 export function btn(
   text: string,
   opts: { action?: string; kind?: "plain" | "quiet" | "danger" | "gold"; disabled?: boolean },
-  onClick?: () => void,
+  onClick?: () => void | Promise<unknown>,
 ): HTMLButtonElement {
   const b = el("button", opts.kind && opts.kind !== "plain" ? `settings__btn settings__btn--${opts.kind}` : "settings__btn", text);
   b.type = "button";
   if (opts.action) b.dataset.action = opts.action;
   if (opts.disabled) b.disabled = true;
-  if (onClick) b.addEventListener("click", onClick);
+  if (onClick) {
+    // A handler that returns a promise is a command the button waits on; one that returns nothing finishes at once and never shows a spinner.
+    const name = opts.action ? `settings-${opts.action}` : undefined;
+    if (name) b.dataset.pending = name;
+    b.addEventListener("click", () => {
+      void pending.run(name, async () => { await onClick(); });
+    });
+  }
   return b;
 }
 

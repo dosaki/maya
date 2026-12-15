@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pending } from "./pending";
 import { applyWorkFilters, areas, guardStart, makeWorkItemsView, needsDialog, renderItemCard, renderStartDialog, sessionFor, startWorkItem, workItemActionFor } from "./workitems";
 import indexHtml from "../index.html?raw";
 import type { Card, WorkItem } from "./types";
@@ -204,6 +205,24 @@ describe("work items", () => {
     expect(host.children).toHaveLength(0);
   });
 
+  it("names the dialog's Start, and the item's own Start shows the wait while work_item_start runs", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = { forge: "github", path: "acme/api" } as const;
+      const dialog = renderStartDialog(item({ key: "k" }), { takeover: [], pick: { picked: api, why: "w", options: [api] }, branch: "b", repo: null }, { onStart: vi.fn(), onCancel: vi.fn() });
+      expect(dialog.querySelector(".card__btn--primary")!.getAttribute("data-pending")).toBe("item-dialog-start:k");
+      const card = renderItemCard(item({ key: "k" }), Date.now(), null);
+      document.body.replaceChildren(card);
+      const check = { takeover: [], pick: null, branch: "b", repo: api };
+      const invoke = vi.fn().mockResolvedValueOnce(check).mockReturnValueOnce(new Promise(() => {}));
+      void startWorkItem(item({ key: "k" }), { invoke, host: document.createElement("div"), toast: vi.fn(), opened: vi.fn() });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(card.querySelector("[data-pending='item-start:k']")!.classList.contains("is-pending")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("starts in the repository the check found when no dialog is needed", async () => {
     const api = { forge: "github", path: "acme/api" } as const;
     const host = document.createElement("div");
@@ -337,3 +356,5 @@ describe("pending names", () => {
     expect(el.querySelector("[data-action=open-item]")?.getAttribute("data-pending")).toBe("item-open:github:a/b#1");
   });
 });
+
+afterEach(() => pending.reset());

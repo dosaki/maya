@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { askQuit } from "./quitguard";
+import { pending } from "./pending";
 
 /** How this install updates: by itself, by a link to the release, or never (a debug build). */
 export type UpdateKind = "self" | "notice" | "off";
@@ -45,7 +46,9 @@ export function renderUpdateBar(state: UpdateState, kind: UpdateKind, dismissed:
   bar.append(text);
   if (state.phase === "downloading") return bar;
   const main = kind === "notice" ? "Download" : state.phase === "error" ? "Try again" : "Update";
-  bar.append(button(main, "go", true), button("Later", "later", false));
+  const go = button(main, "go", true);
+  go.dataset.pending = "update-go";
+  bar.append(go, button("Later", "later", false));
   return bar;
 }
 
@@ -61,6 +64,7 @@ export function makeUpdates() {
     const bar = renderUpdateBar(state, kind, dismissed);
     host.replaceChildren(...(bar ? [bar] : []));
     host.hidden = !bar;
+    pending.apply(host);
   }
 
   /** Asks for a newer release and repaints. `manual` (Settings) brings a dismissed bar back. Rejects when the check fails. */
@@ -128,7 +132,8 @@ export function makeUpdates() {
     if (kind === "off") return;
     document.getElementById("update-bar")?.addEventListener("click", (ev) => {
       const action = (ev.target as Element).closest<HTMLElement>("[data-update]")?.dataset.update;
-      if (action) void act(action);
+      if (action === "go") void pending.run("update-go", () => act(action));
+      else if (action) void act(action);
     });
     await listen<{ received: number; total: number }>("update-progress", (e) => {
       if (state.phase !== "downloading") return;

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
-import { card, cardHead, choice, group, notice, row, source, state, toggle } from "./settings-ui";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pending } from "./pending";
+import { btn, card, cardHead, choice, group, notice, row, source, state, toggle } from "./settings-ui";
 
 function select(name: string): HTMLSelectElement {
   const s = document.createElement("select");
@@ -181,3 +182,39 @@ describe("a div row names its controls", () => {
     expect(cardHead({ label: "ElevenLabs", control: sw }).querySelector("input")!.getAttribute("aria-label")).toBe("Use ElevenLabs");
   });
 });
+
+describe("btn: pending", () => {
+  it("marks a button whose handler returns a promise, 150 ms in, and never one whose handler returns nothing", async () => {
+    vi.useFakeTimers();
+    try {
+      let finish: () => void = () => undefined;
+      const waits = btn("Test", { action: "git-test" }, () => new Promise<void>((r) => { finish = r; }));
+      const quick = btn("Clear", { action: "git-clear" }, () => undefined);
+      document.body.replaceChildren(waits, quick);
+      expect(waits.getAttribute("data-pending")).toBe("settings-git-test");
+      waits.click();
+      quick.click();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(waits.classList.contains("is-pending")).toBe(true);
+      expect(waits.disabled).toBe(true);
+      expect(quick.classList.contains("is-pending")).toBe(false);
+      finish();
+      await vi.advanceTimersByTimeAsync(400);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not call a handler again while its command runs", async () => {
+    let finish: () => void = () => undefined;
+    const calls = vi.fn(() => new Promise<void>((r) => { finish = r; }));
+    const b = btn("Test", { action: "coral-test" }, calls);
+    b.click();
+    b.click();
+    expect(calls).toHaveBeenCalledTimes(1);
+    finish();
+    await Promise.resolve();
+  });
+});
+
+afterEach(() => pending.reset());

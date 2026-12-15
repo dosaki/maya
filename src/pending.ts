@@ -9,6 +9,8 @@ export interface Pending {
   running(name: string): boolean;
   /** Marks or unmarks every `[data-pending]` under `root` from the shown names. */
   apply(root: ParentNode | null | undefined): void;
+  /** Forgets every running and shown name and its timers. For tests, which share the one `pending`. */
+  reset(): void;
 }
 
 /** The `data-pending` name of the control `el` is in, or undefined. */
@@ -19,6 +21,7 @@ export function pendingName(el: Element | null | undefined): string | undefined 
 export function makePending(root: () => ParentNode = () => document): Pending {
   const running = new Set<string>();
   const shown = new Map<string, number>();
+  const timers = new Set<ReturnType<typeof setTimeout>>();
 
   function apply(parent: ParentNode | null | undefined): void {
     if (!parent) return;
@@ -56,9 +59,11 @@ export function makePending(root: () => ParentNode = () => document): Pending {
     if (running.has(name)) return undefined;
     running.add(name);
     const timer = setTimeout(() => {
+      timers.delete(timer);
       shown.set(name, Date.now());
       apply(root());
     }, SHOW_AFTER_MS);
+    timers.add(timer);
     const clear = () => {
       shown.delete(name);
       running.delete(name);
@@ -68,16 +73,29 @@ export function makePending(root: () => ParentNode = () => document): Pending {
       return await work();
     } finally {
       clearTimeout(timer);
+      timers.delete(timer);
       const since = shown.get(name);
       if (since === undefined) running.delete(name);
       else {
         // The caller gets its result now; the spinner and the guard stay for the hold.
-        setTimeout(clear, Math.max(0, since + MIN_SHOWN_MS - Date.now()));
+        const hold = setTimeout(() => {
+          timers.delete(hold);
+          clear();
+        }, Math.max(0, since + MIN_SHOWN_MS - Date.now()));
+        timers.add(hold);
       }
     }
   }
 
-  return { run, running: (name) => running.has(name), apply };
+  function reset(): void {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+    running.clear();
+    shown.clear();
+    apply(root());
+  }
+
+  return { run, running: (name) => running.has(name), apply, reset };
 }
 
 export const pending: Pending = makePending();

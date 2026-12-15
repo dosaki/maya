@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { pending } from "./pending";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
@@ -658,6 +659,21 @@ describe("new-session terminal pick", () => {
         expect(button().disabled).toBe(false);
       });
 
+      it("Send is named and shows the spinner 150 ms into send_reply", async () => {
+        invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "send_reply" ? new Promise(() => {}) : answer(cmd, args)));
+        await openNewSession(preset());
+        await settle();
+        expect(button().getAttribute("data-pending")).toBe("new-send");
+        vi.useFakeTimers();
+        try {
+          button().click();
+          await vi.advanceTimersByTimeAsync(150);
+          expect(button().classList.contains("is-pending")).toBe(true);
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
       it("Send types the prompt into the chosen session", async () => {
         let sent: (v: unknown) => void = () => undefined;
         invoke.mockImplementation((cmd: string, args?: { machine?: string }) => (cmd === "send_reply" ? new Promise((r) => (sent = r)) : answer(cmd, args)));
@@ -872,3 +888,39 @@ describe("new-session terminal pick", () => {
     });
   });
 });
+
+describe("New session buttons while they wait", () => {
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="modal-host"></div><div id="toast" class="toast" hidden></div>';
+    invoke.mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    closeNewSession();
+  });
+
+  it("Start is named and shows the spinner 150 ms into start_session, also after a repaint", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true });
+      if (cmd === "start_session") return new Promise(() => {});
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    document.querySelector<HTMLSelectElement>("select[name=dir]")!.value = "a";
+    const ta = document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!;
+    ta.value = "fix ci";
+    ta.dispatchEvent(new Event("input"));
+    const start = () => document.querySelector<HTMLButtonElement>("button[data-action=start]")!;
+    expect(start().getAttribute("data-pending")).toBe("new-start");
+    vi.useFakeTimers();
+    start().click();
+    await vi.advanceTimersByTimeAsync(150);
+    expect(start().classList.contains("is-pending")).toBe(true);
+    expect(start().disabled).toBe(true);
+  });
+});
+
+afterEach(() => pending.reset());

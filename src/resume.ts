@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { formatAge } from "./format";
 import { showToast } from "./toast";
+import { pending } from "./pending";
 import { openStarted } from "./nativeopen";
 import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, type MachineInfo } from "./machines";
 import { CLAUDE_AGENT, type AgentInfo } from "./newsession";
@@ -207,6 +208,7 @@ export function renderResume(m: ResumeModel, h: ResumeHandlers, nowMs: number = 
       row.type = "button";
       row.dataset.action = "resume";
       row.dataset.id = s.id;
+      row.dataset.pending = `resume:${s.id}`;
       row.disabled = s.running;
       row.title = s.id;
       const top = el("div", "resume__top");
@@ -252,6 +254,7 @@ function paint(): void {
       onAgent: (agent) => void chooseAgent(agent),
     }),
   );
+  pending.apply(host);
 }
 
 async function loadDirs(machine: string): Promise<void> {
@@ -374,7 +377,9 @@ async function resume(dir: string, sessionId: string): Promise<void> {
   const agent = me.model.agent;
   const terminal = me.model.terminals ? me.model.terminal : null;
   try {
-    const term = await invoke<number | null>("resume_session", { dir, sessionId, machine, agent, ...(terminal ? { terminal } : {}) });
+    const out = await pending.run(`resume:${sessionId}`, () => invoke<number | null>("resume_session", { dir, sessionId, machine, agent, ...(terminal ? { terminal } : {}) }).then((t) => ({ term: t })));
+    if (!out) return;
+    const { term } = out;
     if (current === me) closeResume();
     showToast(`Resuming in ${dir}`);
     // A session resumed in a Native terminal shows it at once.
