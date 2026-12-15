@@ -42,6 +42,13 @@ describe("a button waiting on Maya", () => {
     expect(inner).toMatch(/\[data-action=send\]\.is-pending::before \{[^}]*animation: none/);
   });
 
+  it("draws the ring in the gold buttons' text colour", () => {
+    const rule = css.match(/\n([^\n{]*)\{ --pending-ring: var\(--on-gold\); \}/);
+    expect(rule).not.toBeNull();
+    const selectors = rule![1].split(",").map((s) => s.trim());
+    for (const gold of [".card__btn--primary", ".settings__btn--gold", ".todo__btn--primary", ".update-bar__action--primary"]) expect(selectors).toContain(gold);
+  });
+
   it("stops the ring under reduced motion", () => {
     const media = css.indexOf("@media (prefers-reduced-motion: reduce) {\n  .is-pending");
     expect(media).toBeGreaterThan(-1);

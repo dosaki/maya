@@ -1,6 +1,7 @@
 import { formatAge } from "./format";
 import { iconButton, iconElement, type IconName } from "./icons";
 import { morph } from "./morph";
+import { pending } from "./pending";
 import {
   STATE_LABEL,
   prRef,
@@ -470,6 +471,8 @@ export function makeReviewsView(host: HTMLElement, ui: ReviewUi = { busy: new Se
     const shown = body.firstElementChild;
     if (shown && shown.tagName === fresh.tagName) morph(shown, fresh);
     else body.replaceChildren(fresh);
+    // The morph strips a waiting button's spinner: a filter or sub-tab change puts it back.
+    pending.apply(body);
   }
 
   return {

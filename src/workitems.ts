@@ -1,6 +1,7 @@
 import { formatAge } from "./format";
 import { iconElement } from "./icons";
 import { morph } from "./morph";
+import { pending } from "./pending";
 import { STATE_LABEL, type Card, type ItemRepo, type StartCheck, type Started, type WorkItem, type WorkItemsState, type WorkStarted } from "./types";
 
 export interface WorkFilters {
@@ -242,6 +243,8 @@ export function makeWorkItemsView(host: HTMLElement) {
     );
     fresh.append(cols);
     morph(body, fresh);
+    // The morph strips a waiting button's spinner: a filter or a search puts it back.
+    pending.apply(body);
   }
 
   return {
