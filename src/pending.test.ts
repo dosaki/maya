@@ -214,6 +214,55 @@ describe("pending", () => {
     expect(btn().disabled).toBe(false);
   });
 
+  it("marks a non-button without giving it a disabled property, and a morph while shown leaves it usable", async () => {
+    document.body.innerHTML = `<div id="host"><span role="link" data-pending="x">link</span></div>`;
+    const host = document.getElementById("host")!;
+    const span = host.querySelector("span")!;
+    const p = make();
+    const d = deferred();
+    void p.run("x", () => d.promise);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(span.getAttribute("aria-busy")).toBe("true");
+    expect(span.classList.contains("is-pending")).toBe(true);
+    expect((span as unknown as { disabled?: boolean }).disabled).toBeUndefined();
+    const fresh = document.createElement("div");
+    fresh.innerHTML = `<span role="link" data-pending="x">link</span>`;
+    morph(host, fresh);
+    p.apply(host);
+    expect(host.querySelector("span")).toBe(span);
+    expect(span.classList.contains("is-pending")).toBe(true);
+    d.resolve("ok");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(span.classList.contains("is-pending")).toBe(false);
+    expect(span.hasAttribute("aria-busy")).toBe(false);
+    expect((span as unknown as { disabled?: boolean }).disabled).not.toBe(true);
+  });
+
+  it("ends enabled when its owner disabled it at the click and gave it back on a failure after the spinner showed (a card option)", async () => {
+    const p = make();
+    const d = deferred();
+    const result = p
+      .run("x", async () => {
+        btn().disabled = true;
+        try {
+          return await d.promise;
+        } catch (e) {
+          btn().disabled = false;
+          throw e;
+        }
+      })
+      .catch(() => "failed");
+    await vi.advanceTimersByTimeAsync(150);
+    expect(btn().classList.contains("is-pending")).toBe(true);
+    await vi.advanceTimersByTimeAsync(150);
+    d.reject(new Error("no terminal"));
+    expect(await result).toBe("failed");
+    expect(btn().disabled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(btn().classList.contains("is-pending")).toBe(false);
+    expect(btn().disabled).toBe(false);
+  });
+
   it("runs work without a name", async () => {
     const p = make();
     const w = vi.fn(async () => 7);

@@ -26,27 +26,30 @@ export function makePending(root: () => ParentNode = () => document): Pending {
     for (const el of parent.querySelectorAll<HTMLElement>("[data-pending]")) {
       const name = el.getAttribute("data-pending") ?? "";
       const marked = el.classList.contains("is-pending");
+      // Only a real button has `disabled`: on a span it would be a stray property no repaint clears.
+      const button = el instanceof HTMLButtonElement ? el : null;
       if (shown.has(name)) {
         if (marked) {
           // Its owner re-enabled it meanwhile (a failed send): that is the truth to restore.
-          if (!(el as HTMLButtonElement).disabled) {
+          if (button && !button.disabled) {
             el.setAttribute("data-pending-was-disabled", "0");
-            (el as HTMLButtonElement).disabled = true;
+            button.disabled = true;
           }
           continue;
         }
         // A morph strips our marks and the stored value with them: the fresh
         // render's own `disabled` is the truth then.
-        if (!el.hasAttribute("data-pending-was-disabled")) {
-          el.setAttribute("data-pending-was-disabled", (el as HTMLButtonElement).disabled ? "1" : "0");
+        if (button && !el.hasAttribute("data-pending-was-disabled")) {
+          el.setAttribute("data-pending-was-disabled", button.disabled ? "1" : "0");
         }
-        (el as HTMLButtonElement).disabled = true;
+        if (button) button.disabled = true;
         el.setAttribute("aria-busy", "true");
         el.classList.add("is-pending");
       } else if (marked || el.hasAttribute("aria-busy")) {
         el.removeAttribute("aria-busy");
         el.classList.remove("is-pending");
-        (el as HTMLButtonElement).disabled = el.getAttribute("data-pending-was-disabled") === "1";
+        // Undo only what the spinner did: a button its owner disabled is the owner's to give back.
+        if (button && el.getAttribute("data-pending-was-disabled") === "0") button.disabled = false;
         el.removeAttribute("data-pending-was-disabled");
       }
     }
