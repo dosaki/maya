@@ -93,6 +93,7 @@ export function renderItemCard(item: WorkItem, nowMs: number, card: Card | null,
   }
   const id = button(item.id, "open-item", "item__id");
   id.title = item.url;
+  id.dataset.pending = `item-open:${item.key}`;
   name.append(id);
   const chips = el("span", "pr__chips");
   for (const l of item.labels) chips.append(el("span", "pr__chip", l));
@@ -116,6 +117,7 @@ export function renderItemCard(item: WorkItem, nowMs: number, card: Card | null,
         ? el("span", "item__meta item__meta--pick", "No repo: Maya picks")
         : el("span", "item__meta", `${item.assignees.length > 0 ? item.assignees.join(", ") : "Unassigned"} · ${age}`);
     const start = button("Start", "start", "card__btn card__btn--primary");
+    start.dataset.pending = `item-start:${item.key}`;
     start.disabled = starting;
     foot.append(meta, start);
   }

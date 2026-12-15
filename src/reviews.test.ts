@@ -514,3 +514,12 @@ describe("a repaint", () => {
     expect(host.querySelector(".pr")).toBe(kept);
   });
 });
+
+describe("pending names", () => {
+  it("names the footer buttons after the PR", () => {
+    const u = "https://github.com/Org/bedrock/pull/451";
+    const r = renderReviews({ prs: [pr({ behindBy: 2, baseRef: "main" })], errors: [], off: false, fetchedAt: NOW }, NOW, { cards: [session({ name: "review bedrock #451" })], clonesDir: null });
+    const names = [...r.querySelectorAll("[data-pending]")].map((b) => b.getAttribute("data-pending"));
+    expect(names).toEqual([`review-terminal:${u}`, `review-open:${u}`, `review-update:${u}`, `review-start:${u}`]);
+  });
+});

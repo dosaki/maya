@@ -11,7 +11,7 @@ import { closeResume, openResume, openResumeAt } from "./resume";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "./options";
 import { pending, pendingName } from "./pending";
 import { makeProgress } from "./progress";
-import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type RowUi } from "./deployments";
+import { approvalCount, deploymentActionFor, dismissRun, renderDeployments, withoutRun, type RowUi } from "./deployments";
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
 import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
@@ -116,16 +116,17 @@ async function startItem(key: string): Promise<void> {
 async function workItemAction(target: Element): Promise<void> {
   const action = workItemActionFor(target);
   if (!action) return;
+  const name = pendingName(target);
   try {
     if (action.kind === "settings") {
       document.dispatchEvent(new CustomEvent(OPEN_SETTINGS_GROUP, { detail: action.group }));
       tabs?.show("settings");
     } else if (action.kind === "session") {
-      await focus(action.pid);
+      await focus(action.pid, name);
     } else if (action.kind === "open-item") {
-      await invoke("open_work_item", { key: action.key });
+      await pending.run(name, () => invoke("open_work_item", { key: action.key }));
     } else {
-      await startItem(action.key);
+      await pending.run(name, () => startItem(action.key));
     }
   } catch (e) {
     showToast(String(e));
@@ -146,6 +147,7 @@ function drawDeployments(): void {
 async function deploymentAction(target: Element): Promise<void> {
   const action = deploymentActionFor(target);
   if (!action) return;
+  const name = pendingName(target);
   if (action.kind === "git-settings") {
     document.dispatchEvent(new CustomEvent(OPEN_SETTINGS_GROUP, { detail: "git" }));
     tabs?.show("settings");
@@ -154,25 +156,22 @@ async function deploymentAction(target: Element): Promise<void> {
     paintDeployments();
   } else if (action.kind === "open-run" || action.kind === "open-blocker") {
     try {
-      await invoke("open_deployment", { repo: action.repo, runId: action.runId, blocker: action.kind === "open-blocker" });
+      await pending.run(name, () => invoke("open_deployment", { repo: action.repo, runId: action.runId, blocker: action.kind === "open-blocker" }));
     } catch (e) {
       showToast(String(e));
     }
   } else if (action.kind === "dismiss" || action.kind === "undismiss") {
-    // The backend sends the list back with the row moved; only a failure needs saying here.
-    const { repo, runId } = action;
-    if (deployUi.busy.has(runId)) return;
-    deployUi.busy.add(runId);
-    deployUi.errors.delete(runId);
-    paintDeployments();
-    try {
-      await invoke(action.kind === "dismiss" ? "deployment_dismiss" : "deployment_undismiss", { repo, runId });
-    } catch (e) {
-      deployUi.errors.set(runId, String(e));
-      if (![...deployments.runs, ...deployments.dismissed].some((r) => r.repo === repo && r.runId === runId)) showToast(String(e));
-    }
-    deployUi.busy.delete(runId);
-    paintDeployments();
+    // The row moves at once; the backend sends the list back too, and a failure moves it back.
+    await pending.run(name, () =>
+      dismissRun(action, {
+        invoke,
+        getState: () => deployments,
+        setState: (next) => (deployments = next),
+        paint: paintDeployments,
+        toast: showToast,
+        ui: deployUi,
+      }),
+    );
   } else {
     const { repo, runId, environmentIds } = action;
     if (deployUi.busy.has(runId)) return;
@@ -180,8 +179,8 @@ async function deploymentAction(target: Element): Promise<void> {
     deployUi.errors.delete(runId);
     paintDeployments();
     try {
-      await invoke(action.kind === "approve" ? "deployment_approve" : "deployment_reject", { repo, runId, environmentIds });
-      deployments = withoutRun(deployments, repo, runId);
+      const done = await pending.run(name, () => invoke(action.kind === "approve" ? "deployment_approve" : "deployment_reject", { repo, runId, environmentIds }).then(() => true));
+      if (done) deployments = withoutRun(deployments, repo, runId);
     } catch (e) {
       deployUi.errors.set(runId, String(e));
       // The backend may have dropped the row already; the toast says why.
@@ -216,18 +215,19 @@ async function updateBranch(action: { forge: GitProvider; repo: string; number: 
 async function reviewAction(target: Element): Promise<void> {
   const action = reviewActionFor(target);
   if (!action) return;
+  const name = pendingName(target);
   try {
     if (action.kind === "git-settings") {
       document.dispatchEvent(new CustomEvent(OPEN_SETTINGS_GROUP, { detail: "git" }));
       tabs?.show("settings");
     } else if (action.kind === "terminal") {
-      await focus(action.pid);
+      await focus(action.pid, name);
     } else if (action.kind === "open-pr") {
-      await invoke("open_review_pr", { forge: action.forge, repo: action.repo, number: action.number });
+      await pending.run(name, () => invoke("open_review_pr", { forge: action.forge, repo: action.repo, number: action.number }));
     } else if (action.kind === "update-branch") {
-      await updateBranch(action);
+      await pending.run(name, () => updateBranch(action));
     } else {
-      await startReview(action);
+      await pending.run(name, () => startReview(action));
     }
   } catch (e) {
     showToast(String(e));

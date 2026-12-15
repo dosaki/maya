@@ -299,11 +299,13 @@ export function renderReviewCard(pr: ReviewPr, nowMs: number, related: Card | nu
     const term = iconButton("terminal", `Open terminal: ${related.name} · ${STATE_LABEL[related.state]}`);
     term.dataset.action = "terminal";
     term.dataset.pid = String(related.pid);
+    term.dataset.pending = `review-terminal:${pr.url}`;
     actions.append(term);
   }
   const open = el("button", "card__btn", "Open");
   open.type = "button";
   open.dataset.action = "open-pr";
+  open.dataset.pending = `review-open:${pr.url}`;
   open.title = pr.url;
   actions.append(open);
   if (behind) {
@@ -311,6 +313,7 @@ export function renderReviewCard(pr: ReviewPr, nowMs: number, related: Card | nu
     const update = el("button", "card__btn card__btn--warn");
     update.type = "button";
     update.dataset.action = "update-branch";
+    update.dataset.pending = `review-update:${pr.url}`;
     update.disabled = busy;
     update.title = `Merge ${pr.baseRef || "the base branch"} into this branch, as GitHub's Update branch button does`;
     update.append(iconElement(busy ? "spinner" : "refresh", 13), el("span", "pr__chip-text", busy ? "Updating…" : "Update branch"));
@@ -320,6 +323,7 @@ export function renderReviewCard(pr: ReviewPr, nowMs: number, related: Card | nu
   const review = el("button", "card__btn card__btn--primary pr__review", "Review");
   review.type = "button";
   review.dataset.action = "review";
+  review.dataset.pending = `review-start:${pr.url}`;
   review.title = "Open a terminal in the checkout (or a fresh clone) and review it with Maya's agent on the review prompt from Settings";
   actions.append(review);
   root.append(actions);

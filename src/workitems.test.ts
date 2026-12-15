@@ -329,3 +329,11 @@ describe("work items", () => {
     expect(host.childElementCount).toBe(1);
   });
 });
+
+describe("pending names", () => {
+  it("names Start and the id link after the item", () => {
+    const el = renderItemCard(item({}), Date.now(), null);
+    expect(el.querySelector("[data-action=start]")?.getAttribute("data-pending")).toBe("item-start:github:a/b#1");
+    expect(el.querySelector("[data-action=open-item]")?.getAttribute("data-pending")).toBe("item-open:github:a/b#1");
+  });
+});
