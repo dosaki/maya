@@ -1697,6 +1697,50 @@ describe("the viewer's buttons wait with a spinner", () => {
     closeModal();
   });
 
+  it("keeps a choice made while Apply runs, and sends it with the next Apply", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
+    try {
+      const finish: (() => void)[] = [];
+      invoke.mockImplementation((cmd: string) => {
+        if (cmd === "set_session_option") return new Promise<void>((res) => finish.push(() => res()));
+        return Promise.resolve(cmd === "session_history" ? [] : null);
+      });
+      await openModal({ ...base, sessionId: "v7" });
+      await vi.advanceTimersByTimeAsync(0);
+      const sel = (n: string) => host().querySelector<HTMLSelectElement>(`.modal__tweaks select[name=${n}]`)!;
+      const apply = () => host().querySelector<HTMLButtonElement>(".modal__tweaks [data-action=apply]")!;
+      const pick = (n: string) => {
+        const s = sel(n);
+        s.value = s.options[1].value;
+        s.dispatchEvent(new Event("change", { bubbles: true }));
+        return s.value;
+      };
+      const sent = () => calls("set_session_option").map(([, a]) => a as { setting: string; value: string });
+      const model = pick("model");
+      apply().click();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(apply().classList.contains("is-pending")).toBe(true);
+      const effort = pick("effort");
+      expect(apply().disabled).toBe(true);
+      apply().click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent()).toEqual([expect.objectContaining({ setting: "model", value: model })]);
+      expect(sel("effort").value).toBe(effort);
+      finish.shift()!();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(apply().classList.contains("is-pending")).toBe(false);
+      expect(apply().disabled).toBe(false);
+      apply().click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent()).toEqual([expect.objectContaining({ setting: "model", value: model }), expect.objectContaining({ setting: "effort", value: effort })]);
+      finish.shift()!();
+      await vi.advanceTimersByTimeAsync(1000);
+    } finally {
+      closeModal();
+      vi.useRealTimers();
+    }
+  });
+
   it("names an option row and marks it while its answer is sent", async () => {
     let done!: (v: null) => void;
     invoke.mockImplementation((cmd: string) => (cmd === "answer_session" || cmd === "answer_question" ? new Promise((r) => { done = r; }) : Promise.resolve(cmd === "session_history" ? [] : null)));

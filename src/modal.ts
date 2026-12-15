@@ -221,12 +221,15 @@ function renderTweaks(h: ModalHandlers, caps: Capabilities, info: AgentInfo, ses
     apply.type = "button";
     apply.dataset.action = "apply";
     apply.dataset.pending = `viewer-apply:${sessionId}`;
+    // While Apply runs its spinner keeps it disabled; a choice made meanwhile
+    // is what it ends as, so the next Apply can send it.
     const sync = () => {
       apply.disabled = selects.every(([, sel]) => sel.value === "");
+      pending.apply(row);
     };
     for (const [, sel] of selects) sel.addEventListener("change", sync);
     apply.addEventListener("click", () => {
-      if (apply.disabled) return;
+      if (apply.disabled || pending.running(apply.dataset.pending!)) return;
       const picked: ["model" | "effort", string][] = [];
       for (const [name, sel] of selects) {
         if (sel.value) picked.push([name, sel.value]);
