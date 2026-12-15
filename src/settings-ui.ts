@@ -148,7 +148,7 @@ export function state(text: string, tone: "on" | "main" | "off"): HTMLElement {
 
 export function btn(
   text: string,
-  opts: { action?: string; kind?: "plain" | "quiet" | "danger" | "gold"; disabled?: boolean },
+  opts: { action?: string; key?: string; kind?: "plain" | "quiet" | "danger" | "gold"; disabled?: boolean },
   onClick?: () => void | Promise<unknown>,
 ): HTMLButtonElement {
   const b = el("button", opts.kind && opts.kind !== "plain" ? `settings__btn settings__btn--${opts.kind}` : "settings__btn", text);
@@ -157,7 +157,7 @@ export function btn(
   if (opts.disabled) b.disabled = true;
   if (onClick) {
     // A handler that returns a promise is a command the button waits on; one that returns nothing finishes at once and never shows a spinner.
-    const name = opts.action ? `settings-${opts.action}` : undefined;
+    const name = opts.action ? `settings-${opts.action}${opts.key ? `:${opts.key}` : ""}` : undefined;
     if (name) b.dataset.pending = name;
     b.addEventListener("click", () => {
       void pending.run(name, async () => { await onClick(); });

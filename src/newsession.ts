@@ -793,7 +793,7 @@ async function chooseMachine(machine: string): Promise<void> {
 }
 
 async function start(machine: string, dir: string | null, prompt: string, choices: StartChoices): Promise<void> {
-  if (!current || current.model.busy) return;
+  if (!current || current.model.busy || pending.running("new-start")) return;
   const me = current;
   me.model.busy = true;
   me.model.dir = dir;
@@ -805,7 +805,14 @@ async function start(machine: string, dir: string | null, prompt: string, choice
   paint();
   try {
     const r = await pending.run("new-start", () => invoke<StartResult>("start_session", { dir, prompt, options: choices, machine }));
-    if (!r) return;
+    if (!r) {
+      if (current === me) {
+        me.model.busy = false;
+        me.model.status = null;
+        paint();
+      }
+      return;
+    }
     if (!me.preset) {
       draft = "";
       draftName = "";
@@ -839,7 +846,7 @@ async function start(machine: string, dir: string | null, prompt: string, choice
 
 /** Types `prompt` into a running session; the form closes on success and keeps the error otherwise. */
 async function send(sessionId: string, prompt: string): Promise<void> {
-  if (!current || current.model.busy) return;
+  if (!current || current.model.busy || pending.running("new-send")) return;
   const me = current;
   const name = me.model.sendTo?.sessions.find((c) => c.sessionId === sessionId)?.name ?? "the session";
   capture();
@@ -849,7 +856,14 @@ async function send(sessionId: string, prompt: string): Promise<void> {
   repaint();
   try {
     const sent = await pending.run("new-send", () => invoke("send_reply", { sessionId, text: prompt, attachments: [] }).then(() => true));
-    if (!sent) return;
+    if (!sent) {
+      if (current === me) {
+        me.model.busy = false;
+        me.model.status = null;
+        repaint();
+      }
+      return;
+    }
     me.model.done = true;
     if (current === me) closeNewSession();
     showToast(`Sent to ${name}`);

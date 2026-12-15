@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pending } from "./pending";
+import { resetPendingForTests } from "./pending";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
@@ -480,4 +480,4 @@ describe("a Resume row while it waits", () => {
   });
 });
 
-afterEach(() => pending.reset());
+afterEach(() => resetPendingForTests());

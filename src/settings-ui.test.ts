@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pending } from "./pending";
+import { resetPendingForTests } from "./pending";
 import { btn, card, cardHead, choice, group, notice, row, source, state, toggle } from "./settings-ui";
 
 function select(name: string): HTMLSelectElement {
@@ -217,4 +217,4 @@ describe("btn: pending", () => {
   });
 });
 
-afterEach(() => pending.reset());
+afterEach(() => resetPendingForTests());

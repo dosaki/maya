@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { pending } from "./pending";
+import { resetPendingForTests } from "./pending";
 import css from "./styles.css?raw";
 import { morph } from "./morph";
 import { renderDevices, type DevicesHandlers, type DevicesModel, type DeviceRow } from "./devices";
@@ -478,6 +478,38 @@ describe("the Relay row", () => {
   });
 });
 
+describe("a device button while it waits", () => {
+  it("is named by its row, and only that row spins", async () => {
+    vi.useFakeTimers();
+    try {
+      const net: NetworkStatus = {
+        role: "main", code: null, devices: [{ ...me, isMain: true }],
+        assistants: [
+          { id: "g", name: "g", hostname: "g", platform: "macos", connected: true, lastSeen: null },
+          { id: "h", name: "h", hostname: "h", platform: "linux", connected: true, lastSeen: null },
+        ],
+        assistant: { connected: false, mainName: null, error: null },
+      };
+      let finish: () => void = () => undefined;
+      const h = handlers();
+      h.onRemoveAssistant = vi.fn(() => new Promise<void>((r) => { finish = r; }));
+      const el = renderDevices(net, model(), h, 1000);
+      document.body.replaceChildren(el);
+      const rm = (id: string) => el.querySelector<HTMLButtonElement>(`[data-row=${id}] [data-action=remove-assistant]`)!;
+      expect(rm("g").getAttribute("data-pending")).toBe("devices-remove-assistant:g");
+      expect(rm("h").getAttribute("data-pending")).toBe("devices-remove-assistant:h");
+      rm("g").click();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(rm("g").classList.contains("is-pending")).toBe(true);
+      expect(rm("h").classList.contains("is-pending")).toBe(false);
+      finish();
+      await vi.advanceTimersByTimeAsync(400);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("the relay join while it waits", () => {
   it("carries its name and shows the spinner 150 ms into a pending join", async () => {
     vi.useFakeTimers();
@@ -507,4 +539,4 @@ describe("the relay join while it waits", () => {
   });
 });
 
-afterEach(() => pending.reset());
+afterEach(() => resetPendingForTests());

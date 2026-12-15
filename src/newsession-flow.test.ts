@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { pending } from "./pending";
+import { resetPendingForTests } from "./pending";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
@@ -889,6 +889,40 @@ describe("new-session terminal pick", () => {
   });
 });
 
+describe("New session after a start that failed while shown", () => {
+  afterEach(() => vi.useRealTimers());
+  it("a second click in the hold neither starts again nor leaves the form busy", async () => {
+    document.body.innerHTML = '<div id="modal-host"></div><div id="toast" class="toast" hidden></div>';
+    invoke.mockReset();
+    let fail: (e: string) => void = () => undefined;
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true });
+      if (cmd === "start_session") return new Promise((_, rej) => { fail = rej; });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    document.querySelector<HTMLSelectElement>("select[name=dir]")!.value = "a";
+    const ta = document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!;
+    ta.value = "fix ci";
+    ta.dispatchEvent(new Event("input"));
+    const start = () => document.querySelector<HTMLButtonElement>("button[data-action=start]")!;
+    vi.useFakeTimers();
+    start().click();
+    await vi.advanceTimersByTimeAsync(150);
+    fail("boom");
+    await vi.advanceTimersByTimeAsync(0);
+    start().disabled = false;
+    start().click();
+    expect(invoke.mock.calls.filter((c) => c[0] === "start_session")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(400);
+    expect(start().disabled).toBe(false);
+    expect(start().textContent).toBe("Start");
+  });
+});
+
 describe("New session buttons while they wait", () => {
   beforeEach(() => {
     document.body.innerHTML = '<div id="modal-host"></div><div id="toast" class="toast" hidden></div>';
@@ -920,7 +954,12 @@ describe("New session buttons while they wait", () => {
     await vi.advanceTimersByTimeAsync(150);
     expect(start().classList.contains("is-pending")).toBe(true);
     expect(start().disabled).toBe(true);
+    // A repaint (an option changing) keeps the mark.
+    const sel = document.querySelector<HTMLSelectElement>("select[name=model]")!;
+    sel.dispatchEvent(new Event("change"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(start().classList.contains("is-pending")).toBe(true);
   });
 });
 
-afterEach(() => pending.reset());
+afterEach(() => resetPendingForTests());

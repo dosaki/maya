@@ -341,14 +341,14 @@ export interface SettingsHandlers {
   onName(name: string): void;
   /** Opens pairing (mints a code) or, if one is already open, regenerates it. */
   onRegenerate(): void | Promise<unknown>;
-  onRemoveAssistant(id: string): void;
-  onRemoveMember(key: string): void;
+  onRemoveAssistant(id: string): void | Promise<unknown>;
+  onRemoveMember(key: string): void | Promise<unknown>;
   onJoinAsk(key: string): void;
-  onJoin(key: string, host: string, port: number): void;
+  onJoin(key: string, host: string, port: number): void | Promise<unknown>;
   onJoinCancel(): void;
   onMakeMain(id: string): void;
   onMirror(id: string, on: boolean): void;
-  onPromote(id: string): void;
+  onPromote(id: string): void | Promise<unknown>;
   onPromoteCancel(): void;
   onRelayJoin(address: string, account: string, password: string): Promise<boolean> | void;
   onRelayForget(): void;
@@ -1594,7 +1594,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
         if (t) h.onGitToken?.(p, t);
       });
       const controls: HTMLElement[] = [tok];
-      if (status.hasToken) controls.push(settingsBtn("Clear", { action: "git-clear", kind: "quiet" }, () => h.onGitClearToken?.(p)));
+      if (status.hasToken) controls.push(settingsBtn("Clear", { action: "git-clear", key: p, kind: "quiet" }, () => h.onGitClearToken?.(p)));
       rows.push(row({ label: `${GIT_LABEL[p]} token`, help: status.hasToken ? `Saved in ${secretStore()}.` : null, control: controls }));
     } else {
       const env = document.createElement("input");
@@ -1621,7 +1621,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       out.textContent = status.test;
       outcome = out;
     }
-    rows.push(footRow(outcome, settingsBtn("Test", { action: "git-test", disabled: off }, () => h.onGitTest?.(p))));
+    rows.push(footRow(outcome, settingsBtn("Test", { action: "git-test", key: p, disabled: off }, () => h.onGitTest?.(p))));
 
     const c = card(...rows);
     c.classList.add("settings__git");
@@ -1953,14 +1953,14 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       }));
     }
     if (chosen?.downloaded) {
-      const rm = settingsBtn("Remove", { action: "remove-model", kind: "quiet", disabled: true });
+      const rm = settingsBtn("Remove", { action: "remove-model", key: chosen.id, kind: "quiet", disabled: true });
       rm.dataset.model = chosen.id;
       rm.title = "The model in use cannot be removed; pick another first.";
       listenRows.push(row({ label: chosen.label, control: [state("In use", "on"), rm] }));
     }
     for (const m of model.models) {
       if (!m.downloaded || m.id === model.whisperModel) continue;
-      const rm = settingsBtn(`Remove ${m.label.split(" (")[0]}`, { action: "remove-model", kind: "quiet" }, () => h.onRemoveModel(m.id));
+      const rm = settingsBtn(`Remove ${m.label.split(" (")[0]}`, { action: "remove-model", key: m.id, kind: "quiet" }, () => h.onRemoveModel(m.id));
       rm.dataset.model = m.id;
       listenRows.push(row({ label: m.label, control: [state("Downloaded", "on"), rm] }));
     }
@@ -2833,8 +2833,8 @@ export async function initSettings(): Promise<void> {
     },
     onRegenerate: () => run(async () => { model.network = await invoke<NetworkStatus>("network_pairing_code"); }),
     onMirror: (id, on) => void run(async () => { model.network = await invoke<NetworkStatus>("network_set_mirror", { id, on }); }),
-    onRemoveAssistant: (id) => void run(async () => { model.network = await invoke<NetworkStatus>("network_remove_assistant", { id }); }),
-    onRemoveMember: (key) => void run(async () => { model.network = await invoke<NetworkStatus>("network_remove_member", { key }); }),
+    onRemoveAssistant: (id) => run(async () => { model.network = await invoke<NetworkStatus>("network_remove_assistant", { id }); }),
+    onRemoveMember: (key) => run(async () => { model.network = await invoke<NetworkStatus>("network_remove_member", { key }); }),
     onJoinAsk: (key) => {
       model.devicesJoining = key;
       paint();
@@ -2843,7 +2843,7 @@ export async function initSettings(): Promise<void> {
       model.devicesJoining = null;
       paint();
     },
-    onJoin: (key, host, port) => void run(async () => {
+    onJoin: (key, host, port) => run(async () => {
       model.network = await invoke<NetworkStatus>("network_join", { key, host, port });
       model.devicesJoining = null;
     }),
@@ -2908,7 +2908,7 @@ export async function initSettings(): Promise<void> {
       if (model.networkPromoting) return;
       model.networkPromoting = true;
       paint();
-      void run(async () => {
+      return run(async () => {
         try {
           model.network = await invoke<NetworkStatus>("network_promote", { id });
           model.networkRole = model.network.role;

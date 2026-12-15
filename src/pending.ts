@@ -9,8 +9,6 @@ export interface Pending {
   running(name: string): boolean;
   /** Marks or unmarks every `[data-pending]` under `root` from the shown names. */
   apply(root: ParentNode | null | undefined): void;
-  /** Forgets every running and shown name and its timers. For tests, which share the one `pending`. */
-  reset(): void;
 }
 
 /** The `data-pending` name of the control `el` is in, or undefined. */
@@ -95,7 +93,16 @@ export function makePending(root: () => ParentNode = () => document): Pending {
     apply(root());
   }
 
-  return { run, running: (name) => running.has(name), apply, reset };
+  const made: Pending = { run, running: (name) => running.has(name), apply };
+  resets.set(made, reset);
+  return made;
+}
+
+const resets = new WeakMap<Pending, () => void>();
+
+/** Test-only: forgets every running and shown name of the shared `pending`. Unsafe while a command runs. */
+export function resetPendingForTests(): void {
+  resets.get(pending)?.();
 }
 
 export const pending: Pending = makePending();

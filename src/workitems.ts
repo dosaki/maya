@@ -1,7 +1,6 @@
 import { formatAge } from "./format";
 import { iconElement } from "./icons";
 import { morph } from "./morph";
-import { pending } from "./pending";
 import { STATE_LABEL, type Card, type ItemRepo, type StartCheck, type Started, type WorkItem, type WorkItemsState, type WorkStarted } from "./types";
 
 export interface WorkFilters {
@@ -410,9 +409,7 @@ export async function startWorkItem(
     }
     // A repository the check found (a Coral product's only one, already known) needs no dialog.
     const repo = chosen?.repo ?? check.repo;
-    // The dialog is gone by now: the item's own Start shows the wait.
-    const r = await pending.run(`item-start:${item.key}`, () => invoke<WorkStarted>("work_item_start", { key: item.key, repo, takeOver: check.takeover }));
-    if (!r) return;
+    const r = await invoke<WorkStarted>("work_item_start", { key: item.key, repo, takeOver: check.takeover });
     // A notice (the issue not updated, say) shows in the line above the areas.
     toast(`Working on ${item.id} in ${r.dir.split("/").filter(Boolean).pop() ?? r.dir}`);
     deps.opened(r.nativeTerm, r.dir);
