@@ -7,6 +7,7 @@ import { projectName } from "./format";
 import { iconElement } from "./icons";
 import { MENU_PICK, renderMenu, type MenuPick } from "./menu";
 import { keepEqualChildren } from "./morph";
+import { pending, pendingName } from "./pending";
 import { CLAUDE_AGENT, renderChoice, type AgentInfo } from "./newsession";
 import { OPEN_DELAY_MS, nextEnableDelay, sessionTicks } from "./options";
 import type { Progress } from "./progress";
@@ -119,8 +120,8 @@ export interface ModalHandlers {
   onPick(questionIndex: number, pick: Pick, el: HTMLElement): void;
   /** Stop the session's turn (Esc in its terminal). */
   onStop(button: HTMLButtonElement): void;
-  /** Change the running session's model or effort (typed as a slash command). */
-  onSetOption(setting: "model" | "effort", value: string): void;
+  /** Change the running session's model and/or effort (each typed as a slash command), in one go. */
+  onSetOptions(options: ["model" | "effort", string][]): void;
   /** Send Shift+Tab to the session to move it to its next permission mode. */
   onCycleMode(): void;
   /** Switch between the chat and the terminal look. */
@@ -194,7 +195,7 @@ function renderTitle(name: string, h: ModalHandlers): HTMLElement {
  * never re-applies a choice; Apply sends each one that was changed and
  * clears them.
  */
-function renderTweaks(h: ModalHandlers, caps: Capabilities, info: AgentInfo, cardModel?: string | null): HTMLElement | null {
+function renderTweaks(h: ModalHandlers, caps: Capabilities, info: AgentInfo, sessionId: string, cardModel?: string | null): HTMLElement | null {
   const row = el("div", "modal__tweaks");
   const selects: ["model" | "effort", HTMLSelectElement][] = [];
   if (caps.modelSwitch && info.models.length > 0) {
@@ -214,16 +215,19 @@ function renderTweaks(h: ModalHandlers, caps: Capabilities, info: AgentInfo, car
     const apply = el("button", "card__btn", "Apply");
     apply.type = "button";
     apply.dataset.action = "apply";
+    apply.dataset.pending = `viewer-apply:${sessionId}`;
     const sync = () => {
       apply.disabled = selects.every(([, sel]) => sel.value === "");
     };
     for (const [, sel] of selects) sel.addEventListener("change", sync);
     apply.addEventListener("click", () => {
       if (apply.disabled) return;
+      const picked: ["model" | "effort", string][] = [];
       for (const [name, sel] of selects) {
-        if (sel.value) h.onSetOption(name, sel.value);
+        if (sel.value) picked.push([name, sel.value]);
         sel.value = "";
       }
+      if (picked.length > 0) h.onSetOptions(picked);
       sync();
     });
     sync();
@@ -233,6 +237,7 @@ function renderTweaks(h: ModalHandlers, caps: Capabilities, info: AgentInfo, car
     const cycle = el("button", "card__btn", "Cycle mode");
     cycle.type = "button";
     cycle.dataset.action = "cycle-mode";
+    cycle.dataset.pending = `viewer-mode:${sessionId}`;
     cycle.title = info.harness === "opencode" ? "Switches between the build and plan agents." : "Sends Shift+Tab to the terminal: the next mode. Check the terminal to see which.";
     cycle.addEventListener("click", () => h.onCycleMode());
     row.append(cycle);
@@ -650,12 +655,13 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
   titles.append(harnessBadge(m.card.harness, "modal__harness"));
   if (m.card.pr) {
     const pr = prButton(m.card.pr);
+    pr.dataset.pending = `viewer-pr:${m.card.sessionId}`;
     pr.addEventListener("click", () => h.onOpenPr());
     titles.append(pr);
   }
   titles.append(strip(m.card, "wide", nowMs));
   if (m.card.context && caps.compact && m.card.context.percent >= COMPACT_AT) {
-    const compact = compactButton();
+    const compact = compactButton("card__btn", `viewer-compact:${m.card.sessionId}`);
     compact.addEventListener("click", () => h.onCompact());
     titles.append(compact);
   }
@@ -713,6 +719,7 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
     if (!remote && !native) {
       const open = el("button", "card__btn", "Open terminal");
       open.type = "button";
+      open.dataset.pending = `viewer-terminal:${m.card.sessionId}`;
       open.addEventListener("click", () => h.onTerminal());
       banner.append(open);
     }
@@ -748,10 +755,10 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
     h.onOpenLink(a.getAttribute("href") ?? "");
   });
   panel.append(history);
-  const tweaks = renderTweaks(h, caps, m.agent ?? (claude ? CLAUDE_AGENT : { harness: m.card.harness, models: [], efforts: [], modes: [] }), m.card.model);
+  const tweaks = renderTweaks(h, caps, m.agent ?? (claude ? CLAUDE_AGENT : { harness: m.card.harness, models: [], efforts: [], modes: [] }), m.card.sessionId, m.card.model);
   if (tweaks) panel.append(tweaks);
 
-  const stop = stopButton(m.card, nowMs, "card__btn modal__stop");
+  const stop = stopButton(m.card, nowMs, "card__btn modal__stop", "text", `viewer-stop:${m.card.sessionId}`);
   stop?.addEventListener("click", () => h.onStop(stop));
   if (menu) {
     // While the session asks, the menu stands in for the composer: typed
@@ -760,6 +767,10 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
       const { questionIndex, pick } = (ev as CustomEvent<MenuPick>).detail;
       h.onPick(questionIndex, pick, ev.target as HTMLElement);
     });
+    // Only the Send buttons are marked: a row is not a button.
+    const q = m.next ?? 0;
+    menu.querySelector("button[data-action=own]")?.setAttribute("data-pending", pickName(m.card, q, { kind: "own", text: "" }));
+    menu.querySelector("button[data-action=options]")?.setAttribute("data-pending", pickName(m.card, q, { kind: "options", indexes: [] }));
     if (stop) menu.querySelector(".menu__foot")?.append(stop);
     panel.append(menu);
     panel.append(statusFoot(m.card, nowMs));
@@ -810,6 +821,7 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
     const send = el("button", "card__btn card__btn--primary", "Send");
     send.type = "button";
     send.dataset.action = "send";
+    send.dataset.pending = `viewer-send:${m.card.sessionId}`;
     send.addEventListener("click", trySend);
     if (composer.attachButton) {
       const pick = el("input", "modal__file");
@@ -1099,16 +1111,16 @@ function paint(opts: { focusInput: boolean } = { focusInput: false }): void {
   const fresh = renderModal(m, {
     onToggleTheme: () => void toggleTheme(),
     onSend: (text) => void guardedSend(text),
-    onTerminal: () => void invoke("focus_session", { pid: m.card.pid }).catch((e) => setStatus(false, String(e))),
+    onTerminal: () => void pending.run(`viewer-terminal:${m.card.sessionId}`, () => invoke("focus_session", { pid: m.card.pid })).catch((e) => setStatus(false, String(e))),
     onClose: dismissModal,
     onPick: (q, pick, el) => void answerPick(q, pick, el),
-    onStop: (button) => void stop(button),
-    onSetOption: (setting, value) => void setOption(setting, value),
+    onStop: (button) => void stop(button, pendingName(button)),
+    onSetOptions: (options) => void setOptions(options, `viewer-apply:${m.card.sessionId}`),
     onCycleMode: () => void cycleMode(),
-    onOpenPr: () => void invoke("open_pr", { sessionId: m.card.sessionId }).catch((e) => setStatus(false, String(e))),
+    onOpenPr: () => void pending.run(`viewer-pr:${m.card.sessionId}`, () => invoke("open_pr", { sessionId: m.card.sessionId })).catch((e) => setStatus(false, String(e))),
     onRename: (name) => void rename(name),
     onCommand: (text) => void guardedCommand(text),
-    onCompact: () => void invoke("compact_session", { sessionId: m.card.sessionId }).then(() => setStatus(true, "Sent /compact to the terminal")).catch((e) => setStatus(false, String(e))),
+    onCompact: () => void pending.run(`viewer-compact:${m.card.sessionId}`, () => invoke("compact_session", { sessionId: m.card.sessionId }).then(() => true)).then((sent) => sent && setStatus(true, "Sent /compact to the terminal")).catch((e) => setStatus(false, String(e))),
     onOpenLink: (url) => void invoke("open_url", { url }).catch((e) => setStatus(false, String(e))),
     onRemoveAttachment: (path) => {
       attachments.remove(path);
@@ -1131,6 +1143,7 @@ function paint(opts: { focusInput: boolean } = { focusInput: false }): void {
     watchPanelSize(host.querySelector<HTMLElement>(".modal__panel"));
   }
   syncLive(host, opts.focusInput);
+  pending.apply(host);
   const hist = host.querySelector(".modal__history");
   if (hist) hist.scrollTop = wasAtBottom ? hist.scrollHeight : oldScroll;
   const list = host.querySelector<HTMLElement>(".modal__composer .slash");
@@ -1138,13 +1151,20 @@ function paint(opts: { focusInput: boolean } = { focusInput: false }): void {
   if (opts.focusInput) host.querySelector<HTMLTextAreaElement>(".modal__input")?.focus();
 }
 
+/** The pending name of an answer: the Send buttons carry it; a row has no button, but the name still guards a second pick. */
+function pickName(card: Card, questionIndex: number, pick: Pick): string {
+  if (pick.kind === "options") return `viewer-pick-ticks:${card.sessionId}:${questionIndex}`;
+  const which = pick.kind === "option" ? String(pick.index) : pick.kind;
+  return `viewer-pick:${card.sessionId}:${questionIndex}:${which}`;
+}
+
 async function answerPick(questionIndex: number, pick: Pick, el: HTMLElement): Promise<void> {
   if (!current) return;
   const me = current;
   const { card } = me.model;
   try {
-    const outcome = await answerGuard.pick(card, questionIndex, pick, el);
-    if (current !== me || outcome === "dropped") return;
+    const outcome = await pending.run(pickName(card, questionIndex, pick), () => answerGuard.pick(card, questionIndex, pick, el));
+    if (current !== me || outcome === undefined || outcome === "dropped") return;
     sessionTicks.clear(card);
     // Chat about this sets the whole ask aside; any other pick answers this question.
     if (pick.kind === "chat") progress?.finish(card);
@@ -1156,26 +1176,31 @@ async function answerPick(questionIndex: number, pick: Pick, el: HTMLElement): P
   }
 }
 
-async function stop(button: HTMLButtonElement): Promise<void> {
+async function stop(button: HTMLButtonElement, name?: string): Promise<void> {
   if (!current) return;
   const me = current;
   try {
-    const outcome = await stopGuard.stop(me.model.card, button);
+    const outcome = await pending.run(name, () => stopGuard.stop(me.model.card, button));
     if (current === me && outcome === "sent") setStatus(true, "Sent Stop to the session");
   } catch (e) {
     if (current === me) setStatus(false, String(e));
   }
 }
 
-async function setOption(setting: "model" | "effort", value: string): Promise<void> {
+/** Sends each option in turn under the one name of the Apply button, so a second click waits. */
+async function setOptions(options: ["model" | "effort", string][], name: string): Promise<void> {
   if (!current) return;
   const me = current;
-  try {
-    await invoke("set_session_option", { sessionId: me.model.card.sessionId, setting, value });
-    if (current === me) setStatus(true, `Sent /${setting} ${value} to the terminal`);
-  } catch (e) {
-    if (current === me) setStatus(false, String(e));
-  }
+  await pending.run(name, async () => {
+    for (const [setting, value] of options) {
+      try {
+        await invoke("set_session_option", { sessionId: me.model.card.sessionId, setting, value });
+        if (current === me) setStatus(true, `Sent /${setting} ${value} to the terminal`);
+      } catch (e) {
+        if (current === me) setStatus(false, String(e));
+      }
+    }
+  });
 }
 
 async function rename(name: string): Promise<void> {
@@ -1193,8 +1218,8 @@ async function cycleMode(): Promise<void> {
   if (!current) return;
   const me = current;
   try {
-    await invoke("cycle_session_mode", { sessionId: me.model.card.sessionId });
-    if (current === me) setStatus(true, "Sent Shift+Tab to the terminal; check which mode it shows now");
+    const sent = await pending.run(`viewer-mode:${me.model.card.sessionId}`, () => invoke("cycle_session_mode", { sessionId: me.model.card.sessionId }).then(() => true));
+    if (sent && current === me) setStatus(true, "Sent Shift+Tab to the terminal; check which mode it shows now");
   } catch (e) {
     if (current === me) setStatus(false, String(e));
   }
@@ -1234,7 +1259,9 @@ const guardedSend = makeSendGuard(async (text: string) => {
   const me = current;
   const { card } = me.model;
   try {
-    const route = await invoke<"typed" | "inbox" | null>("send_reply", { sessionId: card.sessionId, text, attachments: me.model.attachments?.map((a) => a.path) ?? [] });
+    const sent = await pending.run(`viewer-send:${card.sessionId}`, () => invoke<"typed" | "inbox" | null>("send_reply", { sessionId: card.sessionId, text, attachments: me.model.attachments?.map((a) => a.path) ?? [] }).then((route) => ({ route })));
+    if (!sent) return;
+    const route = sent.route;
     drafts.delete(card.sessionId);
     // Closed, or another session opened, while it went: that window's composer is not this one.
     if (current !== me) return;
@@ -1261,7 +1288,8 @@ const guardedCommand = makeSendGuard(async (text: string) => {
     return;
   }
   try {
-    await invoke("send_slash_command", { sessionId: card.sessionId, text });
+    const sent = await pending.run(`viewer-send:${card.sessionId}`, () => invoke("send_slash_command", { sessionId: card.sessionId, text }).then(() => true));
+    if (!sent) return;
     drafts.delete(card.sessionId);
     if (current !== me) return;
     const ta = document.getElementById("modal-host")?.querySelector<HTMLTextAreaElement>(".modal__input");
