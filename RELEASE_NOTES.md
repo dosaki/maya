@@ -1,3 +1,10 @@
+# 0.71.0
+
+## New
+
+- A button that waits on Maya now shows a spinner while it works, and a second click does nothing until it is done. This covers the buttons on the session cards, in the session window (Send, Apply and the answer menu), on My Work, Pull Requests, Deployments and Work items, in New session, Resume and Settings, and in the update bar.
+- Ticking, reopening or deleting an item on My Work, dismissing or undoing a dismissed deployment, and renaming a session now show at once. If Maya cannot do it, the change is put back and Maya says why.
+
 # 0.70.1
 
 ## Fixed
