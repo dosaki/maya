@@ -192,3 +192,17 @@ describe("renderCard: options and Stop", () => {
     sessionTicks.clear(multi);
   });
 });
+
+describe("renderCard: pending names", () => {
+  it("names the buttons that wait on Maya", () => {
+    const full: Card = { ...base, sessionId: "s9", context: { used: 190_000, window: 200_000, percent: 95 }, pr: { number: 3, forge: "github", state: "open", url: "https://x/3" } as Card["pr"] };
+    const idle = renderCard(full, 0);
+    const names = (root: HTMLElement, action: string) => root.querySelector(`button[data-action=${action}]`)?.getAttribute("data-pending");
+    expect(names(idle, "close")).toBe("card-close:s9");
+    expect(names(idle, "pr")).toBe("card-pr:s9");
+    expect(names(idle, "terminal")).toBe("card-terminal:s9");
+    expect(names(idle, "compact")).toBe("card-compact:s9");
+    const working = renderCard({ ...full, state: "working", stateSince: 0 }, 60_000);
+    expect(names(working, "stop")).toBe("card-stop:s9");
+  });
+});

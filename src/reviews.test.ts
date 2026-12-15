@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { pending, resetPendingForTests } from "./pending";
 import { applyFilters, makeReviewsView, tabCount, relatedSession, renderReviews, repoOptions, reviewActionFor, waitingCount } from "./reviews";
 import type { Card, ReviewPr } from "./types";
 
@@ -512,5 +513,43 @@ describe("a repaint", () => {
     view.update({ prs: [pr()], errors: [], off: false, fetchedAt: NOW }, NOW);
     expect(host.querySelectorAll(".pr").length).toBe(1);
     expect(host.querySelector(".pr")).toBe(kept);
+  });
+});
+
+describe("pending names", () => {
+  it("names the footer buttons after the PR", () => {
+    const u = "https://github.com/Org/bedrock/pull/451";
+    const r = renderReviews({ prs: [pr({ behindBy: 2, baseRef: "main" })], errors: [], off: false, fetchedAt: NOW }, NOW, { cards: [session({ name: "review bedrock #451" })], clonesDir: null });
+    const names = [...r.querySelectorAll("[data-pending]")].map((b) => b.getAttribute("data-pending"));
+    expect(names).toEqual([`review-terminal:${u}`, `review-open:${u}`, `review-update:${u}`, `review-start:${u}`]);
+  });
+
+  it("keeps a waiting button's spinner over a filter change", async () => {
+    vi.useFakeTimers();
+    try {
+      try { localStorage.clear(); } catch { /* none */ }
+      const host = document.createElement("div");
+      document.body.replaceChildren(host);
+      const view = makeReviewsView(host);
+      view.update({ prs: [pr()], errors: [], off: false, fetchedAt: NOW }, NOW);
+      const open = () => host.querySelector<HTMLButtonElement>(`[data-pending="review-open:${pr().url}"]`)!;
+      let done!: () => void;
+      void pending.run(`review-open:${pr().url}`, () => new Promise<void>((r) => (done = r)));
+      await vi.advanceTimersByTimeAsync(150);
+      expect(open().classList.contains("is-pending")).toBe(true);
+      const state = host.querySelector<HTMLSelectElement>("select[name=state]")!;
+      state.value = "all";
+      state.dispatchEvent(new Event("change", { bubbles: true }));
+      expect(open().classList.contains("is-pending")).toBe(true);
+      expect(open().getAttribute("aria-busy")).toBe("true");
+      expect(open().disabled).toBe(true);
+      done();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(open().classList.contains("is-pending")).toBe(false);
+      expect(open().disabled).toBe(false);
+    } finally {
+      resetPendingForTests();
+      vi.useRealTimers();
+    }
   });
 });

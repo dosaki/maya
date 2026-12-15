@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type RowUi } from "./deployments";
+import { describe, expect, it, vi } from "vitest";
+import { approvalCount, deploymentActionFor, dismissRun, moveRun, renderDeployments, withoutRun, type RowUi } from "./deployments";
 import type { DeployBlocker, DeploymentRun, DeploymentState } from "./types";
 
 const NOW = Date.parse("2026-09-29T10:00:00Z");
@@ -155,5 +155,80 @@ describe("withoutRun", () => {
     expect(next.runs.map((r) => `${r.repo}#${r.runId}`)).toEqual(["O/other#7", "O/r#9"]);
     expect(next.error).toBe("e");
     expect(s.runs).toHaveLength(3);
+  });
+});
+
+describe("pending names and moveRun", () => {
+  it("names every row button after its run", () => {
+    const root = renderDeployments(
+      state([approval(7, ["production"]), blocked(8, { sha: "abcdef1234", title: "t", url: "u" } as DeployBlocker)], { dismissed: [approval(9, ["x"])] }),
+      NOW,
+      ui([], [], true),
+    );
+    const names = [...root.querySelectorAll("[data-pending]")].map((b) => b.getAttribute("data-pending"));
+    expect(names).toEqual(expect.arrayContaining(["deploy-open:7", "deploy-approve:7", "deploy-reject:7", "deploy-dismiss:7", "deploy-open:8", "deploy-blocker:8", "deploy-undismiss:9"]));
+  });
+
+  it("moves a run to dismissed and back, and leaves an unknown run alone", () => {
+    const s = state([approval(1, ["a"]), approval(2, ["a"])]);
+    const d = moveRun(s, "O/r", 1, true);
+    expect(d.runs.map((r) => r.runId)).toEqual([2]);
+    expect(d.dismissed.map((r) => r.runId)).toEqual([1]);
+    const back = moveRun(d, "O/r", 1, false);
+    expect(back.runs.map((r) => r.runId).sort()).toEqual([1, 2]);
+    expect(back.dismissed).toEqual([]);
+    expect(moveRun(s, "O/r", 99, true)).toBe(s);
+    expect(moveRun(s, "other/r", 1, true)).toBe(s);
+  });
+});
+
+describe("dismissRun", () => {
+  const setup = (invoke: (c: string, a: { repo: string; runId: number }) => Promise<unknown>) => {
+    let st = state([approval(1, ["a"])]);
+    const u = ui();
+    const seen: number[] = [];
+    const toast = vi.fn();
+    const deps = { invoke, getState: () => st, setState: (s: DeploymentState) => (st = s), paint: () => seen.push(st.dismissed.length), toast, ui: u };
+    return { deps, get: () => st, u, seen, toast };
+  };
+
+  it("has the row dismissed before invoke resolves", async () => {
+    let release!: () => void;
+    const t = setup(() => new Promise<void>((r) => (release = r)));
+    const p = dismissRun({ kind: "dismiss", repo: "O/r", runId: 1 }, t.deps);
+    expect(t.get().dismissed.map((r) => r.runId)).toEqual([1]);
+    expect(t.get().runs).toEqual([]);
+    expect(t.u.busy.has(1)).toBe(true);
+    release();
+    await p;
+    expect(t.u.busy.has(1)).toBe(false);
+    expect(t.get().dismissed).toHaveLength(1);
+  });
+
+  it("puts the row back with its error when invoke rejects", async () => {
+    const t = setup(() => Promise.reject("nope"));
+    await dismissRun({ kind: "dismiss", repo: "O/r", runId: 1 }, t.deps);
+    expect(t.get().runs.map((r) => r.runId)).toEqual([1]);
+    expect(t.get().dismissed).toEqual([]);
+    expect(t.u.errors.get(1)).toBe("nope");
+    expect(t.u.busy.has(1)).toBe(false);
+    expect(t.toast).not.toHaveBeenCalled();
+  });
+
+  it("does not move a row back that a fresh list already replaced", async () => {
+    let fail!: (e: string) => void;
+    const t = setup(() => new Promise<void>((_, rej) => (fail = rej)));
+    const p = dismissRun({ kind: "dismiss", repo: "O/r", runId: 1 }, t.deps);
+    t.deps.setState(state([]));
+    fail("late");
+    await p;
+    expect(t.get().runs).toEqual([]);
+    expect(t.toast).toHaveBeenCalledWith("late");
+  });
+
+  it("undismisses at once too", async () => {
+    let st = state([], { dismissed: [approval(1, ["a"])] });
+    await dismissRun({ kind: "undismiss", repo: "O/r", runId: 1 }, { invoke: async () => {}, getState: () => st, setState: (s) => (st = s), paint: () => {}, toast: () => {}, ui: ui() });
+    expect(st.runs.map((r) => r.runId)).toEqual([1]);
   });
 });

@@ -1,4 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetPendingForTests } from "./pending";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
@@ -228,3 +229,5 @@ describe("makeUpdates", () => {
     expect(invoke).not.toHaveBeenCalledWith("update_install");
   });
 });
+
+afterEach(() => resetPendingForTests());

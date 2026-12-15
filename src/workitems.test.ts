@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { pending, resetPendingForTests } from "./pending";
 import { applyWorkFilters, areas, guardStart, makeWorkItemsView, needsDialog, renderItemCard, renderStartDialog, sessionFor, startWorkItem, workItemActionFor } from "./workitems";
 import indexHtml from "../index.html?raw";
 import type { Card, WorkItem } from "./types";
@@ -204,6 +205,29 @@ describe("work items", () => {
     expect(host.children).toHaveLength(0);
   });
 
+  it("names the dialog's Start, and the item's own Start shows the wait while work_item_start runs under the caller's name", async () => {
+    vi.useFakeTimers();
+    try {
+      const api = { forge: "github", path: "acme/api" } as const;
+      const dialog = renderStartDialog(item({ key: "k" }), { takeover: [], pick: { picked: api, why: "w", options: [api] }, branch: "b", repo: null }, { onStart: vi.fn(), onCancel: vi.fn() });
+      expect(dialog.querySelector(".card__btn--primary")!.getAttribute("data-pending")).toBe("item-dialog-start:k");
+      const card = renderItemCard(item({ key: "k" }), Date.now(), null);
+      document.body.replaceChildren(card);
+      const check = { takeover: [], pick: null, branch: "b", repo: api };
+      let finish: (v: unknown) => void = () => undefined;
+      const invoke = vi.fn().mockResolvedValueOnce(check).mockReturnValueOnce(new Promise((r) => { finish = r; }));
+      // The row click runs the whole start under the item's name, as main.ts does.
+      void pending.run("item-start:k", () => startWorkItem(item({ key: "k" }), { invoke, host: document.createElement("div"), toast: vi.fn(), opened: vi.fn() }));
+      await vi.advanceTimersByTimeAsync(150);
+      expect(invoke).toHaveBeenNthCalledWith(2, "work_item_start", { key: "k", repo: api, takeOver: [] });
+      expect(card.querySelector("[data-pending='item-start:k']")!.classList.contains("is-pending")).toBe(true);
+      finish({ dir: "/c/x", nativeTerm: null, notice: null });
+      await vi.advanceTimersByTimeAsync(400);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("starts in the repository the check found when no dialog is needed", async () => {
     const api = { forge: "github", path: "acme/api" } as const;
     const host = document.createElement("div");
@@ -329,3 +353,13 @@ describe("work items", () => {
     expect(host.childElementCount).toBe(1);
   });
 });
+
+describe("pending names", () => {
+  it("names Start and the id link after the item", () => {
+    const el = renderItemCard(item({}), Date.now(), null);
+    expect(el.querySelector("[data-action=start]")?.getAttribute("data-pending")).toBe("item-start:github:a/b#1");
+    expect(el.querySelector("[data-action=open-item]")?.getAttribute("data-pending")).toBe("item-open:github:a/b#1");
+  });
+});
+
+afterEach(() => resetPendingForTests());

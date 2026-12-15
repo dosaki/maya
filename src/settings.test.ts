@@ -1689,6 +1689,10 @@ describe("Settings → Git", () => {
     expect(h.onGitClearToken).toHaveBeenCalledWith("github");
     gh.querySelector<HTMLButtonElement>("[data-action=git-test]")!.click();
     expect(h.onGitTest).toHaveBeenCalledWith("github");
+    const name = (b: HTMLElement, a: string) => b.querySelector(`[data-action=${a}]`)?.getAttribute("data-pending");
+    expect(name(gh, "git-test")).toBe("settings-git-test:github");
+    expect(name(gl, "git-test")).toBe("settings-git-test:gitlab");
+    expect(name(gh, "git-clear")).toBe("settings-git-clear:github");
   });
 
   it("shows the last test's outcome", () => {

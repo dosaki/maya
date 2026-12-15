@@ -9,8 +9,9 @@ import { bannerCard, endedText, localNativeCard, openStarted, setNativeOpener } 
 import { closeNewSession, openNewSession } from "./newsession";
 import { closeResume, openResume, openResumeAt } from "./resume";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "./options";
+import { pending, pendingName } from "./pending";
 import { makeProgress } from "./progress";
-import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type RowUi } from "./deployments";
+import { approvalCount, deploymentActionFor, dismissRun, renderDeployments, withoutRun, type RowUi } from "./deployments";
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
 import { filterCards, makeSessionSearch } from "./search";
 import { initRemembered } from "./remembered";
@@ -65,11 +66,11 @@ let workRetry: ReturnType<typeof setTimeout> | undefined;
 const panes = makePanes<Tab>(
   () => tabs?.current() ?? null,
   {
-    sessions: drawBoard,
-    mywork: drawMyWork,
-    reviews: drawReviews,
-    issues: drawWorkItems,
-    deployments: drawDeployments,
+    sessions: () => { drawBoard(); pending.apply(document.getElementById("board")); },
+    mywork: () => { drawMyWork(); pending.apply(document.getElementById("mywork")); },
+    reviews: () => { drawReviews(); pending.apply(document.getElementById("reviews")); },
+    issues: () => { drawWorkItems(); pending.apply(document.getElementById("issues")); },
+    deployments: () => { drawDeployments(); pending.apply(document.getElementById("deployments")); },
   },
   coveredBy(sessionWindowOpen),
 );
@@ -115,16 +116,17 @@ async function startItem(key: string): Promise<void> {
 async function workItemAction(target: Element): Promise<void> {
   const action = workItemActionFor(target);
   if (!action) return;
+  const name = pendingName(target);
   try {
     if (action.kind === "settings") {
       document.dispatchEvent(new CustomEvent(OPEN_SETTINGS_GROUP, { detail: action.group }));
       tabs?.show("settings");
     } else if (action.kind === "session") {
-      await focus(action.pid);
+      await focus(action.pid, name);
     } else if (action.kind === "open-item") {
-      await invoke("open_work_item", { key: action.key });
+      await pending.run(name, () => invoke("open_work_item", { key: action.key }));
     } else {
-      await startItem(action.key);
+      await pending.run(name, () => startItem(action.key));
     }
   } catch (e) {
     showToast(String(e));
@@ -145,6 +147,7 @@ function drawDeployments(): void {
 async function deploymentAction(target: Element): Promise<void> {
   const action = deploymentActionFor(target);
   if (!action) return;
+  const name = pendingName(target);
   if (action.kind === "git-settings") {
     document.dispatchEvent(new CustomEvent(OPEN_SETTINGS_GROUP, { detail: "git" }));
     tabs?.show("settings");
@@ -153,25 +156,22 @@ async function deploymentAction(target: Element): Promise<void> {
     paintDeployments();
   } else if (action.kind === "open-run" || action.kind === "open-blocker") {
     try {
-      await invoke("open_deployment", { repo: action.repo, runId: action.runId, blocker: action.kind === "open-blocker" });
+      await pending.run(name, () => invoke("open_deployment", { repo: action.repo, runId: action.runId, blocker: action.kind === "open-blocker" }));
     } catch (e) {
       showToast(String(e));
     }
   } else if (action.kind === "dismiss" || action.kind === "undismiss") {
-    // The backend sends the list back with the row moved; only a failure needs saying here.
-    const { repo, runId } = action;
-    if (deployUi.busy.has(runId)) return;
-    deployUi.busy.add(runId);
-    deployUi.errors.delete(runId);
-    paintDeployments();
-    try {
-      await invoke(action.kind === "dismiss" ? "deployment_dismiss" : "deployment_undismiss", { repo, runId });
-    } catch (e) {
-      deployUi.errors.set(runId, String(e));
-      if (![...deployments.runs, ...deployments.dismissed].some((r) => r.repo === repo && r.runId === runId)) showToast(String(e));
-    }
-    deployUi.busy.delete(runId);
-    paintDeployments();
+    // The row moves at once; the backend sends the list back too, and a failure moves it back.
+    await pending.run(name, () =>
+      dismissRun(action, {
+        invoke,
+        getState: () => deployments,
+        setState: (next) => (deployments = next),
+        paint: paintDeployments,
+        toast: showToast,
+        ui: deployUi,
+      }),
+    );
   } else {
     const { repo, runId, environmentIds } = action;
     if (deployUi.busy.has(runId)) return;
@@ -179,8 +179,8 @@ async function deploymentAction(target: Element): Promise<void> {
     deployUi.errors.delete(runId);
     paintDeployments();
     try {
-      await invoke(action.kind === "approve" ? "deployment_approve" : "deployment_reject", { repo, runId, environmentIds });
-      deployments = withoutRun(deployments, repo, runId);
+      const done = await pending.run(name, () => invoke(action.kind === "approve" ? "deployment_approve" : "deployment_reject", { repo, runId, environmentIds }).then(() => true));
+      if (done) deployments = withoutRun(deployments, repo, runId);
     } catch (e) {
       deployUi.errors.set(runId, String(e));
       // The backend may have dropped the row already; the toast says why.
@@ -215,18 +215,19 @@ async function updateBranch(action: { forge: GitProvider; repo: string; number: 
 async function reviewAction(target: Element): Promise<void> {
   const action = reviewActionFor(target);
   if (!action) return;
+  const name = pendingName(target);
   try {
     if (action.kind === "git-settings") {
       document.dispatchEvent(new CustomEvent(OPEN_SETTINGS_GROUP, { detail: "git" }));
       tabs?.show("settings");
     } else if (action.kind === "terminal") {
-      await focus(action.pid);
+      await focus(action.pid, name);
     } else if (action.kind === "open-pr") {
-      await invoke("open_review_pr", { forge: action.forge, repo: action.repo, number: action.number });
+      await pending.run(name, () => invoke("open_review_pr", { forge: action.forge, repo: action.repo, number: action.number }));
     } else if (action.kind === "update-branch") {
-      await updateBranch(action);
+      await pending.run(name, () => updateBranch(action));
     } else {
-      await startReview(action);
+      await pending.run(name, () => startReview(action));
     }
   } catch (e) {
     showToast(String(e));
@@ -324,7 +325,7 @@ function openWorkSession(t: OpenTarget): void {
 const myWorkDeps: MyWorkDeps = {
   invoke: (cmd, args) => invoke(cmd, args),
   toast: (text) => showToast(text),
-  review: (pr) => void startReview(pr).catch((e) => showToast(String(e))),
+  review: (pr) => startReview(pr).catch((e) => showToast(String(e))),
   // An assistant reviews from its own forge list, which may lack the main's PR.
   canReview: (pr) => work?.role !== "assistant" || reviews.prs.some((p) => p.forge === pr.forge && p.repo === pr.repo && p.number === pr.number),
   openSession: openWorkSession,
@@ -371,36 +372,38 @@ function openNative(pid: number): boolean {
 }
 
 /** Brings forward the terminal of the local session `pid`. */
-async function focus(pid: number): Promise<void> {
+async function focus(pid: number, name?: string): Promise<void> {
   if (openNative(pid)) return;
   try {
-    await invoke("focus_session", { pid });
+    await pending.run(name, () => invoke("focus_session", { pid }));
   } catch (e) {
     showToast(String(e));
   }
 }
 
-async function compact(sessionId: string): Promise<void> {
+async function compact(sessionId: string, name?: string): Promise<void> {
   try {
-    await invoke("compact_session", { sessionId });
+    const sent = await pending.run(name, () => invoke("compact_session", { sessionId }).then(() => true));
+    if (!sent) return;
     showToast("Sent /compact to the terminal");
   } catch (e) {
     showToast(String(e));
   }
 }
 
-async function closeSession(card: Card): Promise<void> {
+async function closeSession(card: Card, name?: string): Promise<void> {
   try {
-    await invoke("close_session", { sessionId: card.sessionId });
+    const closed = await pending.run(name, () => invoke("close_session", { sessionId: card.sessionId }).then(() => true));
+    if (!closed) return;
     showToast(`Closed ${card.name}`);
   } catch (e) {
     showToast(String(e));
   }
 }
 
-async function openPr(sessionId: string): Promise<void> {
+async function openPr(sessionId: string, name?: string): Promise<void> {
   try {
-    await invoke("open_pr", { sessionId });
+    await pending.run(name, () => invoke("open_pr", { sessionId }));
   } catch (e) {
     showToast(String(e));
   }
@@ -411,16 +414,17 @@ function act(target: Element): void {
   if (!action) return;
   const card = cards.find((c) => c.sessionId === action.sessionId);
   if (!card) return;
+  const name = pendingName(target);
   if (action.kind === "terminal") {
     if (card.machine) showToast(remoteTerminalToast(card));
-    else void focus(card.pid);
-  } else if (action.kind === "pr") void openPr(card.sessionId);
-  else if (action.kind === "compact") void compact(card.sessionId);
-  else if (action.kind === "close") void closeSession(card);
-  else if (action.kind === "stop") void stop(card, target);
-  else if (action.kind === "answer") void answer(card, action.questionIndex, { kind: "option", index: action.optionIndex }, target);
+    else void focus(card.pid, name);
+  } else if (action.kind === "pr") void openPr(card.sessionId, name);
+  else if (action.kind === "compact") void compact(card.sessionId, name);
+  else if (action.kind === "close") void closeSession(card, name);
+  else if (action.kind === "stop") void stop(card, target, name);
+  else if (action.kind === "answer") void answer(card, action.questionIndex, { kind: "option", index: action.optionIndex }, target, name);
   else if (action.kind === "tick") tickOnCard(card, action.questionIndex, action.optionIndex, target);
-  else if (action.kind === "send-ticks") void answer(card, action.questionIndex, { kind: "options", indexes: sessionTicks.ticked(card, action.questionIndex) }, target);
+  else if (action.kind === "send-ticks") void answer(card, action.questionIndex, { kind: "options", indexes: sessionTicks.ticked(card, action.questionIndex) }, target, name);
   else {
     closeNewSession();
     void openModal(card);
@@ -428,11 +432,11 @@ function act(target: Element): void {
 }
 
 /** Stop from a card; the button stays disabled until the card moves on, or comes back on an error. */
-async function stop(card: Card, target: Element): Promise<void> {
+async function stop(card: Card, target: Element, name?: string): Promise<void> {
   const button = target.closest<HTMLButtonElement>("button[data-action=stop]");
   if (!button) return;
   try {
-    const outcome = await stopGuard.stop(card, button);
+    const outcome = await pending.run(name, () => stopGuard.stop(card, button));
     if (outcome === "sent") showToast(`Sent Stop to ${card.name}`);
   } catch (e) {
     showToast(String(e));
@@ -440,11 +444,11 @@ async function stop(card: Card, target: Element): Promise<void> {
   }
 }
 
-async function answer(card: Card, questionIndex: number, pick: Pick, button: Element): Promise<void> {
+async function answer(card: Card, questionIndex: number, pick: Pick, button: Element, name?: string): Promise<void> {
   if (pick.kind === "options" && pick.indexes.length === 0) return;
   try {
-    const outcome = await answerGuard.pick(card, questionIndex, pick, button as HTMLElement);
-    if (outcome === "dropped") return;
+    const outcome = await pending.run(name, () => answerGuard.pick(card, questionIndex, pick, button as HTMLElement));
+    if (outcome === undefined || outcome === "dropped") return;
     sessionTicks.clear(card);
     progress.advance(card);
     paint();

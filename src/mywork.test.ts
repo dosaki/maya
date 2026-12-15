@@ -3,7 +3,7 @@ import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
 import { actionPrompt, TICK_HINT } from "./mywork-model";
-import { HOLD_MS, myWorkCount, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
+import { HOLD_MS, myWorkCount, OVERLAY_HOLD_MS, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { NewSessionPreset } from "./newsession";
 import { candidateOf } from "./session-fit";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
@@ -582,6 +582,32 @@ describe("My Work's buttons offer the running session that fits", () => {
     expect(d.startFor).not.toHaveBeenCalled();
   });
 
+  it("Review with no running session waits with a spinner and drops a second click", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR.") };
+      let started!: () => void;
+      d.review = vi.fn(() => new Promise<void>((r) => (started = r)));
+      renderMyWork(root, view({ prs: [pr(1)] }), [], NOW, d);
+      const button = () => row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!;
+      button().click();
+      expect(d.review).toHaveBeenCalledTimes(1);
+      // A second click before the spinner shows, past the click guard's window.
+      vi.setSystemTime(Date.now() + 1000);
+      button().click();
+      expect(d.review).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(button().classList.contains("is-pending")).toBe(true);
+      expect(button().getAttribute("aria-busy")).toBe("true");
+      started();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(button().classList.contains("is-pending")).toBe(false);
+      expect(button().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("Review when no rule matched but sessions run asks the brain in the form", async () => {
     const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR."), pickSession: vi.fn(async () => null) };
     const other = card("other", { cwd: "/Users/x/dev/other" });
@@ -818,5 +844,199 @@ describe("the To do list holds still under the pointer", () => {
     renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d, { layout: "phone", column: "working" });
     renderMyWork(root, view({ actions: [a, bDone, c] }), [], NOW, d, { layout: "phone", column: "todo" });
     expect(order()).toEqual(["action:a", "action:c", "action:b"]);
+  });
+});
+
+describe("My Work's buttons wait with a spinner, and its ticks show at once", () => {
+  function deferred<T>() {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+  const closed = { how: "done" as const, by: { kind: "you" as const }, at: NOW - H };
+  const named = (scope: Element) => [...scope.querySelectorAll<HTMLElement>("[data-action]")].map((b) => [b.dataset.action, b.dataset.pending ?? null]);
+
+  it("each button has its data-pending name", () => {
+    const d = deps();
+    const linked = item("a", { link: "https://example.com/x", source: { machine: "", dir: "/w", harness: "claude-code", session: "gone" } });
+    const asked = pr(3, { reasons: ["assigned"], prReview: "changesRequested", prReviewers: ["priya"] });
+    const v = view({ actions: [linked, item("d", { closed })], prs: [pr(1), asked], deployments: [run(9)] });
+    renderMyWork(root, v, [], NOW, d);
+    expect(named(row("action:a"))).toEqual([
+      ["todo-done", "work-done:action:a"],
+      ["todo-link", "work-link:action:a"],
+      ["todo-start", null],
+      ["todo-open", null],
+      ["todo-edit", null],
+    ]);
+    expect(named(row("action:d"))).toEqual([["todo-reopen", "work-reopen:action:d"]]);
+    expect(named(row(pr(1).url))).toEqual([
+      ["todo-review", `work-review:${pr(1).url}`],
+      ["todo-forge", `work-forge:${pr(1).url}`],
+    ]);
+    expect(named(row(asked.url))).toEqual([
+      ["todo-address", null],
+      ["todo-forge", `work-forge:${asked.url}`],
+    ]);
+    expect(named(row("9"))).toEqual([
+      ["todo-approve", "work-approve:9"],
+      ["todo-reject", "work-reject:9"],
+    ]);
+    root.querySelector<HTMLButtonElement>("[data-action=todo-more]")!.click();
+    expect(named(root.querySelector(".todo__add")!)).toEqual([["todo-more", null]]);
+    expect(named(root.querySelector(".todo__more")!)).toEqual([["todo-add", "work-add"]]);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    expect(named(row("action:a").querySelector(".todo__edit")!)).toEqual([
+      ["todo-delete", "work-delete:action:a"],
+      ["todo-cancel", null],
+      ["todo-save", "work-save:action:a"],
+    ]);
+  });
+
+  it("the clicked button shows its spinner while it waits, through a repaint", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = deps();
+      const answer = deferred<unknown>();
+      d.invoke.mockReturnValueOnce(answer.promise);
+      renderMyWork(root, view({ deployments: [run(77)] }), [], NOW, d);
+      const approve = () => row("77").querySelector<HTMLButtonElement>("[aria-label=Approve]")!;
+      approve().click();
+      expect(approve().classList.contains("is-pending")).toBe(false);
+      vi.advanceTimersByTime(150);
+      expect(approve().classList.contains("is-pending")).toBe(true);
+      // My Work's own repaint puts the marks back after its morph.
+      renderMyWork(root, view({ deployments: [run(77)] }), [], NOW + 1000, d);
+      expect(approve().classList.contains("is-pending")).toBe(true);
+      expect(approve().getAttribute("aria-busy")).toBe("true");
+      answer.resolve(null);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(approve().classList.contains("is-pending")).toBe(false);
+      expect(approve().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("ticks at once", async () => {
+    const d = deps();
+    const answer = deferred<unknown>();
+    d.invoke.mockReturnValueOnce(answer.promise);
+    renderMyWork(root, view({ actions: [item("t1")] }), [], NOW, d);
+    row("action:t1").querySelector<HTMLButtonElement>("button.tick")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_close", { id: "t1", how: "done" });
+    // Before the command answers.
+    expect(row("action:t1").classList.contains("todo__row--done")).toBe(true);
+    expect(row("action:t1").querySelector<HTMLElement>("button.tick")!.dataset.action).toBe("todo-reopen");
+    answer.resolve(item("t1", { closed: { ...closed, at: NOW } }));
+    await flush();
+    renderMyWork(root, view({ actions: [item("t1", { closed: { ...closed, at: NOW } })] }), [], NOW, d);
+    expect(row("action:t1").classList.contains("todo__row--done")).toBe(true);
+  });
+
+  it("reopens at once", async () => {
+    const d = deps();
+    const answer = deferred<unknown>();
+    d.invoke.mockReturnValueOnce(answer.promise);
+    renderMyWork(root, view({ actions: [item("t2", { closed })] }), [], NOW, d);
+    row("action:t2").querySelector<HTMLButtonElement>("button.tick")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_reopen", { id: "t2" });
+    expect(row("action:t2").classList.contains("todo__row--done")).toBe(false);
+    answer.resolve(item("t2"));
+    await flush();
+  });
+
+  it("undoes on failure", async () => {
+    const d = deps();
+    const answer = deferred<unknown>();
+    d.invoke.mockReturnValueOnce(answer.promise);
+    renderMyWork(root, view({ actions: [item("t3")] }), [], NOW, d);
+    row("action:t3").querySelector<HTMLButtonElement>("button.tick")!.click();
+    expect(row("action:t3").classList.contains("todo__row--done")).toBe(true);
+    answer.reject("no such action item");
+    await flush();
+    expect(row("action:t3").classList.contains("todo__row--done")).toBe(false);
+    expect(row("action:t3").querySelector<HTMLButtonElement>("button.tick")!.disabled).toBe(false);
+    expect(d.toast).toHaveBeenCalledWith("no such action item");
+  });
+
+  it("keeps the overlay over a work event mid-command", async () => {
+    const d = deps();
+    const answer = deferred<unknown>();
+    d.invoke.mockReturnValueOnce(answer.promise);
+    renderMyWork(root, view({ actions: [item("t4")] }), [], NOW, d);
+    row("action:t4").querySelector<HTMLButtonElement>("button.tick")!.click();
+    // A fresh list in which the item is still open lands while the command runs.
+    renderMyWork(root, view({ actions: [item("t4"), item("t5")] }), [], NOW + 1000, d);
+    expect(row("action:t4").classList.contains("todo__row--done")).toBe(true);
+    expect(row("action:t5").classList.contains("todo__row--done")).toBe(false);
+    answer.resolve(item("t4", { closed: { ...closed, at: NOW } }));
+    await flush();
+  });
+
+  it("keeps a ticked row done after the answer until a list shows it done", async () => {
+    const d = deps();
+    d.invoke.mockResolvedValueOnce(item("t8", { closed: { ...closed, at: NOW } }));
+    renderMyWork(root, view({ actions: [item("t8")] }), [], NOW, d);
+    row("action:t8").querySelector<HTMLButtonElement>("button.tick")!.click();
+    await flush();
+    // Answered, but the list (the phone's mirror, say) has not caught up.
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(true);
+    renderMyWork(root, view({ actions: [item("t8")] }), [], NOW + 1000, d);
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(true);
+    renderMyWork(root, view({ actions: [item("t8", { closed: { ...closed, at: NOW } })] }), [], NOW + 2000, d);
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(true);
+    // The overlay is gone: a later list that has it open again is followed.
+    renderMyWork(root, view({ actions: [item("t8")] }), [], NOW + 3000, d);
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(false);
+  });
+
+  it("follows the list again OVERLAY_HOLD_MS after an answer the list never shows", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = deps();
+      d.invoke.mockResolvedValueOnce(item("t9", { closed: { ...closed, at: NOW } }));
+      renderMyWork(root, view({ actions: [item("t9")] }), [], NOW, d);
+      row("action:t9").querySelector<HTMLButtonElement>("button.tick")!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(row("action:t9").classList.contains("todo__row--done")).toBe(true);
+      await vi.advanceTimersByTimeAsync(OVERLAY_HOLD_MS - 1);
+      expect(row("action:t9").classList.contains("todo__row--done")).toBe(true);
+      // Repainted at the deadline, with no list arriving.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(row("action:t9").classList.contains("todo__row--done")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops the overlay at once when an assistant desktop queued the change", async () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("t10")] }, { role: "assistant" }), [], NOW, d);
+    row("action:t10").querySelector<HTMLButtonElement>("button.tick")!.click();
+    expect(row("action:t10").classList.contains("todo__row--done")).toBe(true);
+    await flush();
+    expect(d.toast).toHaveBeenCalledWith(QUEUED);
+    expect(row("action:t10").classList.contains("todo__row--done")).toBe(false);
+  });
+
+  it("deletes at once", async () => {
+    const d = deps();
+    const answer = deferred<unknown>();
+    renderMyWork(root, view({ actions: [item("t6"), item("t7")] }), [], NOW, d);
+    row("action:t6").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    d.invoke.mockReturnValueOnce(answer.promise);
+    row("action:t6").querySelector<HTMLButtonElement>("[data-action=todo-delete]")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_close", { id: "t6", how: "deleted" });
+    expect(root.querySelector(`.todo__row[data-row="action:t6"]`)).toBeNull();
+    expect(root.querySelector(`.todo__row[data-row="action:t7"]`)).not.toBeNull();
+    answer.resolve(item("t6", { closed: { how: "deleted", by: { kind: "you" }, at: NOW } }));
+    await flush();
+    renderMyWork(root, view({ actions: [item("t6", { closed: { how: "deleted", by: { kind: "you" }, at: NOW } }), item("t7")] }), [], NOW, d);
+    expect(root.querySelector(`.todo__row[data-row="action:t6"]`)).toBeNull();
   });
 });

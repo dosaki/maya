@@ -11,6 +11,7 @@ vi.mock("@tauri-apps/api/app", () => ({ getVersion: () => getVersion() }));
 
 import { defaultKeys, keyBindings, setKeyBindings } from "./keys";
 import { initSettings } from "./settings";
+import { resetPendingForTests } from "./pending";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
@@ -33,6 +34,7 @@ describe("settings flow", () => {
     }
   });
   afterEach(() => {
+    resetPendingForTests();
     for (const remove of added) remove();
     added = [];
   });
@@ -92,6 +94,41 @@ describe("settings flow", () => {
     await flush();
     expect(saved?.colorTheme).toBe("dark");
     expect(document.documentElement.dataset.theme).toBe("dark");
+  });
+
+  it("keeps a waiting button marked across a repaint of the page", async () => {
+    const config = { completedTimeoutMinutes: 30, projectsDir: null, clonesDir: null, notifyOnAwaiting: true, speakNotifications: true, voiceProvider: "builtin", elevenlabsVoiceId: null, listen: false, microphone: null, agent: "claude-code", agentModel: "", reviewPrompt: "", colorTheme: "light" };
+    let finish: (v: string) => void = () => undefined;
+    invoke.mockImplementation((cmd: string, args?: { config?: object }) => {
+      if (cmd === "codex_hook_status") return Promise.resolve(false);
+      if (cmd === "hook_status") return Promise.resolve(true);
+      if (cmd === "get_config") return Promise.resolve({ ...config });
+      if (cmd === "set_config") return Promise.resolve({ ...config, ...args?.config });
+      if (cmd === "voice_selftest") return Promise.resolve(JSON.stringify({ devices: [] }));
+      if (cmd === "list_whisper_models") return Promise.resolve([]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [], names: true });
+      if (cmd === "try_voice") return new Promise<string>((r) => { finish = r; });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await initSettings();
+    await flush();
+    const tryBtn = () => document.querySelector<HTMLButtonElement>("button[data-action=try-voice]")!;
+    expect(tryBtn().getAttribute("data-pending")).toBe("settings-try-voice");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      tryBtn().click();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(tryBtn().classList.contains("is-pending")).toBe(true);
+      const select = document.querySelector<HTMLSelectElement>("select[name=colorTheme]")!;
+      select.value = "dark";
+      select.dispatchEvent(new Event("change"));
+      await vi.advanceTimersByTimeAsync(10);
+      expect(tryBtn().classList.contains("is-pending")).toBe(true);
+      finish("ok");
+      await vi.advanceTimersByTimeAsync(400);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("saves the Start prompt and tells the page, so My Work's Start uses it at once", async () => {
@@ -937,7 +974,8 @@ describe("settings flow", () => {
 
     finishPair("Wrong or expired pairing code.");
     await flush();
-    expect(pair().disabled).toBe(false);
+    // A spinner that showed (the pair took over 150 ms) holds the button 400 ms more.
+    await vi.waitFor(() => expect(pair().disabled).toBe(false), { timeout: 1000 });
     pair().click();
     await flush();
     expect(invoke.mock.calls.filter((c) => c[0] === "network_pair")).toHaveLength(2);

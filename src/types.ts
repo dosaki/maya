@@ -63,9 +63,10 @@ export function formatTokens(n: number): string {
 }
 
 /** A vertical meter along a card's edge, filled to the context percentage. */
-export function compactButton(className = "card__btn"): HTMLButtonElement {
+export function compactButton(className = "card__btn", name?: string): HTMLButtonElement {
   const b = iconButton("compact", "Compact context", className);
   b.dataset.action = "compact";
+  if (name) b.dataset.pending = name;
   b.title = "Compact context: types /compact into the session's terminal";
   return b;
 }

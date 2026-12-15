@@ -18,6 +18,7 @@ import { RUNNING_VERSION, renderReleaseNotes } from "./release-notes";
 import { DEFAULT_ACTION_PROMPT } from "./mywork-model";
 import { DEFAULT_REVIEW_PROMPT } from "./reviewprompt";
 import { updates } from "./update";
+import { pending } from "./pending";
 import { addButton, btn as settingsBtn, card, cardHead, choice, footRow, group, notice, row, screenHead, source, state, toggle } from "./settings-ui";
 
 /** Which network role this Maya plays, and what Settings › Network shows. */
@@ -288,17 +289,17 @@ export interface SettingsHandlers {
   onGitBaseUrl?(url: string): void;
   onGitClone?(p: GitProvider, protocol: "ssh" | "https"): void;
   onGitToken?(p: GitProvider, token: string): void;
-  onGitClearToken?(p: GitProvider): void;
-  onGitTest?(p: GitProvider): void;
-  onInstall(): void;
-  onCodexInstall?(): void;
-  onCodexRemove?(): void;
-  onMcpInstall?(agent: string): void;
-  onMcpRemove?(agent: string): void;
+  onGitClearToken?(p: GitProvider): void | Promise<unknown>;
+  onGitTest?(p: GitProvider): void | Promise<unknown>;
+  onInstall(): void | Promise<unknown>;
+  onCodexInstall?(): void | Promise<unknown>;
+  onCodexRemove?(): void | Promise<unknown>;
+  onMcpInstall?(agent: string): void | Promise<unknown>;
+  onMcpRemove?(agent: string): void | Promise<unknown>;
   onMcpCopy?(agent: string, snippet: string): void;
-  onStatuslineInstall?(): void;
-  onStatuslineRemove?(): void;
-  onRemove(): void;
+  onStatuslineInstall?(): void | Promise<unknown>;
+  onStatuslineRemove?(): void | Promise<unknown>;
+  onRemove(): void | Promise<unknown>;
   onTimeout(minutes: number): void;
   onProjectsDir(path: string): void;
   onNotify(enabled: boolean): void;
@@ -306,8 +307,8 @@ export interface SettingsHandlers {
   onDebugMode?(on: boolean): void;
   onClonesDir(path: string): void;
   onSpeak(enabled: boolean): void;
-  onFullDiskAccess?(): void;
-  onCheckUpdates?(): void;
+  onFullDiskAccess?(): void | Promise<unknown>;
+  onCheckUpdates?(): void | Promise<unknown>;
   onElevenEnabled(on: boolean): void;
   onElevenKey(key: string): void;
   onElevenVoice(voiceId: string): void;
@@ -316,7 +317,7 @@ export interface SettingsHandlers {
   onServerVoice(voice: string): void;
   onServerModel(model: string): void;
   onServerKey(key: string): void;
-  onTryVoice(): void;
+  onTryVoice(): void | Promise<unknown>;
   onVoiceVolume(percent: number): void;
   onListen(on: boolean): void;
   onListenWord?(word: string): void;
@@ -329,7 +330,7 @@ export interface SettingsHandlers {
   onRecognizer(r: Recognizer): void;
   onWhisperModel(id: string): void;
   onDownloadModel(id: string): void;
-  onRemoveModel(id: string): void;
+  onRemoveModel(id: string): void | Promise<unknown>;
   /** Off or Main save immediately, and so does Assistant when credentials are stored; otherwise Assistant only previews the pairing form (see `onPair`). */
   onRole(role: NetworkRole): void;
   /** Reveals the pairing form on an already-paired assistant. */
@@ -339,23 +340,23 @@ export interface SettingsHandlers {
   onMainPort(port: number): void;
   onName(name: string): void;
   /** Opens pairing (mints a code) or, if one is already open, regenerates it. */
-  onRegenerate(): void;
-  onRemoveAssistant(id: string): void;
-  onRemoveMember(key: string): void;
+  onRegenerate(): void | Promise<unknown>;
+  onRemoveAssistant(id: string): void | Promise<unknown>;
+  onRemoveMember(key: string): void | Promise<unknown>;
   onJoinAsk(key: string): void;
-  onJoin(key: string, host: string, port: number): void;
+  onJoin(key: string, host: string, port: number): void | Promise<unknown>;
   onJoinCancel(): void;
   onMakeMain(id: string): void;
   onMirror(id: string, on: boolean): void;
-  onPromote(id: string): void;
+  onPromote(id: string): void | Promise<unknown>;
   onPromoteCancel(): void;
   onRelayJoin(address: string, account: string, password: string): Promise<boolean> | void;
   onRelayForget(): void;
   onNewKeyAsk(): void;
-  onNewKey(): void;
+  onNewKey(): void | Promise<unknown>;
   onNewKeyCancel(): void;
-  onForgetMain(): void;
-  onPair(host: string, port: number, name: string, code: string): void;
+  onForgetMain(): void | Promise<unknown>;
+  onPair(host: string, port: number, name: string, code: string): void | Promise<unknown>;
 }
 
 interface NetworkConfigJson {
@@ -926,7 +927,7 @@ function coralSource(
     const running = h.onCoralTest?.();
     if (!running) return;
     result.textContent = "Testing…";
-    running.then(
+    return running.then(
       (text) => {
         result.textContent = text;
         loadStatuses();
@@ -1331,7 +1332,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
     label: string,
     help: string,
     installed: boolean | null,
-    button: { action: string; text: string; disabled: boolean; onClick: () => void },
+    button: { action: string; text: string; disabled: boolean; onClick: () => void | Promise<unknown> },
   ) => {
     const b = settingsBtn(installed ? "Remove" : "Install", { action: button.action, kind: installed ? "quiet" : "plain", disabled: button.disabled }, button.onClick);
     b.setAttribute("aria-label", button.text);
@@ -1593,7 +1594,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
         if (t) h.onGitToken?.(p, t);
       });
       const controls: HTMLElement[] = [tok];
-      if (status.hasToken) controls.push(settingsBtn("Clear", { action: "git-clear", kind: "quiet" }, () => h.onGitClearToken?.(p)));
+      if (status.hasToken) controls.push(settingsBtn("Clear", { action: "git-clear", key: p, kind: "quiet" }, () => h.onGitClearToken?.(p)));
       rows.push(row({ label: `${GIT_LABEL[p]} token`, help: status.hasToken ? `Saved in ${secretStore()}.` : null, control: controls }));
     } else {
       const env = document.createElement("input");
@@ -1620,7 +1621,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       out.textContent = status.test;
       outcome = out;
     }
-    rows.push(footRow(outcome, settingsBtn("Test", { action: "git-test", disabled: off }, () => h.onGitTest?.(p))));
+    rows.push(footRow(outcome, settingsBtn("Test", { action: "git-test", key: p, disabled: off }, () => h.onGitTest?.(p))));
 
     const c = card(...rows);
     c.classList.add("settings__git");
@@ -1952,14 +1953,14 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
       }));
     }
     if (chosen?.downloaded) {
-      const rm = settingsBtn("Remove", { action: "remove-model", kind: "quiet", disabled: true });
+      const rm = settingsBtn("Remove", { action: "remove-model", key: chosen.id, kind: "quiet", disabled: true });
       rm.dataset.model = chosen.id;
       rm.title = "The model in use cannot be removed; pick another first.";
       listenRows.push(row({ label: chosen.label, control: [state("In use", "on"), rm] }));
     }
     for (const m of model.models) {
       if (!m.downloaded || m.id === model.whisperModel) continue;
-      const rm = settingsBtn(`Remove ${m.label.split(" (")[0]}`, { action: "remove-model", kind: "quiet" }, () => h.onRemoveModel(m.id));
+      const rm = settingsBtn(`Remove ${m.label.split(" (")[0]}`, { action: "remove-model", key: m.id, kind: "quiet" }, () => h.onRemoveModel(m.id));
       rm.dataset.model = m.id;
       listenRows.push(row({ label: m.label, control: [state("Downloaded", "on"), rm] }));
     }
@@ -2314,7 +2315,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
     if (needsCode) {
       actions = settingsBtn(model.networkPairing ? "Pairing…" : "Pair", { action: "pair", kind: "gold", disabled: !!model.networkPairing }, () => {
         if (model.networkPairing) return;
-        h.onPair((model.networkMainHost ?? "").trim(), model.networkMainPort ?? 0, (model.networkName ?? "").trim(), (model.networkCode ?? "").trim());
+        return h.onPair((model.networkMainHost ?? "").trim(), model.networkMainPort ?? 0, (model.networkName ?? "").trim(), (model.networkCode ?? "").trim());
       });
     } else {
       const forget = settingsBtn("Forget main", { action: "forget-main", kind: "danger" }, () => h.onForgetMain());
@@ -2639,6 +2640,7 @@ export async function initSettings(): Promise<void> {
   const paint = () => {
     const focused = focusedField(panel);
     patchPanel(panel, renderSettings(model, handlers));
+    pending.apply(panel);
     if (focused) restoreFocus(panel, focused);
   };
 
@@ -2691,11 +2693,11 @@ export async function initSettings(): Promise<void> {
     onGitTokenKind: (p, kind) => void saveGit(p, (c) => { c.token = kind === "stored" ? { kind: "stored" } : { kind: "env", name: GIT_DEFAULT_ENV[p] }; }),
     onGitEnvName: (p, name) => void saveGit(p, (c) => { c.token = { kind: "env", name }; }),
     onGitToken: (p, token) => void run(async () => { await invoke("store_git_token", { provider: p, token }); await loadGitStatus(); }),
-    onGitClearToken: (p) => void run(async () => { await invoke("clear_git_token", { provider: p }); await loadGitStatus(); }),
+    onGitClearToken: (p) => run(async () => { await invoke("clear_git_token", { provider: p }); await loadGitStatus(); }),
     onGitTest: (p) => {
       setTest(p, "Testing…");
       paint();
-      invoke<string>("test_git_connection", { provider: p })
+      return invoke<string>("test_git_connection", { provider: p })
         .then((login) => setTest(p, `Connected as @${login}`))
         .catch((e) => setTest(p, String(e)))
         .finally(() => { if (!panel.hidden) paint(); });
@@ -2703,7 +2705,7 @@ export async function initSettings(): Promise<void> {
     onCheckUpdates: () => {
       model.updateStatus = "Checking…";
       paint();
-      updates
+      return updates
         .check(true)
         .then((info) => {
           model.updateStatus = info ? `Maya ${info.version} is ${updates.kind() === "self" ? "ready" : "out"}: see the bar above.` : "Up to date.";
@@ -2715,20 +2717,20 @@ export async function initSettings(): Promise<void> {
           if (!panel.hidden) paint();
         });
     },
-    onCodexInstall: () => void run(async () => { model.codexHookInstalled = await invoke<boolean>("install_codex_hook"); }),
-    onCodexRemove: () => void run(async () => { model.codexHookInstalled = await invoke<boolean>("remove_codex_hook"); }),
-    onMcpInstall: (agent) => void run(async () => { await invoke("mcp_install", { agent }); await loadMcp(); }),
-    onMcpRemove: (agent) => void run(async () => { await invoke("mcp_remove", { agent }); await loadMcp(); }),
+    onCodexInstall: () => run(async () => { model.codexHookInstalled = await invoke<boolean>("install_codex_hook"); }),
+    onCodexRemove: () => run(async () => { model.codexHookInstalled = await invoke<boolean>("remove_codex_hook"); }),
+    onMcpInstall: (agent) => run(async () => { await invoke("mcp_install", { agent }); await loadMcp(); }),
+    onMcpRemove: (agent) => run(async () => { await invoke("mcp_remove", { agent }); await loadMcp(); }),
     onMcpCopy: (agent, snippet) => {
       // Copy first, in the click's own turn: WebKit refuses the clipboard once
       // an await has passed. Then put maya-hook where the snippet points.
       void navigator.clipboard?.writeText(snippet);
       void run(() => invoke<void>("mcp_install", { agent }));
     },
-    onStatuslineInstall: () => void run(async () => { model.statusline = await invoke<StatuslineStatus>("install_statusline"); }),
-    onStatuslineRemove: () => void run(async () => { model.statusline = await invoke<StatuslineStatus>("remove_statusline"); }),
-    onInstall: () => void run(async () => { model.hookInstalled = await invoke<boolean>("install_hook"); }),
-    onRemove: () => void run(async () => { model.hookInstalled = await invoke<boolean>("remove_hook"); }),
+    onStatuslineInstall: () => run(async () => { model.statusline = await invoke<StatuslineStatus>("install_statusline"); }),
+    onStatuslineRemove: () => run(async () => { model.statusline = await invoke<StatuslineStatus>("remove_statusline"); }),
+    onInstall: () => run(async () => { model.hookInstalled = await invoke<boolean>("install_hook"); }),
+    onRemove: () => run(async () => { model.hookInstalled = await invoke<boolean>("remove_hook"); }),
     onTimeout: (minutes) => void run(() => saveConfig({ completedTimeoutMinutes: minutes })),
     onProjectsDir: (path) => void run(() => saveConfig({ projectsDir: path || null })),
     onNotify: (enabled) => void run(() => saveConfig({ notifyOnAwaiting: enabled })),
@@ -2740,7 +2742,7 @@ export async function initSettings(): Promise<void> {
       }),
     onClonesDir: (path) => void run(() => saveConfig({ clonesDir: path || null })),
     onSpeak: (enabled) => void run(() => saveConfig({ speakNotifications: enabled })),
-    onFullDiskAccess: () => void run(() => invoke<void>("open_full_disk_access")),
+    onFullDiskAccess: () => run(() => invoke<void>("open_full_disk_access")),
     onElevenEnabled: (on) => void run(async () => { await saveConfig({ elevenlabsEnabled: on }); await loadVoices(); }),
     onElevenKey: (key) => void run(async () => { await invoke("set_elevenlabs_key", { key }); await loadVoices(); }),
     onElevenVoice: (voiceId) => void run(() => saveConfig({ elevenlabsVoiceId: voiceId || null })),
@@ -2749,7 +2751,7 @@ export async function initSettings(): Promise<void> {
     onServerVoice: (voice) => void run(() => saveServer({ voice })),
     onServerModel: (model) => void run(() => saveServer({ model })),
     onServerKey: (key) => void run(async () => { await invoke("set_voice_server_key", { key }); await loadVoices(); }),
-    onTryVoice: () => void run(async () => { model.voiceReport = null; model.voiceReport = await invoke<string>("try_voice"); }),
+    onTryVoice: () => run(async () => { model.voiceReport = null; model.voiceReport = await invoke<string>("try_voice"); }),
     onVoiceVolume: (percent) => void run(() => saveConfig({ voiceVolume: percent })),
     onListen: (on) => void run(async () => { await invoke("voice_listen", { on }); model.listen = on; }),
     onListenWord: (word) => void run(() => saveConfig({ listenWord: word || null })),
@@ -2806,7 +2808,7 @@ export async function initSettings(): Promise<void> {
         }
       });
     },
-    onRemoveModel: (id) => void run(async () => { await invoke("remove_whisper_model", { id }); await loadModels(); }),
+    onRemoveModel: (id) => run(async () => { await invoke("remove_whisper_model", { id }); await loadModels(); }),
     onRole: (role) => {
       // A failed Pair's message belongs to the pairing form; leaving it drops the message.
       if (role !== "assistant") model.networkError = null;
@@ -2829,10 +2831,10 @@ export async function initSettings(): Promise<void> {
       model.networkRepair = true;
       paint();
     },
-    onRegenerate: () => void run(async () => { model.network = await invoke<NetworkStatus>("network_pairing_code"); }),
+    onRegenerate: () => run(async () => { model.network = await invoke<NetworkStatus>("network_pairing_code"); }),
     onMirror: (id, on) => void run(async () => { model.network = await invoke<NetworkStatus>("network_set_mirror", { id, on }); }),
-    onRemoveAssistant: (id) => void run(async () => { model.network = await invoke<NetworkStatus>("network_remove_assistant", { id }); }),
-    onRemoveMember: (key) => void run(async () => { model.network = await invoke<NetworkStatus>("network_remove_member", { key }); }),
+    onRemoveAssistant: (id) => run(async () => { model.network = await invoke<NetworkStatus>("network_remove_assistant", { id }); }),
+    onRemoveMember: (key) => run(async () => { model.network = await invoke<NetworkStatus>("network_remove_member", { key }); }),
     onJoinAsk: (key) => {
       model.devicesJoining = key;
       paint();
@@ -2841,7 +2843,7 @@ export async function initSettings(): Promise<void> {
       model.devicesJoining = null;
       paint();
     },
-    onJoin: (key, host, port) => void run(async () => {
+    onJoin: (key, host, port) => run(async () => {
       model.network = await invoke<NetworkStatus>("network_join", { key, host, port });
       model.devicesJoining = null;
     }),
@@ -2893,12 +2895,12 @@ export async function initSettings(): Promise<void> {
     },
     onNewKey: () => {
       model.networkNewKeyConfirm = false;
-      void run(async () => {
+      return run(async () => {
         model.network = await invoke<NetworkStatus>("network_new_key");
         model.networkPaired = false;
       });
     },
-    onForgetMain: () => void run(async () => {
+    onForgetMain: () => run(async () => {
       model.network = await invoke<NetworkStatus>("network_forget_main");
       model.networkPaired = false;
     }),
@@ -2906,7 +2908,7 @@ export async function initSettings(): Promise<void> {
       if (model.networkPromoting) return;
       model.networkPromoting = true;
       paint();
-      void run(async () => {
+      return run(async () => {
         try {
           model.network = await invoke<NetworkStatus>("network_promote", { id });
           model.networkRole = model.network.role;
@@ -2927,7 +2929,7 @@ export async function initSettings(): Promise<void> {
       model.error = null;
       model.networkError = null;
       paint();
-      void (async () => {
+      return (async () => {
         try {
           model.network = await invoke<NetworkStatus>("network_pair", { host, port, name, code });
           model.networkRole = model.network.role;

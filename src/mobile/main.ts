@@ -196,12 +196,11 @@ async function answer(card: Card, questionIndex: number, pick: Pick, button: Ele
 const myWorkDeps: MyWorkDeps = {
   invoke: (cmd, args) => invoke(cmd, args),
   toast: (text) => showToast(text),
-  review: (pr) => {
+  review: (pr) =>
     invoke("work_review", { pr }).then(
       () => showToast(`Started a review of ${pr.repo} #${pr.number}`),
       (e) => showToast(String(e)),
-    );
-  },
+    ),
   openSession: (t) => openWorkTarget(t, cards, open, showToast),
   startFor: (preset) => {
     closeResume();

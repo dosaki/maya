@@ -112,6 +112,28 @@ function runRow(r: DeploymentRun): TodoRow {
   };
 }
 
+/** What a click on an action item shows until its command answers, by action id. */
+export type Overlay = Map<string, "done" | "open" | "deleted">;
+
+/** `view` with each overlaid action item closed (done or deleted, by you, `now`) or reopened. */
+export function withOverlay(view: WorkView, overlay: Overlay, now: number): WorkView {
+  if (overlay.size === 0) return view;
+  const actions = view.snapshot.actions.map((a): ActionItem => {
+    const mark = overlay.get(a.id);
+    if (!mark) return a;
+    return { ...a, closed: mark === "open" ? null : { how: mark, by: { kind: "you" }, at: now } };
+  });
+  return { ...view, snapshot: { ...view.snapshot, actions } };
+}
+
+/** Whether `view` already shows action `id` as `mark` says: done, open, or deleted (or no longer listed). */
+export function settled(view: WorkView, id: string, mark: "done" | "open" | "deleted"): boolean {
+  const a = view.snapshot.actions.find((x) => x.id === id);
+  if (mark === "deleted") return !a || a.closed?.how === "deleted";
+  if (!a) return false;
+  return mark === "open" ? a.closed == null : a.closed?.how === "done";
+}
+
 /** The rows of the To do list: open ones newest first, then those done in the last day, most recently done first. */
 export function buildTodo(view: WorkView, board: Card[], now: number): TodoRow[] {
   const s = view.snapshot;

@@ -2,6 +2,7 @@
 // the phone, so nothing here may import desktop-only code.
 
 import { formatAge } from "./format";
+import { pending } from "./pending";
 import { promoteLines } from "./promote";
 import type { NetworkStatus } from "./settings";
 
@@ -37,18 +38,18 @@ export interface DevicesModel {
 }
 
 export interface DevicesHandlers {
-  onRemoveMember(key: string): void;
+  onRemoveMember(key: string): void | Promise<unknown>;
   onJoinAsk(key: string): void;
-  onJoin(key: string, host: string, port: number): void;
+  onJoin(key: string, host: string, port: number): void | Promise<unknown>;
   onJoinCancel(): void;
-  onRemoveAssistant(id: string): void;
+  onRemoveAssistant(id: string): void | Promise<unknown>;
   onMakeMain(id: string): void;
   onMirror(id: string, on: boolean): void;
-  onPromote(id: string): void;
+  onPromote(id: string): void | Promise<unknown>;
   onPromoteCancel(): void;
   /** Resolves true once the relay is joined (the password field is then cleared). */
   onRelayJoin?(address: string, account: string, password: string): Promise<boolean> | void;
-  onRelayForget(): void;
+  onRelayForget(): void | Promise<unknown>;
 }
 
 export const DEFAULT_PORT = 4127;
@@ -68,10 +69,14 @@ function button(action: string, text: string, data: { key?: string; id?: string 
   b.dataset.action = action;
   if (data.key !== undefined) b.dataset.key = data.key;
   if (data.id !== undefined) b.dataset.id = data.id;
+  if (WAITS.has(action)) b.dataset.pending = `devices-${action}:${data.key ?? data.id ?? ""}`;
   b.textContent = text;
   b.disabled = disabled;
   return b;
 }
+
+/** The buttons whose click waits on the backend; each repeats per row, so its name carries the row's key or id. */
+const WAITS = new Set(["remove-member", "remove-assistant", "join-confirm", "promote-confirm"]);
 
 /** A row; `data-row` is what a repaint matches it by, so the node survives. */
 function rowEl(id: string): HTMLElement {
@@ -121,7 +126,9 @@ function relayForm(draft: { address: string; account: string; hasPassword: boole
   const form = div("settings__relay-form");
   form.dataset.for = "relay-form";
   form.append(relayInput("address", "Address", "text", draft.address, busy), relayInput("account", "Account", "text", draft.account, busy), relayInput("password", "Password", "password", "", busy));
-  return [form, button("relay-join", busy ? "Joining…" : label, {}, !relayFilled(draft) || busy)];
+  const join = button("relay-join", busy ? "Joining…" : label, {}, !relayFilled(draft) || busy);
+  join.dataset.pending = "relay-join";
+  return [form, join];
 }
 
 /** The group's relay: a form to join one (main, none yet), what the main joined, or where a device goes when away. Null when there is nothing to show. */
@@ -164,7 +171,9 @@ function relayRow(net: NetworkStatus, m: DevicesModel, h: DevicesHandlers): HTML
       extra.push(form);
       actions.append(join);
     }
-    actions.append(button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger"));
+    const forget = button("relay-forget", "Stop using the relay", {}, !!m.relayBusy, "danger");
+    forget.dataset.pending = "devices-relay-forget";
+    actions.append(forget);
   }
   if (m.relayError) {
     const err = div("settings__hint settings__hint--error", m.relayError);
@@ -339,26 +348,30 @@ function delegate(list: HTMLElement, h: DevicesHandlers): void {
     const b = (e.target as Element).closest<HTMLButtonElement>("button[data-action]");
     if (!b || b.disabled || !list.contains(b)) return;
     const { action, key = "", id = "" } = b.dataset;
+    const wait = (fn: () => unknown) => void pending.run(b.dataset.pending, async () => { await fn(); });
     switch (action) {
-      case "remove-member": return h.onRemoveMember(key);
+      case "remove-member": return wait(() => h.onRemoveMember(key));
       case "join": return h.onJoinAsk(key);
       case "join-cancel": return h.onJoinCancel();
       case "join-confirm": {
         const form = b.closest("[data-for=join-form]");
         const host = form?.querySelector<HTMLInputElement>("input[name=join-host]")?.value.trim() ?? "";
         const port = Math.floor(Number(form?.querySelector<HTMLInputElement>("input[name=join-port]")?.value)) || DEFAULT_PORT;
-        return h.onJoin(key, host, port);
+        return wait(() => h.onJoin(key, host, port));
       }
-      case "remove-assistant": return h.onRemoveAssistant(id);
+      case "remove-assistant": return wait(() => h.onRemoveAssistant(id));
       case "make-main": return h.onMakeMain(id);
-      case "promote-confirm": return h.onPromote(id);
+      case "promote-confirm": return wait(() => h.onPromote(id));
       case "promote-cancel": return h.onPromoteCancel();
-      case "relay-forget": return h.onRelayForget();
+      case "relay-forget": return void pending.run("devices-relay-forget", async () => { await h.onRelayForget(); });
       case "relay-join": {
         const form = b.closest(".settings__relay");
         const field = (n: string) => form?.querySelector<HTMLInputElement>(`input[name=relay-${n}]`);
-        const done = h.onRelayJoin?.(field("address")?.value.trim() ?? "", field("account")?.value.trim() ?? "", field("password")?.value ?? "");
-        if (done) void done.then((ok) => {
+        const address = field("address")?.value.trim() ?? "";
+        const account = field("account")?.value.trim() ?? "";
+        const password = field("password")?.value ?? "";
+        const done = pending.run("relay-join", async () => (await h.onRelayJoin?.(address, account, password)) === true);
+        void done.then((ok) => {
           const pw = field("password");
           if (ok && pw) {
             pw.value = "";

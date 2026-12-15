@@ -27,10 +27,11 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, te
   return n;
 }
 
-function button(className: string, action: string, text: string): HTMLButtonElement {
+function button(className: string, action: string, text: string, pendingName?: string): HTMLButtonElement {
   const b = el("button", className, text);
   b.type = "button";
   b.dataset.action = action;
+  if (pendingName) b.dataset.pending = pendingName;
   return b;
 }
 
@@ -42,6 +43,54 @@ export function approvalCount(runs: DeploymentRun[]): number {
 /** `state` without the run `repo`/`runId`, once it has been approved or rejected. */
 export function withoutRun(state: DeploymentState, repo: string, runId: number): DeploymentState {
   return { ...state, runs: state.runs.filter((r) => !(r.repo === repo && r.runId === runId)) };
+}
+
+/** `state` with the run moved to the dismissed list (or back to the waiting runs); `s` itself when the run is not in the other list. */
+export function moveRun(s: DeploymentState, repo: string, runId: number, toDismissed: boolean): DeploymentState {
+  const from = toDismissed ? s.runs : s.dismissed;
+  const run = from.find((r) => r.repo === repo && r.runId === runId);
+  if (!run) return s;
+  const rest = from.filter((r) => r !== run);
+  return toDismissed ? { ...s, runs: rest, dismissed: [run, ...s.dismissed] } : { ...s, runs: [run, ...s.runs], dismissed: rest };
+}
+
+/** What `dismissRun` needs from the app: the backend call, the list it moves rows in, and the repaint. */
+export interface DismissDeps {
+  invoke: (command: string, args: { repo: string; runId: number }) => Promise<unknown>;
+  getState: () => DeploymentState;
+  setState: (s: DeploymentState) => void;
+  paint: () => void;
+  toast: (message: string) => void;
+  ui: RowUi;
+}
+
+/**
+ * Dismiss or Undismiss: the row moves at once and moves back if the backend
+ * refuses, unless a fresh list has replaced it meanwhile. The row stays grey
+ * (busy) until the backend answers.
+ */
+export async function dismissRun(action: { kind: "dismiss" | "undismiss"; repo: string; runId: number }, deps: DismissDeps): Promise<void> {
+  const { repo, runId } = action;
+  const toDismissed = action.kind === "dismiss";
+  const { ui } = deps;
+  if (ui.busy.has(runId)) return;
+  ui.busy.add(runId);
+  ui.errors.delete(runId);
+  deps.setState(moveRun(deps.getState(), repo, runId, toDismissed));
+  deps.paint();
+  try {
+    await deps.invoke(toDismissed ? "deployment_dismiss" : "deployment_undismiss", { repo, runId });
+  } catch (e) {
+    ui.errors.set(runId, String(e));
+    deps.setState(moveRun(deps.getState(), repo, runId, !toDismissed));
+    const s = deps.getState();
+    if (![...s.runs, ...s.dismissed].some((r) => r.repo === repo && r.runId === runId)) deps.toast(String(e));
+    ui.busy.delete(runId);
+    deps.paint();
+    return;
+  }
+  ui.busy.delete(runId);
+  deps.paint();
 }
 
 /** A row; a dismissed one is greyed and only offers Undismiss. */
@@ -56,14 +105,14 @@ function renderRun(run: DeploymentRun, nowMs: number, ui: RowUi, dismissed = fal
   const name = el("span", "pr__name");
   const repo = el("span", "pr__repo", run.repo.split("/").pop() ?? run.repo);
   repo.title = run.repo;
-  const open = button("deploy__link", "open-run", run.workflow);
+  const open = button("deploy__link", "open-run", run.workflow, `deploy-open:${run.runId}`);
   open.title = run.url;
   name.append(repo, open, el("span", "deploy__branch", run.branch));
   line.append(name, el("span", "pr__title", run.title));
   main.append(line);
   if (wait.kind === "blocked") {
     if (wait.by) {
-      const by = button("deploy__link", "open-blocker", `Waiting on ${wait.by.sha.slice(0, 7)} ${wait.by.title}`);
+      const by = button("deploy__link", "open-blocker", `Waiting on ${wait.by.sha.slice(0, 7)} ${wait.by.title}`, `deploy-blocker:${run.runId}`);
       by.title = wait.by.url;
       main.append(by);
     } else {
@@ -80,8 +129,12 @@ function renderRun(run: DeploymentRun, nowMs: number, ui: RowUi, dismissed = fal
     const actions = el("div", "card__actions");
     if (wait.kind === "approval") for (const env of wait.environments) actions.append(el("span", "pr__chip", env.name));
     const buttons = dismissed
-      ? [button("card__btn", "undismiss", "Undismiss")]
-      : [button("card__btn card__btn--quiet", "dismiss", "Dismiss"), button("card__btn", "reject", "Reject"), button("card__btn card__btn--primary", "approve", "Approve")];
+      ? [button("card__btn", "undismiss", "Undismiss", `deploy-undismiss:${run.runId}`)]
+      : [
+          button("card__btn card__btn--quiet", "dismiss", "Dismiss", `deploy-dismiss:${run.runId}`),
+          button("card__btn", "reject", "Reject", `deploy-reject:${run.runId}`),
+          button("card__btn card__btn--primary", "approve", "Approve", `deploy-approve:${run.runId}`),
+        ];
     for (const b of buttons) b.disabled = busy;
     actions.append(...buttons);
     root.append(actions);

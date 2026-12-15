@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { resetPendingForTests } from "./pending";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
@@ -441,3 +442,42 @@ describe("resume flow", () => {
     expect(localStorage.getItem("maya.resume.dir")).toBe("maya");
   });
 });
+
+describe("a Resume row while it waits", () => {
+  it("is named by its session and shows the spinner 150 ms in, also after a repaint", async () => {
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string, args: { dir?: string }) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "get_config") return Promise.resolve({ agent: null });
+      if (cmd === "list_agents") return Promise.resolve({ agents: [], names: true });
+      if (cmd === "list_project_dirs") return Promise.resolve(["maya"]);
+      if (cmd === "list_resumable_sessions") return Promise.resolve(args.dir === "maya" ? [{ id: "a1", title: "T", lastActiveMs: 1, running: false }] : []);
+      if (cmd === "resume_session") return new Promise(() => {});
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openResume();
+    await flush();
+    const dir = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+    dir.value = "maya";
+    dir.dispatchEvent(new Event("change"));
+    await flush();
+    const row = () => document.querySelector<HTMLButtonElement>("button[data-action=resume]")!;
+    expect(row().getAttribute("data-pending")).toBe("resume:a1");
+    vi.useFakeTimers();
+    try {
+      row().click();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(row().classList.contains("is-pending")).toBe(true);
+      // A repaint (the terminal pick changing, say) keeps the mark.
+      const pick = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+      pick.dispatchEvent(new Event("change"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(row().classList.contains("is-pending")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      closeResume();
+    }
+  });
+});
+
+afterEach(() => resetPendingForTests());

@@ -35,10 +35,11 @@ function contextRing(ctx: ContextUsage): HTMLElement {
 }
 
 /** The PR as a small pill, "#97" (or "!12" for a GitLab merge request); it still opens the PR. */
-function prPill(pr: PullRequest): HTMLButtonElement {
+function prPill(pr: PullRequest, sessionId: string): HTMLButtonElement {
   const b = el("button", "card__pr", prRef(pr));
   b.type = "button";
   b.dataset.action = "pr";
+  b.dataset.pending = `card-pr:${sessionId}`;
   b.setAttribute("aria-label", `${pr.forge === "gitlab" ? "MR" : "PR"} ${prRef(pr)}`);
   b.title = `${pr.state} · ${pr.url}`;
   return b;
@@ -63,6 +64,7 @@ export function renderCard(card: Card, nowMs: number, next = 0): HTMLElement {
     const close = el("button", "card__close");
     close.type = "button";
     close.dataset.action = "close";
+    close.dataset.pending = `card-close:${card.sessionId}`;
     close.title = "Close: types /exit, then exit to close the terminal";
     close.setAttribute("aria-label", "Close");
     close.append(iconElement("close", 10));
@@ -105,18 +107,19 @@ export function renderCard(card: Card, nowMs: number, next = 0): HTMLElement {
 
   const facts = el("div", "card__facts");
   if (card.context) facts.append(contextRing(card.context));
-  if (card.pr) facts.append(prPill(card.pr));
+  if (card.pr) facts.append(prPill(card.pr, card.sessionId));
   if (card.usage?.cost) facts.append(el("span", "card__cost", costText(card.usage.cost)));
 
   const actions = el("div", "card__actions");
-  if (capabilitiesOf(card.harness).compact && card.context && card.context.percent >= COMPACT_AT) actions.append(compactButton("card__icon"));
+  if (capabilitiesOf(card.harness).compact && card.context && card.context.percent >= COMPACT_AT) actions.append(compactButton("card__icon", `card-compact:${card.sessionId}`));
   if (!card.machine && (!isLinux() || card.terminal)) {
     const label = isLinux() && card.terminal ? `Open the terminal attached to ${card.terminal}` : "Open terminal";
     const terminal = iconButton("terminal", label, "card__icon");
     terminal.dataset.action = "terminal";
+    terminal.dataset.pending = `card-terminal:${card.sessionId}`;
     actions.append(terminal);
   }
-  const stop = stopButton(card, nowMs, "card__icon", "icon");
+  const stop = stopButton(card, nowMs, "card__icon", "icon", `card-stop:${card.sessionId}`);
   if (stop) actions.append(stop);
 
   const foot = el("footer", "card__foot");

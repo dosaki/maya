@@ -92,7 +92,7 @@ const base: Card = { sessionId: "s", pid: 1, name: "eye-1", cwd: "/x/dev/eye", s
 const asking: Card = { ...base, state: "awaiting", stateSince: 5000,
   awaiting: { kind: "question", detail: "Q?", questions: [{ question: "Q?", header: "H", multiSelect: false, options: [{ label: "A", description: "desc a" }], own: { label: "Type something", row: 1 }, chatRow: 2 }] } };
 const turns: Turn[] = [{ kind: "user", text: "hi" }, { kind: "assistant", text: "hello" }, { kind: "tool", text: "Bash: ls" }, { kind: "peer", text: "from eye" }];
-const handlers = () => ({ onSend: vi.fn(), onTerminal: vi.fn(), onClose: vi.fn(), onPick: vi.fn(), onStop: vi.fn(), onSetOption: vi.fn(), onCycleMode: vi.fn(), onOpenPr: vi.fn(), onRename: vi.fn(), onCommand: vi.fn(), onCompact: vi.fn(), onOpenLink: vi.fn(), onPasteFiles: vi.fn() });
+const handlers = () => ({ onSend: vi.fn(), onTerminal: vi.fn(), onClose: vi.fn(), onPick: vi.fn(), onStop: vi.fn(), onSetOptions: vi.fn(), onCycleMode: vi.fn(), onOpenPr: vi.fn(), onRename: vi.fn(), onCommand: vi.fn(), onCompact: vi.fn(), onOpenLink: vi.fn(), onPasteFiles: vi.fn() });
 
 describe("historyRefetchDue", () => {
   it("always refetches a local card, and a remote one only when its state, state time or snippet moved", () => {
@@ -685,21 +685,20 @@ describe("renderModal", () => {
     const apply = row.querySelector<HTMLButtonElement>("button[data-action=apply]")!;
     expect(apply.disabled).toBe(true);
     apply.click();
-    expect(h.onSetOption).not.toHaveBeenCalled();
+    expect(h.onSetOptions).not.toHaveBeenCalled();
     effort.value = "xhigh";
     effort.dispatchEvent(new Event("change"));
     expect(apply.disabled).toBe(false);
     apply.click();
-    expect(h.onSetOption).toHaveBeenCalledTimes(1);
-    expect(h.onSetOption).toHaveBeenCalledWith("effort", "xhigh");
+    expect(h.onSetOptions).toHaveBeenCalledTimes(1);
+    expect(h.onSetOptions).toHaveBeenCalledWith([["effort", "xhigh"]]);
     expect(effort.value).toBe("");
     expect(apply.disabled).toBe(true);
     model.value = "opus";
     effort.value = "low";
     model.dispatchEvent(new Event("change"));
     apply.click();
-    expect(h.onSetOption).toHaveBeenNthCalledWith(2, "model", "opus");
-    expect(h.onSetOption).toHaveBeenNthCalledWith(3, "effort", "low");
+    expect(h.onSetOptions).toHaveBeenNthCalledWith(2, [["model", "opus"], ["effort", "low"]]);
   });
 
   it("has a Cycle mode button that sends Shift+Tab", () => {
@@ -1642,5 +1641,190 @@ describe("the viewer of a Native session with no card yet", () => {
     expect(live.mounts[1].dispose).toHaveBeenCalledTimes(1);
     expect(host().querySelector(".modal__title")?.textContent).toBe("eye-1");
     closeModal();
+  });
+});
+
+describe("the viewer's buttons wait with a spinner", () => {
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+  const host = () => document.getElementById("modal-host")!;
+  const calls = (cmd: string) => invoke.mock.calls.filter(([c]) => c === cmd);
+  const names = (root: ParentNode) => [...root.querySelectorAll<HTMLElement>("[data-pending]")].map((e) => e.getAttribute("data-pending"));
+
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="modal-host"></div>';
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_history" ? [] : null));
+  });
+
+  it("names each button by what it does and the session", () => {
+    const full: Card = { ...base, sessionId: "v1", state: "working", stateSince: 0, pr: { number: 12, url: "u", state: "open" }, context: { used: 160_000, window: 200_000, percent: 80 } };
+    const root = renderModal({ card: full, turns: [], status: null, draft: "" }, handlers());
+    const by = (sel: string) => root.querySelector(sel)?.getAttribute("data-pending");
+    expect(by("button[data-action=pr]")).toBe("viewer-pr:v1");
+    expect(by("button[data-action=compact]")).toBe("viewer-compact:v1");
+    expect(by("button[data-action=stop]")).toBe("viewer-stop:v1");
+    expect(by("button[data-action=send]")).toBe("viewer-send:v1");
+    expect(by("button[data-action=cycle-mode]")).toBe("viewer-mode:v1");
+    const ask = renderModal({ card: { ...asking, sessionId: "v2" }, turns: [], status: null, draft: "" }, handlers());
+    expect(ask.querySelector("button[data-action=own]")?.getAttribute("data-pending")).toBe("viewer-pick:v2:0:own");
+    expect(ask.querySelector("button[data-action=stop]")?.getAttribute("data-pending")).toBe("viewer-stop:v2");
+    const multi: Card = { ...asking, sessionId: "v3", awaiting: { kind: "question", detail: "Q?", questions: [{ question: "Q?", header: "H", multiSelect: true, options: [{ label: "A", description: "" }] }] } };
+    expect(renderModal({ card: multi, turns: [], status: null, draft: "" }, handlers()).querySelector("button[data-action=options]")?.getAttribute("data-pending")).toBe("viewer-pick-ticks:v3:0");
+  });
+
+  it("names the Apply button and the Open terminal button", () => {
+    const waiting: Card = { ...base, sessionId: "v4", state: "awaiting", stateSince: 5000, awaiting: { kind: "permission", detail: "ok?", questions: [] } };
+    const root = renderModal({ card: waiting, turns: [], status: null, draft: "", agent: { harness: "claude-code", models: [{ id: "m", label: "M", efforts: [] }], efforts: [], modes: [] } }, handlers());
+    expect(names(root)).toContain("viewer-terminal:v4");
+    expect(names(root)).toContain("viewer-apply:v4");
+  });
+
+  it("marks the Send button after paint while send_reply runs, and sends once for two clicks", async () => {
+    let done!: (v: null) => void;
+    invoke.mockImplementation((cmd: string) => (cmd === "send_reply" ? new Promise((r) => { done = r; }) : Promise.resolve(cmd === "session_history" ? [] : null)));
+    await openModal({ ...base, sessionId: "v5" });
+    host().querySelector<HTMLTextAreaElement>(".modal__input")!.value = "hello";
+    const send = () => host().querySelector<HTMLButtonElement>(".modal__composer button[data-action=send]")!;
+    send().click();
+    send().click();
+    await flush();
+    expect(calls("send_reply")).toHaveLength(1);
+    await new Promise((r) => setTimeout(r, 250));
+    expect(send().classList.contains("is-pending")).toBe(true);
+    done(null);
+    await new Promise((r) => setTimeout(r, 600));
+    expect(send().classList.contains("is-pending")).toBe(false);
+    closeModal();
+  });
+
+  it("keeps a choice made while Apply runs, and sends it with the next Apply", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
+    try {
+      const finish: (() => void)[] = [];
+      invoke.mockImplementation((cmd: string) => {
+        if (cmd === "set_session_option") return new Promise<void>((res) => finish.push(() => res()));
+        return Promise.resolve(cmd === "session_history" ? [] : null);
+      });
+      await openModal({ ...base, sessionId: "v7" });
+      await vi.advanceTimersByTimeAsync(0);
+      const sel = (n: string) => host().querySelector<HTMLSelectElement>(`.modal__tweaks select[name=${n}]`)!;
+      const apply = () => host().querySelector<HTMLButtonElement>(".modal__tweaks [data-action=apply]")!;
+      const pick = (n: string) => {
+        const s = sel(n);
+        s.value = s.options[1].value;
+        s.dispatchEvent(new Event("change", { bubbles: true }));
+        return s.value;
+      };
+      const sent = () => calls("set_session_option").map(([, a]) => a as { setting: string; value: string });
+      const model = pick("model");
+      apply().click();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(apply().classList.contains("is-pending")).toBe(true);
+      const effort = pick("effort");
+      expect(apply().disabled).toBe(true);
+      apply().click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent()).toEqual([expect.objectContaining({ setting: "model", value: model })]);
+      expect(sel("effort").value).toBe(effort);
+      finish.shift()!();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(apply().classList.contains("is-pending")).toBe(false);
+      expect(apply().disabled).toBe(false);
+      apply().click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent()).toEqual([expect.objectContaining({ setting: "model", value: model }), expect.objectContaining({ setting: "effort", value: effort })]);
+      finish.shift()!();
+      await vi.advanceTimersByTimeAsync(1000);
+    } finally {
+      closeModal();
+      vi.useRealTimers();
+    }
+  });
+
+  it("names an option row and marks it while its answer is sent", async () => {
+    let done!: (v: null) => void;
+    invoke.mockImplementation((cmd: string) => (cmd === "answer_session" || cmd === "answer_question" ? new Promise((r) => { done = r; }) : Promise.resolve(cmd === "session_history" ? [] : null)));
+    await openModal({ ...asking, sessionId: "v6", stateSince: Date.now() - 5000 });
+    const row = () => host().querySelector<HTMLElement>(".menu__row[data-pick=option]")!;
+    expect(row().getAttribute("data-pending")).toBe("viewer-pick:v6:0:0");
+    expect(host().querySelector(".menu__row[data-pick=chat]")?.getAttribute("data-pending")).toBe("viewer-pick:v6:0:chat");
+    row().click();
+    await new Promise((r) => setTimeout(r, 250));
+    expect(row().classList.contains("is-pending")).toBe(true);
+    done?.(null);
+    closeModal();
+  });
+});
+
+describe("renaming a session in the viewer", () => {
+  const host = () => document.getElementById("modal-host")!;
+  const title = () => host().querySelector(".modal__title")?.textContent;
+  const card: Card = { ...base, sessionId: "rn1", name: "old-name" };
+  let finish!: (v: null) => void;
+  let fail!: (e: unknown) => void;
+
+  async function submit(name: string): Promise<void> {
+    host().querySelector<HTMLElement>(".modal__title")!.click();
+    const input = host().querySelector<HTMLInputElement>("input.modal__title-input")!;
+    input.value = name;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
+    document.body.innerHTML = '<div id="modal-host"></div>';
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "rename_session") return new Promise((res, rej) => { finish = res; fail = rej; });
+      return Promise.resolve(cmd === "session_history" ? [] : null);
+    });
+    await openModal(card);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  afterEach(() => {
+    closeModal();
+    vi.useRealTimers();
+  });
+
+  it("shows the new name at once", async () => {
+    await submit("new-name");
+    expect(title()).toBe("new-name");
+  });
+
+  it("keeps the new name over a stale card", async () => {
+    await submit("new-name");
+    refreshModal([{ ...card, stateSince: 99, state: "working" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(title()).toBe("new-name");
+  });
+
+  it("drops the hold when the board catches up or after 10 s", async () => {
+    await submit("new-name");
+    refreshModal([{ ...card, name: "new-name" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    refreshModal([{ ...card, name: "newer" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(title()).toBe("newer");
+    await submit("again");
+    expect(title()).toBe("again");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(title()).toBe("newer");
+  });
+
+  it("puts the name back on failure", async () => {
+    await submit("new-name");
+    fail("rename refused");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(title()).toBe("old-name");
+    expect(host().querySelector(".modal__status")?.textContent).toContain("rename refused");
+  });
+
+  it("keeps the success status", async () => {
+    await submit("new-name");
+    finish(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host().querySelector(".modal__status")?.textContent).toContain("Renamed to new-name");
   });
 });
