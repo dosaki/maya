@@ -29,7 +29,9 @@ export function makePending(root: () => ParentNode = () => document): Pending {
         if (marked) continue;
         // A morph strips our marks and the stored value with them: the fresh
         // render's own `disabled` is the truth then.
-        el.setAttribute("data-pending-was-disabled", (el as HTMLButtonElement).disabled ? "1" : "0");
+        if (!el.hasAttribute("data-pending-was-disabled")) {
+          el.setAttribute("data-pending-was-disabled", (el as HTMLButtonElement).disabled ? "1" : "0");
+        }
         (el as HTMLButtonElement).disabled = true;
         el.setAttribute("aria-busy", "true");
         el.classList.add("is-pending");
@@ -42,8 +44,6 @@ export function makePending(root: () => ParentNode = () => document): Pending {
     }
   }
 
-  const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
   async function run<T>(name: string | undefined, work: () => Promise<T>): Promise<T | undefined> {
     if (name === undefined) return work();
     if (running.has(name)) return undefined;
@@ -52,18 +52,21 @@ export function makePending(root: () => ParentNode = () => document): Pending {
       shown.set(name, Date.now());
       apply(root());
     }, SHOW_AFTER_MS);
+    const clear = () => {
+      shown.delete(name);
+      running.delete(name);
+      apply(root());
+    };
     try {
       return await work();
     } finally {
       clearTimeout(timer);
       const since = shown.get(name);
-      if (since !== undefined) {
-        const left = since + MIN_SHOWN_MS - Date.now();
-        if (left > 0) await wait(left);
-        shown.delete(name);
-        apply(root());
+      if (since === undefined) running.delete(name);
+      else {
+        // The caller gets its result now; the spinner and the guard stay for the hold.
+        setTimeout(clear, Math.max(0, since + MIN_SHOWN_MS - Date.now()));
       }
-      running.delete(name);
     }
   }
 

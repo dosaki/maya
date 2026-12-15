@@ -142,6 +142,49 @@ describe("pending", () => {
     expect(btn().disabled).toBe(true);
   });
 
+  it("settles run when work settles, while the mark stays for the hold", async () => {
+    const p = make();
+    const d = deferred();
+    let settled = false;
+    void p.run("x", () => d.promise).then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(200);
+    d.resolve("ok");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(true);
+    await vi.advanceTimersByTimeAsync(349);
+    expect(btn().classList.contains("is-pending")).toBe(true);
+    expect(p.running("x")).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(btn().classList.contains("is-pending")).toBe(false);
+    expect(p.running("x")).toBe(false);
+  });
+
+  it("rejects run at once on failure, too", async () => {
+    const p = make();
+    const d = deferred();
+    let rejected = false;
+    p.run("x", () => d.promise).catch(() => (rejected = true));
+    await vi.advanceTimersByTimeAsync(200);
+    d.reject(new Error("boom"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rejected).toBe(true);
+    expect(btn().classList.contains("is-pending")).toBe(true);
+  });
+
+  it("keeps the stored disabled value when a repaint only dropped the class", async () => {
+    const p = make();
+    const d = deferred();
+    void p.run("x", () => d.promise);
+    await vi.advanceTimersByTimeAsync(200);
+    btn().classList.remove("is-pending");
+    p.apply(document.body);
+    expect(btn().classList.contains("is-pending")).toBe(true);
+    d.resolve("ok");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(btn().classList.contains("is-pending")).toBe(false);
+    expect(btn().disabled).toBe(false);
+  });
+
   it("runs work without a name", async () => {
     const p = make();
     const w = vi.fn(async () => 7);

@@ -13,7 +13,12 @@ function block(selector: string, from = 0): string {
 
 describe("a button waiting on Maya", () => {
   it("shows a progress cursor", () => {
-    expect(block(".is-pending")).toContain("cursor: progress");
+    expect(block(".is-pending, .is-pending:disabled")).toContain("cursor: progress !important");
+  });
+
+  it("keeps full opacity against the :disabled rules, and a ring over a Send button's glyph", () => {
+    expect(block(".is-pending, .is-pending:disabled")).toContain("opacity: 1 !important");
+    expect(block(".is-pending::after")).toContain('content: "" !important');
   });
 
   it("hides its children and spins a ring", () => {
@@ -25,6 +30,7 @@ describe("a button waiting on Maya", () => {
     const media = css.indexOf("@media (prefers-reduced-motion: reduce) {\n  .is-pending");
     expect(media).toBeGreaterThan(-1);
     const inner = css.slice(media, css.indexOf("\n}", media));
+    expect(inner).toMatch(/\.is-pending:disabled \{ opacity: \.7 !important/);
     expect(inner).toMatch(/\.is-pending::after \{[^}]*animation: none/);
   });
 });
