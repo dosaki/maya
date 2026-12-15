@@ -37,6 +37,9 @@ describe("a button waiting on Maya", () => {
     expect(block(`${sel}::after`)).toContain('content: "⏎" !important');
     expect(block(`${sel}::after`)).toContain("position: static");
     expect(block(`${sel}::before`)).toContain("maya-spin");
+    const media = css.indexOf("@media (prefers-reduced-motion: reduce) {\n  .is-pending");
+    const inner = css.slice(media, css.indexOf("\n}", media));
+    expect(inner).toMatch(/\[data-action=send\]\.is-pending::before \{[^}]*animation: none/);
   });
 
   it("stops the ring under reduced motion", () => {
