@@ -12,7 +12,7 @@ import { renderCard } from "./card";
 import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
-import { addressPrompt, buildTodo, startPreset, taskText, TODO_TYPE, withOverlay, type OpenTarget, type Overlay, type TodoRow } from "./mywork-model";
+import { addressPrompt, buildTodo, startPreset, taskText, TODO_TYPE, settled, withOverlay, type OpenTarget, type Overlay, type TodoRow } from "./mywork-model";
 import { pending, pendingName } from "./pending";
 import type { NewSessionPreset, SendTo } from "./newsession";
 import { matchesSearch, matchesTodo } from "./search";
@@ -82,6 +82,11 @@ export const TOO_OLD = "Your main Maya is too old for My Work.";
 export const ON_THE_MAIN = "Answer it on the main";
 /** What a change says when it waits on an assistant for its main. */
 export const QUEUED = "Saved; it shows when the main Maya is back.";
+/**
+ * How long an answered tick, reopen or delete keeps showing when no list
+ * shows it yet (the phone's, or an assistant's, comes after the answer).
+ */
+export const OVERLAY_HOLD_MS = 5_000;
 /** The add line's spinner name. */
 const ADD_NAME = "work-add";
 
@@ -109,6 +114,8 @@ interface Ui {
   placed: Set<string>;
   /** Action items shown done, open or deleted until their command answers, by id. */
   overlay: Overlay;
+  /** Overlay entries whose command has answered: each ends when a list shows it, or at its timer. */
+  overlayHolds: Map<string, ReturnType<typeof setTimeout>>;
 }
 
 type Pair = "active" | "rest";
@@ -192,11 +199,12 @@ function given(v: string | undefined): string | null {
 export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
   let page = pages.get(root);
   if (!page) {
-    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active", placed: new Set(), overlay: new Map() } };
+    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active", placed: new Set(), overlay: new Map(), overlayHolds: new Map() } };
     pages.set(root, page);
     wire(root, page);
   }
   Object.assign(page, { view, board, now, deps, opts });
+  if (view) for (const id of [...page.ui.overlayHolds.keys()]) if (settled(view, id, page.ui.overlay.get(id)!)) dropOverlay(page, id);
   paint(root, page);
 }
 
@@ -641,6 +649,25 @@ function goneRow(r: TodoRow, now: number): HTMLElement {
   return row;
 }
 
+function dropOverlay(page: Page, id: string): void {
+  const timer = page.ui.overlayHolds.get(id);
+  if (timer !== undefined) clearTimeout(timer);
+  page.ui.overlayHolds.delete(id);
+  page.ui.overlay.delete(id);
+}
+
+/** Keeps an answered overlay entry until a list shows it (see `renderMyWork`), or `OVERLAY_HOLD_MS`. */
+function holdOverlay(root: HTMLElement, page: Page, id: string): void {
+  page.ui.overlayHolds.set(
+    id,
+    setTimeout(() => {
+      page.ui.overlayHolds.delete(id);
+      page.ui.overlay.delete(id);
+      paint(root, page);
+    }, OVERLAY_HOLD_MS),
+  );
+}
+
 /** What `run` does besides the command: an action item shown changed until it answers, and what to do once it has. */
 interface RunWith {
   overlay?: [id: string, mark: "done" | "open" | "deleted"];
@@ -649,21 +676,26 @@ interface RunWith {
 
 /**
  * Runs a command for `key` under the spinner `name`, holding the row's
- * buttons until it answers, and showing its `overlay` until then; a
- * refusal is shown, and so is a change a desktop assistant queued (it
- * answers no item) until its main is back. False when it failed or was
- * not run.
+ * buttons until it answers, and showing its `overlay` until a list shows
+ * the change (or `OVERLAY_HOLD_MS`); a refusal is shown and its overlay
+ * dropped, and so is a change a desktop assistant queued (it answers no
+ * item) until its main is back. False when it failed or was not run.
  */
 async function run(root: HTMLElement, page: Page, key: string, name: string | undefined, cmd: string, args: Record<string, unknown>, { overlay, onDone }: RunWith = {}): Promise<boolean> {
   if (page.ui.busy.has(key) || (name !== undefined && pending.running(name))) return false;
   page.ui.busy.add(key);
-  if (overlay) page.ui.overlay.set(...overlay);
+  if (overlay) {
+    dropOverlay(page, overlay[0]);
+    page.ui.overlay.set(...overlay);
+  }
   paint(root, page);
+  let hold = false;
   try {
     const answer = await pending.run(name, () => page.deps.invoke(cmd, args).then((item) => ({ item })));
     if (!answer) return false;
     // The phone's commands answer nothing either way; the main shows its change.
     if (answer.item == null && cmd !== "work_deployment" && page.view?.role === "assistant" && !phone(page)) page.deps.toast(QUEUED);
+    else hold = true;
     onDone?.(answer.item);
     return true;
   } catch (e) {
@@ -671,7 +703,10 @@ async function run(root: HTMLElement, page: Page, key: string, name: string | un
     return false;
   } finally {
     page.ui.busy.delete(key);
-    if (overlay) page.ui.overlay.delete(overlay[0]);
+    if (overlay) {
+      if (hold && !(page.view && settled(page.view, ...overlay))) holdOverlay(root, page, overlay[0]);
+      else dropOverlay(page, overlay[0]);
+    }
     paint(root, page);
   }
 }

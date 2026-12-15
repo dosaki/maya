@@ -126,6 +126,14 @@ export function withOverlay(view: WorkView, overlay: Overlay, now: number): Work
   return { ...view, snapshot: { ...view.snapshot, actions } };
 }
 
+/** Whether `view` already shows action `id` as `mark` says: done, open, or deleted (or no longer listed). */
+export function settled(view: WorkView, id: string, mark: "done" | "open" | "deleted"): boolean {
+  const a = view.snapshot.actions.find((x) => x.id === id);
+  if (mark === "deleted") return !a || a.closed?.how === "deleted";
+  if (!a) return false;
+  return mark === "open" ? a.closed == null : a.closed?.how === "done";
+}
+
 /** The rows of the To do list: open ones newest first, then those done in the last day, most recently done first. */
 export function buildTodo(view: WorkView, board: Card[], now: number): TodoRow[] {
   const s = view.snapshot;

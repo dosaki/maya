@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { actionPrompt, addressPrompt, buildTodo, openSession, startPreset, taskText, TICK_HINT, withOverlay, type Overlay } from "./mywork-model";
+import { actionPrompt, addressPrompt, buildTodo, openSession, startPreset, taskText, settled, TICK_HINT, withOverlay, type Overlay } from "./mywork-model";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -278,5 +278,29 @@ describe("withOverlay", () => {
     const before = structuredClone(v);
     withOverlay(v, new Map([["a", "done"], ["b", "open"]]) as Overlay, NOW);
     expect(v).toEqual(before);
+  });
+});
+
+describe("settled", () => {
+  const v = view({ actions: [item("open"), item("done", { closed: { how: "done", by: { kind: "you" }, at: NOW } }), item("del", { closed: { how: "deleted", by: { kind: "you" }, at: NOW } })] });
+
+  it("done when the view has the item done", () => {
+    expect(settled(v, "done", "done")).toBe(true);
+    expect(settled(v, "open", "done")).toBe(false);
+    expect(settled(v, "del", "done")).toBe(false);
+    expect(settled(v, "missing", "done")).toBe(false);
+  });
+
+  it("open when the view has the item open", () => {
+    expect(settled(v, "open", "open")).toBe(true);
+    expect(settled(v, "done", "open")).toBe(false);
+    expect(settled(v, "missing", "open")).toBe(false);
+  });
+
+  it("deleted when the view has the item deleted, or has it no more", () => {
+    expect(settled(v, "del", "deleted")).toBe(true);
+    expect(settled(v, "missing", "deleted")).toBe(true);
+    expect(settled(v, "open", "deleted")).toBe(false);
+    expect(settled(v, "done", "deleted")).toBe(false);
   });
 });

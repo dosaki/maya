@@ -3,7 +3,7 @@ import { cardActionFor } from "./actions";
 import { renderCard } from "./card";
 import { makeClickGuard, paintUnder, targetKey } from "./clickguard";
 import { actionPrompt, TICK_HINT } from "./mywork-model";
-import { HOLD_MS, myWorkCount, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
+import { HOLD_MS, myWorkCount, OVERLAY_HOLD_MS, QUEUED, renderMyWork, type MyWorkDeps } from "./mywork";
 import type { NewSessionPreset } from "./newsession";
 import { candidateOf } from "./session-fit";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
@@ -950,6 +950,52 @@ describe("My Work's buttons wait with a spinner, and its ticks show at once", ()
     expect(row("action:t5").classList.contains("todo__row--done")).toBe(false);
     answer.resolve(item("t4", { closed: { ...closed, at: NOW } }));
     await flush();
+  });
+
+  it("keeps a ticked row done after the answer until a list shows it done", async () => {
+    const d = deps();
+    d.invoke.mockResolvedValueOnce(item("t8", { closed: { ...closed, at: NOW } }));
+    renderMyWork(root, view({ actions: [item("t8")] }), [], NOW, d);
+    row("action:t8").querySelector<HTMLButtonElement>("button.tick")!.click();
+    await flush();
+    // Answered, but the list (the phone's mirror, say) has not caught up.
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(true);
+    renderMyWork(root, view({ actions: [item("t8")] }), [], NOW + 1000, d);
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(true);
+    renderMyWork(root, view({ actions: [item("t8", { closed: { ...closed, at: NOW } })] }), [], NOW + 2000, d);
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(true);
+    // The overlay is gone: a later list that has it open again is followed.
+    renderMyWork(root, view({ actions: [item("t8")] }), [], NOW + 3000, d);
+    expect(row("action:t8").classList.contains("todo__row--done")).toBe(false);
+  });
+
+  it("follows the list again OVERLAY_HOLD_MS after an answer the list never shows", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = deps();
+      d.invoke.mockResolvedValueOnce(item("t9", { closed: { ...closed, at: NOW } }));
+      renderMyWork(root, view({ actions: [item("t9")] }), [], NOW, d);
+      row("action:t9").querySelector<HTMLButtonElement>("button.tick")!.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(row("action:t9").classList.contains("todo__row--done")).toBe(true);
+      await vi.advanceTimersByTimeAsync(OVERLAY_HOLD_MS - 1);
+      expect(row("action:t9").classList.contains("todo__row--done")).toBe(true);
+      // Repainted at the deadline, with no list arriving.
+      await vi.advanceTimersByTimeAsync(1);
+      expect(row("action:t9").classList.contains("todo__row--done")).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("drops the overlay at once when an assistant desktop queued the change", async () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("t10")] }, { role: "assistant" }), [], NOW, d);
+    row("action:t10").querySelector<HTMLButtonElement>("button.tick")!.click();
+    expect(row("action:t10").classList.contains("todo__row--done")).toBe(true);
+    await flush();
+    expect(d.toast).toHaveBeenCalledWith(QUEUED);
+    expect(row("action:t10").classList.contains("todo__row--done")).toBe(false);
   });
 
   it("deletes at once", async () => {
