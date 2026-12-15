@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import styles from "./styles.css?raw";
 
-const css = "\n" + styles;
+// Windows checks the stylesheet out with CRLF line ends.
+const css = "\n" + styles.replace(/\r\n/g, "\n");
 
 /** The text between the braces of the first rule, at line start, whose selector is exactly `selector`. */
 function block(selector: string, from = 0): string {

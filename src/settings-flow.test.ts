@@ -974,7 +974,8 @@ describe("settings flow", () => {
 
     finishPair("Wrong or expired pairing code.");
     await flush();
-    expect(pair().disabled).toBe(false);
+    // A spinner that showed (the pair took over 150 ms) holds the button 400 ms more.
+    await vi.waitFor(() => expect(pair().disabled).toBe(false), { timeout: 1000 });
     pair().click();
     await flush();
     expect(invoke.mock.calls.filter((c) => c[0] === "network_pair")).toHaveLength(2);
