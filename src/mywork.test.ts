@@ -582,6 +582,32 @@ describe("My Work's buttons offer the running session that fits", () => {
     expect(d.startFor).not.toHaveBeenCalled();
   });
 
+  it("Review with no running session waits with a spinner and drops a second click", async () => {
+    vi.useFakeTimers();
+    try {
+      const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR.") };
+      let started!: () => void;
+      d.review = vi.fn(() => new Promise<void>((r) => (started = r)));
+      renderMyWork(root, view({ prs: [pr(1)] }), [], NOW, d);
+      const button = () => row(pr(1).url).querySelector<HTMLButtonElement>("[aria-label=Review]")!;
+      button().click();
+      expect(d.review).toHaveBeenCalledTimes(1);
+      // A second click before the spinner shows, past the click guard's window.
+      vi.setSystemTime(Date.now() + 1000);
+      button().click();
+      expect(d.review).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(button().classList.contains("is-pending")).toBe(true);
+      expect(button().getAttribute("aria-busy")).toBe("true");
+      started();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(button().classList.contains("is-pending")).toBe(false);
+      expect(button().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("Review when no rule matched but sessions run asks the brain in the form", async () => {
     const d = { ...deps(), reviewPrompt: vi.fn(async () => "Review this PR."), pickSession: vi.fn(async () => null) };
     const other = card("other", { cwd: "/Users/x/dev/other" });

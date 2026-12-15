@@ -325,7 +325,7 @@ function openWorkSession(t: OpenTarget): void {
 const myWorkDeps: MyWorkDeps = {
   invoke: (cmd, args) => invoke(cmd, args),
   toast: (text) => showToast(text),
-  review: (pr) => void startReview(pr).catch((e) => showToast(String(e))),
+  review: (pr) => startReview(pr).catch((e) => showToast(String(e))),
   // An assistant reviews from its own forge list, which may lack the main's PR.
   canReview: (pr) => work?.role !== "assistant" || reviews.prs.some((p) => p.forge === pr.forge && p.repo === pr.repo && p.number === pr.number),
   openSession: openWorkSession,

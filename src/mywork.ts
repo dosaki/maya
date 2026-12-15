@@ -23,8 +23,8 @@ export interface MyWorkDeps {
   /** A Tauri command; every change to the list goes through one. */
   invoke(cmd: string, args?: Record<string, unknown>): Promise<unknown>;
   toast(text: string): void;
-  /** Review a PR as the Pull Requests tab's Review button does. */
-  review(pr: ReviewPr): void;
+  /** Review a PR as the Pull Requests tab's Review button does; settles when the review has started or failed. */
+  review(pr: ReviewPr): Promise<unknown>;
   /**
    * Whether this Maya can review `pr` itself: a desktop assistant reviews
    * only a PR on its own list. Always, when not given.
@@ -873,7 +873,11 @@ async function review(root: HTMLElement, page: Page, key: string, name: string |
   const { deps } = page;
   const task: FitTask = { kind: "review", pr, clonesDir: deps.clonesDir?.() ?? null };
   const fit = fitSessions(task, page.board);
-  if (!deps.reviewPrompt || (!fit.matched && !needsCheck(fit))) return deps.review(pr);
+  if (!deps.reviewPrompt || (!fit.matched && !needsCheck(fit))) {
+    // No form: the review starts at once, and the button waits on it.
+    await pending.run(name, () => deps.review(pr)).catch((e) => deps.toast(String(e)));
+    return;
+  }
   if (page.ui.busy.has(key) || (name !== undefined && pending.running(name))) return;
   page.ui.busy.add(key);
   paint(root, page);
