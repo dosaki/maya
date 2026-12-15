@@ -26,7 +26,14 @@ export function makePending(root: () => ParentNode = () => document): Pending {
       const name = el.getAttribute("data-pending") ?? "";
       const marked = el.classList.contains("is-pending");
       if (shown.has(name)) {
-        if (marked) continue;
+        if (marked) {
+          // Its owner re-enabled it meanwhile (a failed send): that is the truth to restore.
+          if (!(el as HTMLButtonElement).disabled) {
+            el.setAttribute("data-pending-was-disabled", "0");
+            (el as HTMLButtonElement).disabled = true;
+          }
+          continue;
+        }
         // A morph strips our marks and the stored value with them: the fresh
         // render's own `disabled` is the truth then.
         if (!el.hasAttribute("data-pending-was-disabled")) {

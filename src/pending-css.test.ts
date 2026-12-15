@@ -26,6 +26,12 @@ describe("a button waiting on Maya", () => {
     expect(block(".is-pending::after")).toContain("maya-spin");
   });
 
+  it("keeps a menu row's text and puts the ring at its right end", () => {
+    expect(block(".menu__row.is-pending")).toContain("color: inherit !important");
+    expect(block(".menu__row.is-pending > *")).toContain("visibility: visible !important");
+    expect(block(".menu__row.is-pending::after")).toContain("inset: 0 .75em 0 auto");
+  });
+
   it("stops the ring under reduced motion", () => {
     const media = css.indexOf("@media (prefers-reduced-motion: reduce) {\n  .is-pending");
     expect(media).toBeGreaterThan(-1);

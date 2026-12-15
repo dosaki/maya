@@ -711,6 +711,10 @@ body { margin: 0; background: var(--bg); }
 .is-pending, .is-pending:disabled { position: relative; color: transparent !important; cursor: progress !important; opacity: 1 !important; }
 .is-pending > * { visibility: hidden; }
 .is-pending::after { content: "" !important; font-size: inherit !important; position: absolute; inset: 0; margin: auto; width: 1em; height: 1em; border: 2px solid var(--pending-ring, var(--text)); border-right-color: transparent; border-radius: 50%; animation: maya-spin 0.8s linear infinite; }
+/* A menu row waiting: its text stays, the ring sits at its right end. */
+.menu__row.is-pending { color: inherit !important; }
+.menu__row.is-pending > * { visibility: visible !important; }
+.menu__row.is-pending::after { inset: 0 .75em 0 auto; margin: auto 0; }
 .card__btn--primary, .settings__btn--gold, .todo__btn--primary { --pending-ring: var(--on-gold); }
 @media (prefers-reduced-motion: reduce) {
   .is-pending, .is-pending:disabled { opacity: .7 !important; }

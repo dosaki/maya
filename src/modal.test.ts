@@ -1696,4 +1696,18 @@ describe("the viewer's buttons wait with a spinner", () => {
     expect(send().classList.contains("is-pending")).toBe(false);
     closeModal();
   });
+
+  it("names an option row and marks it while its answer is sent", async () => {
+    let done!: (v: null) => void;
+    invoke.mockImplementation((cmd: string) => (cmd === "answer_session" || cmd === "answer_question" ? new Promise((r) => { done = r; }) : Promise.resolve(cmd === "session_history" ? [] : null)));
+    await openModal({ ...asking, sessionId: "v6", stateSince: Date.now() - 5000 });
+    const row = () => host().querySelector<HTMLElement>(".menu__row[data-pick=option]")!;
+    expect(row().getAttribute("data-pending")).toBe("viewer-pick:v6:0:0");
+    expect(host().querySelector(".menu__row[data-pick=chat]")?.getAttribute("data-pending")).toBe("viewer-pick:v6:0:chat");
+    row().click();
+    await new Promise((r) => setTimeout(r, 250));
+    expect(row().classList.contains("is-pending")).toBe(true);
+    done?.(null);
+    closeModal();
+  });
 });

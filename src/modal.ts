@@ -767,8 +767,12 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
       const { questionIndex, pick } = (ev as CustomEvent<MenuPick>).detail;
       h.onPick(questionIndex, pick, ev.target as HTMLElement);
     });
-    // Only the Send buttons are marked: a row is not a button.
     const q = m.next ?? 0;
+    for (const row of menu.querySelectorAll<HTMLElement>("[data-action=pick]")) {
+      const kind = row.dataset.pick;
+      if (kind === "option") row.dataset.pending = pickName(m.card, q, { kind: "option", index: Number(row.dataset.index) });
+      else if (kind === "chat") row.dataset.pending = pickName(m.card, q, { kind: "chat" });
+    }
     menu.querySelector("button[data-action=own]")?.setAttribute("data-pending", pickName(m.card, q, { kind: "own", text: "" }));
     menu.querySelector("button[data-action=options]")?.setAttribute("data-pending", pickName(m.card, q, { kind: "options", indexes: [] }));
     if (stop) menu.querySelector(".menu__foot")?.append(stop);

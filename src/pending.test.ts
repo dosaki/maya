@@ -75,6 +75,35 @@ describe("pending", () => {
     expect(btn().hasAttribute("aria-busy")).toBe(false);
   });
 
+  it("ends enabled when its owner re-enabled it during the run (a failed send)", async () => {
+    const p = make();
+    const d = deferred();
+    btn().disabled = true;
+    void p.run("x", () => d.promise).catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(btn().disabled).toBe(true);
+    btn().disabled = false;
+    p.apply(document.body);
+    expect(btn().disabled).toBe(true);
+    d.reject(new Error("no"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(btn().classList.contains("is-pending")).toBe(false);
+    expect(btn().disabled).toBe(false);
+  });
+
+  it("ends disabled when its owner kept it disabled (Stop after a send)", async () => {
+    const p = make();
+    const d = deferred();
+    btn().disabled = true;
+    void p.run("x", () => d.promise);
+    await vi.advanceTimersByTimeAsync(150);
+    p.apply(document.body);
+    d.resolve("ok");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(btn().classList.contains("is-pending")).toBe(false);
+    expect(btn().disabled).toBe(true);
+  });
+
   it("ignores a second run while one runs", async () => {
     const p = make();
     const d = deferred();
