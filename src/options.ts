@@ -18,7 +18,7 @@ export const OPEN_DELAY_MS = 1000;
  * On a multi-select question the answers are boxes to tick, `ticked` the
  * ones ticked so far, and Send fires them together.
  */
-export function renderOptions(card: Card, next: number, opts: { descriptions: boolean; enabled: boolean; numbered?: boolean; label?: boolean; ticked?: number[] }): HTMLElement | null {
+export function renderOptions(card: Card, next: number, opts: { descriptions: boolean; enabled: boolean; numbered?: boolean; label?: boolean; ticked?: number[]; pendingPrefix?: string }): HTMLElement | null {
   const aw = card.awaiting;
   if (card.state !== "awaiting" || !aw) return null;
   const q = aw.questions[next];
@@ -44,6 +44,7 @@ export function renderOptions(card: Card, next: number, opts: { descriptions: bo
     btn.dataset.q = String(next);
     btn.dataset.opt = String(i);
     btn.title = o.description;
+    if (!q.multiSelect) btn.dataset.pending = `${opts.pendingPrefix ?? "card-pick"}:${card.sessionId}:${next}:${i}`;
     btn.disabled = !opts.enabled;
     if (q.multiSelect) {
       btn.classList.toggle("options__btn--on", on);

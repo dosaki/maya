@@ -9,6 +9,7 @@ import { bannerCard, endedText, localNativeCard, openStarted, setNativeOpener } 
 import { closeNewSession, openNewSession } from "./newsession";
 import { closeResume, openResume, openResumeAt } from "./resume";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "./options";
+import { pending, pendingName } from "./pending";
 import { makeProgress } from "./progress";
 import { approvalCount, deploymentActionFor, renderDeployments, withoutRun, type RowUi } from "./deployments";
 import { makeReviewsView, OPEN_SETTINGS_GROUP, reviewActionFor, waitingCount, type ReviewUi } from "./reviews";
@@ -65,11 +66,11 @@ let workRetry: ReturnType<typeof setTimeout> | undefined;
 const panes = makePanes<Tab>(
   () => tabs?.current() ?? null,
   {
-    sessions: drawBoard,
-    mywork: drawMyWork,
-    reviews: drawReviews,
-    issues: drawWorkItems,
-    deployments: drawDeployments,
+    sessions: () => { drawBoard(); pending.apply(document.getElementById("board")); },
+    mywork: () => { drawMyWork(); pending.apply(document.getElementById("mywork")); },
+    reviews: () => { drawReviews(); pending.apply(document.getElementById("reviews")); },
+    issues: () => { drawWorkItems(); pending.apply(document.getElementById("issues")); },
+    deployments: () => { drawDeployments(); pending.apply(document.getElementById("deployments")); },
   },
   coveredBy(sessionWindowOpen),
 );
@@ -371,36 +372,38 @@ function openNative(pid: number): boolean {
 }
 
 /** Brings forward the terminal of the local session `pid`. */
-async function focus(pid: number): Promise<void> {
+async function focus(pid: number, name?: string): Promise<void> {
   if (openNative(pid)) return;
   try {
-    await invoke("focus_session", { pid });
+    await pending.run(name, () => invoke("focus_session", { pid }));
   } catch (e) {
     showToast(String(e));
   }
 }
 
-async function compact(sessionId: string): Promise<void> {
+async function compact(sessionId: string, name?: string): Promise<void> {
   try {
-    await invoke("compact_session", { sessionId });
+    const sent = await pending.run(name, () => invoke("compact_session", { sessionId }).then(() => true));
+    if (!sent) return;
     showToast("Sent /compact to the terminal");
   } catch (e) {
     showToast(String(e));
   }
 }
 
-async function closeSession(card: Card): Promise<void> {
+async function closeSession(card: Card, name?: string): Promise<void> {
   try {
-    await invoke("close_session", { sessionId: card.sessionId });
+    const closed = await pending.run(name, () => invoke("close_session", { sessionId: card.sessionId }).then(() => true));
+    if (!closed) return;
     showToast(`Closed ${card.name}`);
   } catch (e) {
     showToast(String(e));
   }
 }
 
-async function openPr(sessionId: string): Promise<void> {
+async function openPr(sessionId: string, name?: string): Promise<void> {
   try {
-    await invoke("open_pr", { sessionId });
+    await pending.run(name, () => invoke("open_pr", { sessionId }));
   } catch (e) {
     showToast(String(e));
   }
@@ -411,14 +414,15 @@ function act(target: Element): void {
   if (!action) return;
   const card = cards.find((c) => c.sessionId === action.sessionId);
   if (!card) return;
+  const name = pendingName(target);
   if (action.kind === "terminal") {
     if (card.machine) showToast(remoteTerminalToast(card));
-    else void focus(card.pid);
-  } else if (action.kind === "pr") void openPr(card.sessionId);
-  else if (action.kind === "compact") void compact(card.sessionId);
-  else if (action.kind === "close") void closeSession(card);
-  else if (action.kind === "stop") void stop(card, target);
-  else if (action.kind === "answer") void answer(card, action.questionIndex, { kind: "option", index: action.optionIndex }, target);
+    else void focus(card.pid, name);
+  } else if (action.kind === "pr") void openPr(card.sessionId, name);
+  else if (action.kind === "compact") void compact(card.sessionId, name);
+  else if (action.kind === "close") void closeSession(card, name);
+  else if (action.kind === "stop") void stop(card, target, name);
+  else if (action.kind === "answer") void answer(card, action.questionIndex, { kind: "option", index: action.optionIndex }, target, name);
   else if (action.kind === "tick") tickOnCard(card, action.questionIndex, action.optionIndex, target);
   else if (action.kind === "send-ticks") void answer(card, action.questionIndex, { kind: "options", indexes: sessionTicks.ticked(card, action.questionIndex) }, target);
   else {
@@ -428,11 +432,11 @@ function act(target: Element): void {
 }
 
 /** Stop from a card; the button stays disabled until the card moves on, or comes back on an error. */
-async function stop(card: Card, target: Element): Promise<void> {
+async function stop(card: Card, target: Element, name?: string): Promise<void> {
   const button = target.closest<HTMLButtonElement>("button[data-action=stop]");
   if (!button) return;
   try {
-    const outcome = await stopGuard.stop(card, button);
+    const outcome = await pending.run(name, () => stopGuard.stop(card, button));
     if (outcome === "sent") showToast(`Sent Stop to ${card.name}`);
   } catch (e) {
     showToast(String(e));
@@ -440,11 +444,11 @@ async function stop(card: Card, target: Element): Promise<void> {
   }
 }
 
-async function answer(card: Card, questionIndex: number, pick: Pick, button: Element): Promise<void> {
+async function answer(card: Card, questionIndex: number, pick: Pick, button: Element, name?: string): Promise<void> {
   if (pick.kind === "options" && pick.indexes.length === 0) return;
   try {
-    const outcome = await answerGuard.pick(card, questionIndex, pick, button as HTMLElement);
-    if (outcome === "dropped") return;
+    const outcome = await pending.run(name, () => answerGuard.pick(card, questionIndex, pick, button as HTMLElement));
+    if (outcome === undefined || outcome === "dropped") return;
     sessionTicks.clear(card);
     progress.advance(card);
     paint();

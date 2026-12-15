@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { boardCards, countable, renderBoard, swapBoard, wireCards } from "./board";
 import { makeClickGuard } from "./clickguard";
 import { renderCard } from "./card";
+import { makePending, pendingName } from "./pending";
 import { formatAge, projectName } from "./format";
 import type { Card } from "./types";
 import styles from "./styles.css?raw";
@@ -403,5 +404,34 @@ describe("wireCards", () => {
     host.dispatchEvent(new Event("pointerleave"));
     expect(guard.canPaint(Date.now())).toBe(true);
     expect(deps.pointer).toHaveBeenLastCalledWith(null);
+  });
+});
+
+describe("a card's Terminal button while it waits", () => {
+  it("keeps its spinner across a board repaint and ignores a second click", async () => {
+    vi.useFakeTimers();
+    try {
+      const host = document.createElement("div");
+      document.body.replaceChildren(host);
+      const p = makePending(() => host);
+      const paint = () => { swapBoard(host, renderBoard([card({ sessionId: "t" })], NOW)); p.apply(host); };
+      paint();
+      const calls: string[] = [];
+      const click = () => {
+        const name = pendingName(host.querySelector("button[data-action=terminal]"));
+        void p.run(name, () => { calls.push("focus"); return new Promise<void>(() => {}); });
+      };
+      click();
+      await vi.advanceTimersByTimeAsync(150);
+      paint();
+      const btn = host.querySelector<HTMLButtonElement>("button[data-action=terminal]")!;
+      expect(btn.getAttribute("data-pending")).toBe("card-terminal:t");
+      expect(btn.classList.contains("is-pending")).toBe(true);
+      expect(btn.disabled).toBe(true);
+      click();
+      expect(calls).toEqual(["focus"]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

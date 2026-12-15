@@ -121,3 +121,14 @@ describe("tickOnCard", () => {
     expect(sessionTicks.ticked(card, 1)).toEqual([]);
   });
 });
+
+describe("renderOptions: pending names", () => {
+  it("names an answer option for the card, or with the caller's prefix", () => {
+    const el = renderOptions(two, 0, { descriptions: false, enabled: true })!;
+    expect(el.querySelectorAll("button")[1]!.getAttribute("data-pending")).toBe("card-pick:s:0:1");
+    const v = renderOptions(two, 0, { descriptions: false, enabled: true, pendingPrefix: "viewer-pick" })!;
+    expect(v.querySelector("button")!.getAttribute("data-pending")).toBe("viewer-pick:s:0:0");
+    const ticks = renderOptions(two, 1, { descriptions: false, enabled: true })!;
+    expect(ticks.querySelector("button")!.hasAttribute("data-pending")).toBe(false);
+  });
+});

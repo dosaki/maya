@@ -96,7 +96,7 @@ export const stopGuard = makeStopGuard((sessionId) => invoke("stop_session", { s
  * disabled inside the open delay, so a tap meant for what was there before
  * cannot stop a turn that just started, and while a Stop is pending.
  */
-export function stopButton(card: Card, nowMs: number, className = "card__btn", look: "text" | "icon" = "text"): HTMLButtonElement | null {
+export function stopButton(card: Card, nowMs: number, className = "card__btn", look: "text" | "icon" = "text", name?: string): HTMLButtonElement | null {
   if (!canStop(card)) return null;
   let b: HTMLButtonElement;
   if (look === "icon") {
@@ -108,6 +108,7 @@ export function stopButton(card: Card, nowMs: number, className = "card__btn", l
     b.textContent = "Stop";
   }
   b.dataset.action = "stop";
+  if (name) b.dataset.pending = name;
   b.title = "Stop what the session is doing, as Esc does in its terminal";
   b.disabled = nowMs - card.stateSince < OPEN_DELAY_MS || stopGuard.stopping(card);
   return b;
