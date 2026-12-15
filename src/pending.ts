@@ -1,0 +1,73 @@
+/** How long a wait must last before its button shows a spinner. */
+export const SHOW_AFTER_MS = 150;
+/** How long a spinner, once shown, stays, so it does not flash. */
+export const MIN_SHOWN_MS = 400;
+
+export interface Pending {
+  /** Runs `work` under `name`. Resolves undefined, without calling `work`, while `name` already runs. Rethrows. With `name` undefined it just runs `work`. */
+  run<T>(name: string | undefined, work: () => Promise<T>): Promise<T | undefined>;
+  running(name: string): boolean;
+  /** Marks or unmarks every `[data-pending]` under `root` from the shown names. */
+  apply(root: ParentNode | null | undefined): void;
+}
+
+/** The `data-pending` name of the control `el` is in, or undefined. */
+export function pendingName(el: Element | null | undefined): string | undefined {
+  return el?.closest("[data-pending]")?.getAttribute("data-pending") ?? undefined;
+}
+
+export function makePending(root: () => ParentNode = () => document): Pending {
+  const running = new Set<string>();
+  const shown = new Map<string, number>();
+
+  function apply(parent: ParentNode | null | undefined): void {
+    if (!parent) return;
+    for (const el of parent.querySelectorAll<HTMLElement>("[data-pending]")) {
+      const name = el.getAttribute("data-pending") ?? "";
+      const marked = el.classList.contains("is-pending");
+      if (shown.has(name)) {
+        if (marked) continue;
+        // A morph strips our marks and the stored value with them: the fresh
+        // render's own `disabled` is the truth then.
+        el.setAttribute("data-pending-was-disabled", (el as HTMLButtonElement).disabled ? "1" : "0");
+        (el as HTMLButtonElement).disabled = true;
+        el.setAttribute("aria-busy", "true");
+        el.classList.add("is-pending");
+      } else if (marked || el.hasAttribute("aria-busy")) {
+        el.removeAttribute("aria-busy");
+        el.classList.remove("is-pending");
+        (el as HTMLButtonElement).disabled = el.getAttribute("data-pending-was-disabled") === "1";
+        el.removeAttribute("data-pending-was-disabled");
+      }
+    }
+  }
+
+  const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+  async function run<T>(name: string | undefined, work: () => Promise<T>): Promise<T | undefined> {
+    if (name === undefined) return work();
+    if (running.has(name)) return undefined;
+    running.add(name);
+    const timer = setTimeout(() => {
+      shown.set(name, Date.now());
+      apply(root());
+    }, SHOW_AFTER_MS);
+    try {
+      return await work();
+    } finally {
+      clearTimeout(timer);
+      const since = shown.get(name);
+      if (since !== undefined) {
+        const left = since + MIN_SHOWN_MS - Date.now();
+        if (left > 0) await wait(left);
+        shown.delete(name);
+        apply(root());
+      }
+      running.delete(name);
+    }
+  }
+
+  return { run, running: (name) => running.has(name), apply };
+}
+
+export const pending: Pending = makePending();

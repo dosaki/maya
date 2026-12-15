@@ -1,0 +1,30 @@
+import { describe, expect, it } from "vitest";
+import styles from "./styles.css?raw";
+
+const css = "\n" + styles;
+
+/** The text between the braces of the first rule, at line start, whose selector is exactly `selector`. */
+function block(selector: string, from = 0): string {
+  const start = css.indexOf(`\n${selector} {`, from);
+  if (start < 0) throw new Error(`styles.css has no "${selector}" rule`);
+  const open = css.indexOf("{", start);
+  return css.slice(open + 1, css.indexOf("}", open));
+}
+
+describe("a button waiting on Maya", () => {
+  it("shows a progress cursor", () => {
+    expect(block(".is-pending")).toContain("cursor: progress");
+  });
+
+  it("hides its children and spins a ring", () => {
+    expect(block(".is-pending > *")).toContain("visibility: hidden");
+    expect(block(".is-pending::after")).toContain("maya-spin");
+  });
+
+  it("stops the ring under reduced motion", () => {
+    const media = css.indexOf("@media (prefers-reduced-motion: reduce) {\n  .is-pending");
+    expect(media).toBeGreaterThan(-1);
+    const inner = css.slice(media, css.indexOf("\n}", media));
+    expect(inner).toMatch(/\.is-pending::after \{[^}]*animation: none/);
+  });
+});

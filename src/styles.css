@@ -706,6 +706,16 @@ body { margin: 0; background: var(--bg); }
 @media (prefers-reduced-motion: reduce) {
   .icon--spin, .pr__chip--running .icon { animation: none; }
 }
+/* A button waiting on Maya: the label is hidden, not removed, so the button
+   keeps its size. The ring cannot use currentColor (it is transparent). */
+.is-pending { position: relative; color: transparent !important; cursor: progress; }
+.is-pending > * { visibility: hidden; }
+.is-pending::after { content: ""; position: absolute; inset: 0; margin: auto; width: 1em; height: 1em; border: 2px solid var(--pending-ring, var(--text)); border-right-color: transparent; border-radius: 50%; animation: maya-spin 0.8s linear infinite; }
+.card__btn--primary, .settings__btn--gold, .todo__btn--primary { --pending-ring: var(--on-gold); }
+@media (prefers-reduced-motion: reduce) {
+  .is-pending { opacity: .7; }
+  .is-pending::after { animation: none; opacity: .6; }
+}
 .issues__bar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .issues__search { width: 220px; padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; font-size: 13px; }
 .issues__fetched { color: var(--muted); font-size: 12px; }
