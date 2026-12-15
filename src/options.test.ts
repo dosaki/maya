@@ -129,6 +129,8 @@ describe("renderOptions: pending names", () => {
     const v = renderOptions(two, 0, { descriptions: false, enabled: true, pendingPrefix: "viewer-pick" })!;
     expect(v.querySelector("button")!.getAttribute("data-pending")).toBe("viewer-pick:s:0:0");
     const ticks = renderOptions(two, 1, { descriptions: false, enabled: true })!;
+    expect(ticks.querySelector("button[data-action=send-ticks]")!.getAttribute("data-pending")).toBe("card-pick-ticks:s:1");
+    expect(renderOptions(two, 1, { descriptions: false, enabled: true, pendingPrefix: "viewer-pick" })!.querySelector("button[data-action=send-ticks]")!.getAttribute("data-pending")).toBe("viewer-pick-ticks:s:1");
     expect(ticks.querySelector("button")!.hasAttribute("data-pending")).toBe(false);
   });
 });

@@ -92,6 +92,7 @@ export function renderOptions(card: Card, next: number, opts: { descriptions: bo
     send.dataset.action = "send-ticks";
     send.dataset.ask = String(card.stateSince);
     send.dataset.q = String(next);
+    send.dataset.pending = `${opts.pendingPrefix ?? "card-pick"}-ticks:${card.sessionId}:${next}`;
     send.disabled = !opts.enabled || (opts.ticked ?? []).length === 0;
     line.append(send);
     root.append(line);

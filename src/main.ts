@@ -424,7 +424,7 @@ function act(target: Element): void {
   else if (action.kind === "stop") void stop(card, target, name);
   else if (action.kind === "answer") void answer(card, action.questionIndex, { kind: "option", index: action.optionIndex }, target, name);
   else if (action.kind === "tick") tickOnCard(card, action.questionIndex, action.optionIndex, target);
-  else if (action.kind === "send-ticks") void answer(card, action.questionIndex, { kind: "options", indexes: sessionTicks.ticked(card, action.questionIndex) }, target);
+  else if (action.kind === "send-ticks") void answer(card, action.questionIndex, { kind: "options", indexes: sessionTicks.ticked(card, action.questionIndex) }, target, name);
   else {
     closeNewSession();
     void openModal(card);
