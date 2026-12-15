@@ -32,6 +32,13 @@ describe("a button waiting on Maya", () => {
     expect(block(".menu__row.is-pending::after")).toContain("inset: 0 .75em 0 auto");
   });
 
+  it("draws the terminal Send's ring on ::before and keeps its glyph in the flow", () => {
+    const sel = ".modal--terminal .modal__composer [data-action=send].is-pending";
+    expect(block(`${sel}::after`)).toContain('content: "⏎" !important');
+    expect(block(`${sel}::after`)).toContain("position: static");
+    expect(block(`${sel}::before`)).toContain("maya-spin");
+  });
+
   it("stops the ring under reduced motion", () => {
     const media = css.indexOf("@media (prefers-reduced-motion: reduce) {\n  .is-pending");
     expect(media).toBeGreaterThan(-1);
