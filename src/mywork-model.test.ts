@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { actionPrompt, addressPrompt, buildTodo, openSession, startPreset, taskText, TICK_HINT } from "./mywork-model";
+import { actionPrompt, addressPrompt, buildTodo, openSession, startPreset, taskText, TICK_HINT, withOverlay, type Overlay } from "./mywork-model";
 import type { ActionItem, Card, DeploymentRun, ReviewPr, WorkView } from "./types";
 
 const H = 3_600_000;
@@ -242,5 +242,41 @@ describe("taskText", () => {
     const p = pr(3, { title: "Fix login" });
     expect(taskText({ kind: "review", pr: p })).toBe("review acme/web #3: Fix login (https://github.com/acme/web/pull/3)");
     expect(taskText({ kind: "myPr", pr: p })).toBe("address the review on acme/web #3: Fix login (https://github.com/acme/web/pull/3)");
+  });
+});
+
+describe("withOverlay", () => {
+  const v = view({ actions: [item("a"), item("b", { closed: { how: "done", by: { kind: "maya" }, at: NOW - H } }), item("c")], prs: [pr(1)] });
+
+  it("done closes only the named item, as you, now", () => {
+    const out = withOverlay(v, new Map([["a", "done"]]) as Overlay, NOW);
+    expect(out.snapshot.actions[0].closed).toEqual({ how: "done", by: { kind: "you" }, at: NOW });
+    expect(out.snapshot.actions.slice(1)).toEqual(v.snapshot.actions.slice(1));
+    expect(out.snapshot.prs).toEqual(v.snapshot.prs);
+  });
+
+  it("open reopens only the named item", () => {
+    const out = withOverlay(v, new Map([["b", "open"]]) as Overlay, NOW);
+    expect(out.snapshot.actions[1].closed).toBeNull();
+    expect(out.snapshot.actions[0]).toEqual(v.snapshot.actions[0]);
+    expect(out.snapshot.actions[2]).toEqual(v.snapshot.actions[2]);
+    expect(buildTodo(out, [], NOW).find((r) => r.key === "action:b")?.done).toBeNull();
+  });
+
+  it("deleted takes only the named item off the list", () => {
+    const out = withOverlay(v, new Map([["c", "deleted"]]) as Overlay, NOW);
+    expect(out.snapshot.actions[2].closed).toEqual({ how: "deleted", by: { kind: "you" }, at: NOW });
+    expect(out.snapshot.actions.slice(0, 2)).toEqual(v.snapshot.actions.slice(0, 2));
+    expect(buildTodo(out, [], NOW).map((r) => r.key)).not.toContain("action:c");
+  });
+
+  it("an empty overlay leaves the view as it is", () => {
+    expect(withOverlay(v, new Map(), NOW)).toEqual(v);
+  });
+
+  it("does not change the view it is given", () => {
+    const before = structuredClone(v);
+    withOverlay(v, new Map([["a", "done"], ["b", "open"]]) as Overlay, NOW);
+    expect(v).toEqual(before);
   });
 });

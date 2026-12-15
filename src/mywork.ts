@@ -12,7 +12,8 @@ import { renderCard } from "./card";
 import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
-import { addressPrompt, buildTodo, startPreset, taskText, TODO_TYPE, type OpenTarget, type TodoRow } from "./mywork-model";
+import { addressPrompt, buildTodo, startPreset, taskText, TODO_TYPE, withOverlay, type OpenTarget, type Overlay, type TodoRow } from "./mywork-model";
+import { pending, pendingName } from "./pending";
 import type { NewSessionPreset, SendTo } from "./newsession";
 import { matchesSearch, matchesTodo } from "./search";
 import { candidateOf, fitSessions, needsCheck, sendable, type Candidate, type FitTask } from "./session-fit";
@@ -81,6 +82,8 @@ export const TOO_OLD = "Your main Maya is too old for My Work.";
 export const ON_THE_MAIN = "Answer it on the main";
 /** What a change says when it waits on an assistant for its main. */
 export const QUEUED = "Saved; it shows when the main Maya is back.";
+/** The add line's spinner name. */
+const ADD_NAME = "work-add";
 
 /** Why Review is off on an assistant whose own forge list lacks the PR. */
 export function connectToReview(pr: ReviewPr): string {
@@ -104,6 +107,8 @@ interface Ui {
    * place at once even while the list is held, since the add box is in it.
    */
   placed: Set<string>;
+  /** Action items shown done, open or deleted until their command answers, by id. */
+  overlay: Overlay;
 }
 
 type Pair = "active" | "rest";
@@ -169,6 +174,12 @@ function textButton(className: string, name: string, text: string): HTMLButtonEl
   return b;
 }
 
+/** `b` named for its spinner: `work-<button>:<row key>`, the button being its action less `todo-`. */
+function waits<T extends HTMLElement>(b: T, key: string): T {
+  b.dataset.pending = `work-${b.dataset.action!.replace(/^todo-/, "")}:${key}`;
+  return b;
+}
+
 /** A blank field is no value. */
 function given(v: string | undefined): string | null {
   return v && v.trim() ? v.trim() : null;
@@ -181,7 +192,7 @@ function given(v: string | undefined): string | null {
 export function renderMyWork(root: HTMLElement, view: WorkView | null, board: Card[], now: number, deps: MyWorkDeps, opts: MyWorkOptions = {}): void {
   let page = pages.get(root);
   if (!page) {
-    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active", placed: new Set() } };
+    page = { view, board, now, deps, opts, rows: [], shown: [], hold: null, ui: { editing: null, more: false, dirs: null, busy: new Set(), pair: "active", placed: new Set(), overlay: new Map() } };
     pages.set(root, page);
     wire(root, page);
   }
@@ -194,7 +205,7 @@ function phone(page: Page): boolean {
 }
 
 function paint(root: HTMLElement, page: Page): void {
-  page.rows = page.view && !page.view.mainTooOld ? buildTodo(page.view, page.board, page.now) : [];
+  page.rows = page.view && !page.view.mainTooOld ? buildTodo(withOverlay(page.view, page.ui.overlay, page.now), page.board, page.now) : [];
   // The phone's other columns take the To do list off screen: nothing to hold.
   if (phone(page) && (page.opts.column ?? "todo") !== "todo") endHold(page);
   page.shown = held(page);
@@ -211,6 +222,7 @@ function paint(root: HTMLElement, page: Page): void {
   const old = root.querySelector(":scope > .mywork");
   if (old) morph(old, fresh);
   else root.append(fresh);
+  pending.apply(root);
 }
 
 /**
@@ -427,6 +439,7 @@ function moreFields(ui: Ui, onPhone: boolean): HTMLElement {
   if (onPhone) bar.append(el("span", "todo__spacer"));
   else bar.append(folderPicker(ui));
   const add = textButton("card__btn card__btn--primary", "todo-add", "Add");
+  add.dataset.pending = ADD_NAME;
   add.disabled = ui.busy.has("add");
   bar.append(add);
   box.append(detail, link, bar);
@@ -452,7 +465,7 @@ function tick(r: TodoRow, now: number): HTMLElement {
   if (r.done) {
     const ago = `Done ${formatAge(r.done.at, now)} ago`;
     if (r.tickable && r.actionId) {
-      const b = textButton("tick tick--done", "todo-reopen", "");
+      const b = waits(textButton("tick tick--done", "todo-reopen", ""), r.key);
       b.setAttribute("aria-pressed", "true");
       b.setAttribute("aria-label", `Done: ${r.title}. Press to bring it back`);
       b.title = `${ago} · click to bring it back`;
@@ -467,7 +480,7 @@ function tick(r: TodoRow, now: number): HTMLElement {
     return s;
   }
   if (r.tickable && r.actionId) {
-    const b = textButton("tick", "todo-done", "");
+    const b = waits(textButton("tick", "todo-done", ""), r.key);
     b.setAttribute("aria-label", `Done: ${r.title}`);
     b.title = "Done";
     b.append(iconElement("tick", 12));
@@ -504,6 +517,7 @@ function meta(r: TodoRow, now: number): HTMLElement {
       // Not a real link: a click opens it in the browser, never in Maya's window.
       const link = el("span", "todo__link", part);
       link.dataset.action = "todo-link";
+      waits(link, r.key);
       link.setAttribute("role", "link");
       link.tabIndex = 0;
       link.title = r.link;
@@ -527,13 +541,13 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
     acts.append(b);
   };
   const open = () => add(action(iconButton("reply", "Open session", "todo__btn"), "todo-open") as HTMLButtonElement);
-  const forge = (pr: ReviewPr) => add(action(iconButton(pr.forge, `Open on ${FORGE_LABEL[pr.forge]}`, "todo__btn todo__btn--quiet"), "todo-forge") as HTMLButtonElement);
+  const forge = (pr: ReviewPr) => add(waits(action(iconButton(pr.forge, `Open on ${FORGE_LABEL[pr.forge]}`, "todo__btn todo__btn--quiet"), "todo-forge"), r.key) as HTMLButtonElement);
   if (r.kind === "action") {
     if (!r.done) add(action(iconButton("play", "Start a session for this", "todo__btn"), "todo-start") as HTMLButtonElement);
     if (r.session) open();
     add(action(iconButton("edit", "Edit", "todo__btn todo__btn--quiet"), "todo-edit") as HTMLButtonElement);
   } else if (r.kind === "review" && r.pr) {
-    const review = action(iconButton("search", "Review", "todo__btn todo__btn--primary"), "todo-review") as HTMLButtonElement;
+    const review = waits(action(iconButton("search", "Review", "todo__btn todo__btn--primary"), "todo-review"), r.key) as HTMLButtonElement;
     if (page.deps.canReview && !page.deps.canReview(r.pr)) {
       review.disabled = true;
       review.title = connectToReview(r.pr);
@@ -547,7 +561,7 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
   } else if (r.kind === "deployment" && r.run?.wait.kind === "approval") {
     const can = page.view?.canAnswerDeployments ?? false;
     for (const [icon, label, cls, name] of [["check-circle", "Approve", "todo__btn--primary", "todo-approve"], ["x-circle", "Reject", "todo__btn--no", "todo-reject"]] as const) {
-      const b = action(iconButton(icon, label, `todo__btn ${cls}`), name) as HTMLButtonElement;
+      const b = waits(action(iconButton(icon, label, `todo__btn ${cls}`), name), r.key) as HTMLButtonElement;
       if (!can) {
         b.disabled = true;
         b.title = ON_THE_MAIN;
@@ -559,7 +573,7 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
 }
 
 /** Edit an action item in place: title, detail, link, and Delete. */
-function editForm(item: ActionItem, busy: boolean): HTMLElement {
+function editForm(item: ActionItem, key: string, busy: boolean): HTMLElement {
   const form = el("form", "todo__edit");
   const title = el("input", "todo__field todo__field--title");
   title.type = "text";
@@ -579,9 +593,9 @@ function editForm(item: ActionItem, busy: boolean): HTMLElement {
   link.placeholder = "Link (https://…)";
   link.setAttribute("aria-label", "Link");
   const bar = el("div", "todo__bar");
-  const del = textButton("card__btn card__btn--quiet todo__delete", "todo-delete", "Delete");
+  const del = waits(textButton("card__btn card__btn--quiet todo__delete", "todo-delete", "Delete"), key);
   const cancel = textButton("card__btn", "todo-cancel", "Cancel");
-  const save = textButton("card__btn card__btn--primary", "todo-save", "Save");
+  const save = waits(textButton("card__btn card__btn--primary", "todo-save", "Save"), key);
   for (const b of [del, cancel, save]) b.disabled = busy;
   bar.append(del, el("span", "todo__spacer"), cancel, save);
   form.append(title, detail, link, bar);
@@ -597,7 +611,7 @@ function renderRow(r: TodoRow, page: Page): HTMLElement {
   const item = r.actionId && page.ui.editing === r.actionId && !r.done ? page.view?.snapshot.actions.find((a) => a.id === r.actionId) : undefined;
   if (item) {
     row.classList.add("todo__row--editing");
-    row.append(editForm(item, page.ui.busy.has(r.key)));
+    row.append(editForm(item, r.key, page.ui.busy.has(r.key)));
     return row;
   }
   const body = el("div", "todo__body");
@@ -619,6 +633,7 @@ function goneRow(r: TodoRow, now: number): HTMLElement {
   body.append(el("span", "todo__title", r.title), meta(r, now));
   for (const a of body.querySelectorAll<HTMLElement>("[data-action]")) {
     a.removeAttribute("data-action");
+    a.removeAttribute("data-pending");
     a.removeAttribute("role");
     a.removeAttribute("tabindex");
   }
@@ -626,26 +641,37 @@ function goneRow(r: TodoRow, now: number): HTMLElement {
   return row;
 }
 
+/** What `run` does besides the command: an action item shown changed until it answers, and what to do once it has. */
+interface RunWith {
+  overlay?: [id: string, mark: "done" | "open" | "deleted"];
+  onDone?: (item: unknown) => void;
+}
+
 /**
- * Runs a command for `key`, holding its buttons until it answers; a
+ * Runs a command for `key` under the spinner `name`, holding the row's
+ * buttons until it answers, and showing its `overlay` until then; a
  * refusal is shown, and so is a change a desktop assistant queued (it
- * answers no item) until its main is back.
+ * answers no item) until its main is back. False when it failed or was
+ * not run.
  */
-async function run(root: HTMLElement, page: Page, key: string, cmd: string, args: Record<string, unknown>, onDone?: (item: unknown) => void): Promise<boolean> {
-  if (page.ui.busy.has(key)) return false;
+async function run(root: HTMLElement, page: Page, key: string, name: string | undefined, cmd: string, args: Record<string, unknown>, { overlay, onDone }: RunWith = {}): Promise<boolean> {
+  if (page.ui.busy.has(key) || (name !== undefined && pending.running(name))) return false;
   page.ui.busy.add(key);
+  if (overlay) page.ui.overlay.set(...overlay);
   paint(root, page);
   try {
-    const item = await page.deps.invoke(cmd, args);
+    const answer = await pending.run(name, () => page.deps.invoke(cmd, args).then((item) => ({ item })));
+    if (!answer) return false;
     // The phone's commands answer nothing either way; the main shows its change.
-    if (item == null && cmd !== "work_deployment" && page.view?.role === "assistant" && !phone(page)) page.deps.toast(QUEUED);
-    onDone?.(item);
+    if (answer.item == null && cmd !== "work_deployment" && page.view?.role === "assistant" && !phone(page)) page.deps.toast(QUEUED);
+    onDone?.(answer.item);
     return true;
   } catch (e) {
     page.deps.toast(String(e));
     return false;
   } finally {
     page.ui.busy.delete(key);
+    if (overlay) page.ui.overlay.delete(overlay[0]);
     paint(root, page);
   }
 }
@@ -665,7 +691,7 @@ async function addItem(root: HTMLElement, page: Page): Promise<void> {
     const id = (item as { id?: unknown } | null)?.id;
     if (typeof id === "string") page.ui.placed.add(`action:${id}`);
   };
-  if (!(await run(root, page, "add", "work_add", args, added))) return;
+  if (!(await run(root, page, "add", ADD_NAME, "work_add", args, { onDone: added }))) return;
   input.value = "";
   for (const f of more?.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>("input, textarea") ?? []) f.value = "";
   page.ui.more = false;
@@ -675,7 +701,7 @@ async function addItem(root: HTMLElement, page: Page): Promise<void> {
 
 async function saveEdit(root: HTMLElement, page: Page, r: TodoRow, form: Element): Promise<void> {
   const args = { id: r.actionId, title: field(form, "title")?.trim() ?? "", detail: given(field(form, "detail")), link: given(field(form, "link")) };
-  if (await run(root, page, r.key, "work_edit", args)) {
+  if (await run(root, page, r.key, `work-save:${r.key}`, "work_edit", args)) {
     page.ui.editing = null;
     paint(root, page);
   }
@@ -719,12 +745,13 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
   const r = page.rows.find((x) => x.key === key);
   if (!r) return;
   const { deps } = page;
+  const waiting = pendingName(control);
   switch (name) {
     case "todo-done":
-      if (r.actionId) void run(root, page, r.key, "work_close", { id: r.actionId, how: "done" });
+      if (r.actionId) void run(root, page, r.key, waiting, "work_close", { id: r.actionId, how: "done" }, { overlay: [r.actionId, "done"] });
       return;
     case "todo-reopen":
-      if (r.actionId) void run(root, page, r.key, "work_reopen", { id: r.actionId });
+      if (r.actionId) void run(root, page, r.key, waiting, "work_reopen", { id: r.actionId }, { overlay: [r.actionId, "open"] });
       return;
     case "todo-start": {
       const item = page.view?.snapshot.actions.find((a) => a.id === r.actionId);
@@ -744,22 +771,24 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (r.session) deps.openSession(r.session);
       return;
     case "todo-link":
-      if (r.link) deps.invoke("open_url", { url: r.link }).catch((e) => deps.toast(String(e)));
+      if (r.link) pending.run(waiting, () => deps.invoke("open_url", { url: r.link })).catch((e) => deps.toast(String(e)));
       return;
     case "todo-review":
-      if (r.pr) void review(root, page, r.key, r.pr);
+      if (r.pr) void review(root, page, r.key, waiting, r.pr);
       return;
-    case "todo-forge":
-      if (!r.pr) return;
+    case "todo-forge": {
+      const pr = r.pr;
+      if (!pr) return;
       // A desktop assistant's own list may lack the main's PR: the row's address (http(s) only) is opened.
-      if (page.view?.role === "assistant" && !phone(page)) deps.invoke("open_url", { url: r.pr.url }).catch((e) => deps.toast(String(e)));
-      else deps.invoke("open_review_pr", { forge: r.pr.forge, repo: r.pr.repo, number: r.pr.number }).catch((e) => deps.toast(String(e)));
+      const open = page.view?.role === "assistant" && !phone(page) ? () => deps.invoke("open_url", { url: pr.url }) : () => deps.invoke("open_review_pr", { forge: pr.forge, repo: pr.repo, number: pr.number });
+      pending.run(waiting, open).catch((e) => deps.toast(String(e)));
       return;
+    }
     case "todo-approve":
     case "todo-reject":
       if (r.run?.wait.kind === "approval") {
         const environmentIds = r.run.wait.environments.map((e) => e.id);
-        void run(root, page, r.key, "work_deployment", { repo: r.run.repo, runId: r.run.runId, environmentIds, approve: name === "todo-approve" });
+        void run(root, page, r.key, waiting, "work_deployment", { repo: r.run.repo, runId: r.run.runId, environmentIds, approve: name === "todo-approve" });
       }
       return;
     case "todo-edit":
@@ -776,7 +805,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
     case "todo-delete":
       if (r.actionId) {
         const id = r.actionId;
-        void run(root, page, r.key, "work_close", { id, how: "deleted" }).then((ok) => {
+        void run(root, page, r.key, waiting, "work_close", { id, how: "deleted" }, { overlay: [id, "deleted"] }).then((ok) => {
           if (ok && page.ui.editing === id) {
             page.ui.editing = null;
             paint(root, page);
@@ -805,17 +834,19 @@ function sendToFor(page: Page, task: FitTask, text: string, newLabel: string, on
  * prompt when a running session fits (or Maya must check), whose New
  * review session reviews as before; otherwise the review starts at once.
  */
-async function review(root: HTMLElement, page: Page, key: string, pr: ReviewPr): Promise<void> {
+async function review(root: HTMLElement, page: Page, key: string, name: string | undefined, pr: ReviewPr): Promise<void> {
   const { deps } = page;
   const task: FitTask = { kind: "review", pr, clonesDir: deps.clonesDir?.() ?? null };
   const fit = fitSessions(task, page.board);
   if (!deps.reviewPrompt || (!fit.matched && !needsCheck(fit))) return deps.review(pr);
-  if (page.ui.busy.has(key)) return;
+  if (page.ui.busy.has(key) || (name !== undefined && pending.running(name))) return;
   page.ui.busy.add(key);
   paint(root, page);
-  let prompt: string;
+  const reviewPrompt = deps.reviewPrompt;
+  let prompt: string | undefined;
   try {
-    prompt = await deps.reviewPrompt(pr);
+    prompt = await pending.run(name, () => reviewPrompt(pr));
+    if (prompt === undefined) return;
   } catch (e) {
     deps.toast(String(e));
     return;
