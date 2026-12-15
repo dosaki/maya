@@ -95,8 +95,13 @@ export async function saveViewerTheme(t: ViewerTheme): Promise<void> {
   window.dispatchEvent(new CustomEvent("maya:config-changed"));
 }
 
+/** How long a submitted rename shows over the board's card before the card wins again. */
+export const RENAME_HOLD_MS = 10_000;
+
 export interface ModalModel {
   card: Card;
+  /** A rename just submitted: shown as the title until the board has it or `until` passes. */
+  renamedTo?: { name: string; until: number };
   turns: Turn[];
   status: { ok: boolean; text: string; warn?: boolean } | null;
   draft: string;
@@ -644,7 +649,7 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
   const titles = el("div", "modal__titles");
   const claude = m.card.harness === "claude-code";
   const caps = capabilitiesOf(m.card.harness);
-  titles.append(renderTitle(m.card.name, h));
+  titles.append(renderTitle(m.renamedTo?.name ?? m.card.name, h));
   if (m.card.machine) {
     const remote = el("span", "card__remote");
     remote.title = remoteTitle(m.card.machine, m.card.machineAddress, m.card.machinePlatform, m.card.terminal);
@@ -1210,10 +1215,23 @@ async function setOptions(options: ["model" | "effort", string][], name: string)
 async function rename(name: string): Promise<void> {
   if (!current) return;
   const me = current;
+  const hold = { name, until: Date.now() + RENAME_HOLD_MS };
+  me.model.renamedTo = hold;
+  paint();
+  const expiry = setTimeout(() => {
+    if (me.model.renamedTo !== hold) return;
+    delete me.model.renamedTo;
+    if (current === me) paint();
+  }, RENAME_HOLD_MS);
   try {
     await invoke("rename_session", { sessionId: me.model.card.sessionId, name });
     if (current === me) setStatus(true, `Renamed to ${name}. The board will catch up shortly.`);
   } catch (e) {
+    clearTimeout(expiry);
+    if (me.model.renamedTo === hold) {
+      delete me.model.renamedTo;
+      if (current === me) paint();
+    }
     if (current === me) setStatus(false, String(e));
   }
 }
@@ -1588,7 +1606,11 @@ export function refreshModal(cards: Card[]): void {
   const stateChanged =
     fresh.state !== current.model.card.state || fresh.stateSince !== current.model.card.stateSince || fresh.hasInbox !== current.model.card.hasInbox;
   const refetch = historyRefetchDue(current.model.card, fresh, current.lastFetchAt, Date.now());
+  const shown = current.model.renamedTo?.name ?? current.model.card.name;
   current.model.card = fresh;
+  const hold = current.model.renamedTo;
+  if (hold && (fresh.name === hold.name || Date.now() >= hold.until)) delete current.model.renamedTo;
+  const nameChanged = (current.model.renamedTo?.name ?? fresh.name) !== shown;
   tickWorking(Date.now());
   // Limits, cost and the recorded status line move without a repaint: an idle session's window still shows them.
   const root = document.querySelector<HTMLElement>("#modal-host .modal");
@@ -1597,5 +1619,6 @@ export function refreshModal(cards: Card[]): void {
     redrawFoot(root, fresh);
   }
   if (refetch && !isLive(fresh, theme)) void loadTurns({ force: stateChanged });
-  else if (stateChanged) paint();
+  else if (stateChanged || nameChanged) paint();
+  if (refetch && nameChanged && !isLive(fresh, theme)) paint();
 }

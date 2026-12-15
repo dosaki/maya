@@ -1711,3 +1711,76 @@ describe("the viewer's buttons wait with a spinner", () => {
     closeModal();
   });
 });
+
+describe("renaming a session in the viewer", () => {
+  const host = () => document.getElementById("modal-host")!;
+  const title = () => host().querySelector(".modal__title")?.textContent;
+  const card: Card = { ...base, sessionId: "rn1", name: "old-name" };
+  let finish!: (v: null) => void;
+  let fail!: (e: unknown) => void;
+
+  async function submit(name: string): Promise<void> {
+    host().querySelector<HTMLElement>(".modal__title")!.click();
+    const input = host().querySelector<HTMLInputElement>("input.modal__title-input")!;
+    input.value = name;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await vi.advanceTimersByTimeAsync(0);
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
+    document.body.innerHTML = '<div id="modal-host"></div>';
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "rename_session") return new Promise((res, rej) => { finish = res; fail = rej; });
+      return Promise.resolve(cmd === "session_history" ? [] : null);
+    });
+    await openModal(card);
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+  afterEach(() => {
+    closeModal();
+    vi.useRealTimers();
+  });
+
+  it("shows the new name at once", async () => {
+    await submit("new-name");
+    expect(title()).toBe("new-name");
+  });
+
+  it("keeps the new name over a stale card", async () => {
+    await submit("new-name");
+    refreshModal([{ ...card, stateSince: 99, state: "working" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(title()).toBe("new-name");
+  });
+
+  it("drops the hold when the board catches up or after 10 s", async () => {
+    await submit("new-name");
+    refreshModal([{ ...card, name: "new-name" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    refreshModal([{ ...card, name: "newer" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(title()).toBe("newer");
+    await submit("again");
+    expect(title()).toBe("again");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(title()).toBe("newer");
+  });
+
+  it("puts the name back on failure", async () => {
+    await submit("new-name");
+    fail("rename refused");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(title()).toBe("old-name");
+    expect(host().querySelector(".modal__status")?.textContent).toContain("rename refused");
+  });
+
+  it("keeps the success status", async () => {
+    await submit("new-name");
+    finish(null);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(host().querySelector(".modal__status")?.textContent).toContain("Renamed to new-name");
+  });
+});
