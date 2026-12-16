@@ -40,9 +40,26 @@ impl CustomAgent {
 /// Whether `command`'s first word is a command in the user's interactive
 /// `shell` (an alias, a function or a program on its `PATH`).
 pub fn check_command(shell: &Path, command: &str, timeout: Duration) -> Result<(), String> {
-    let word = command.split_whitespace().next().unwrap_or("");
+    check_command_with(shell, command, timeout, &[])
+}
+
+/// The first word that is not a `NAME=value` prefix, if there is one.
+fn command_word(command: &str) -> Option<&str> {
+    command.split_whitespace().find(|w| {
+        let name = w.split('=').next().unwrap_or("");
+        let is_prefix = w.contains('=')
+            && name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        !is_prefix
+    })
+}
+
+fn check_command_with(shell: &Path, command: &str, timeout: Duration, envs: &[(&str, &str)]) -> Result<(), String> {
+    let Some(word) = command_word(command) else {
+        return Err("Type the command that starts the agent.".to_string());
+    };
     let script = format!("type -- {} >/dev/null 2>&1", sh_quote(word));
-    let mut child = spawn(shell, &script, false).map_err(|_| "Your shell did not answer in time.".to_string())?;
+    let mut child = spawn(shell, &script, false, envs).map_err(|e| format!("Could not start your shell: {e}"))?;
     let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -64,10 +81,14 @@ pub fn check_command(shell: &Path, command: &str, timeout: Duration) -> Result<(
 /// `claude` is replaced by a function that prints the variable, so no agent
 /// starts; `--version` keeps a command that bypasses the function harmless.
 pub fn probe_config_dir(shell: &Path, command: &str, timeout: Duration) -> Option<String> {
+    probe_config_dir_with(shell, command, timeout, &[])
+}
+
+fn probe_config_dir_with(shell: &Path, command: &str, timeout: Duration, envs: &[(&str, &str)]) -> Option<String> {
     use std::io::Read;
     const MARK: &str = "MAYA-DIR:";
-    let script = format!("claude() {{ printf '{MARK}%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; }}; {command} --version");
-    let mut child = spawn(shell, &script, true).ok()?;
+    let script = format!("unalias claude 2>/dev/null\nclaude() {{ printf '{MARK}%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; }}; {command} --version");
+    let mut child = spawn(shell, &script, true, envs).ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     // Read up to the marker line, not to the end of the pipe: a job the rc
@@ -94,9 +115,10 @@ pub fn probe_config_dir(shell: &Path, command: &str, timeout: Duration) -> Optio
 
 /// `shell -ic <script>`, stdin null, in its own process group so
 /// `kill_tree` reaches whatever the rc files start.
-fn spawn(shell: &Path, script: &str, pipe_stdout: bool) -> std::io::Result<std::process::Child> {
+fn spawn(shell: &Path, script: &str, pipe_stdout: bool, envs: &[(&str, &str)]) -> std::io::Result<std::process::Child> {
     use std::process::Stdio;
     let mut cmd = crate::command(shell);
+    cmd.envs(envs.iter().copied());
     cmd.args(["-ic", script]).stdin(Stdio::null()).stderr(Stdio::null());
     cmd.stdout(if pipe_stdout { Stdio::piped() } else { Stdio::null() });
     #[cfg(unix)]
@@ -149,31 +171,25 @@ mod tests {
         d
     }
 
-    /// Runs `f` with HOME set to a temp home holding `rc`; the env is
-    /// process-wide, so the tests that need it take this lock.
-    fn with_home<T>(rc: &str, f: impl FnOnce(&Path) -> T) -> T {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let h = home(rc);
-        let old = std::env::var_os("HOME");
-        std::env::set_var("HOME", h.path());
-        let out = f(h.path());
-        match old {
-            Some(v) => std::env::set_var("HOME", v),
-            None => std::env::remove_var("HOME"),
-        }
-        out
-    }
-
     const BASH: &str = "/bin/bash";
     const T: Duration = Duration::from_secs(10);
 
+    /// Runs `f` with the path of a temp home holding `rc`; the child gets it as HOME.
+    fn with_home<T>(rc: &str, f: impl FnOnce(&str) -> T) -> T {
+        let h = home(rc);
+        f(h.path().to_str().unwrap())
+    }
+
     #[test]
     fn check_command_accepts_an_alias_and_refuses_an_unknown_word() {
-        with_home("echo noise\nalias claude-max='true'\n", |_| {
-            assert_eq!(check_command(Path::new(BASH), "claude-max --x", T), Ok(()));
+        with_home("echo noise\nalias claude-max='true'\n", |h| {
+            let c = |cmd| check_command_with(Path::new(BASH), cmd, T, &[("HOME", h)]);
+            assert_eq!(c("claude-max --x"), Ok(()));
+            assert_eq!(c("CLAUDE_CONFIG_DIR=~/x claude-max --x"), Ok(()));
+            assert_eq!(c("FOO=1"), Err("Type the command that starts the agent.".to_string()));
+            assert_eq!(c("  "), Err("Type the command that starts the agent.".to_string()));
             assert_eq!(
-                check_command(Path::new(BASH), "claude-nope --x", T),
+                c("claude-nope --x"),
                 Err("claude-nope is not a command in your shell on this machine.".to_string())
             );
         });
@@ -182,15 +198,23 @@ mod tests {
     #[test]
     fn the_probe_reads_claude_config_dir_from_an_env_prefix_alias() {
         with_home("echo hi; alias claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'\n", |h| {
-            let got = probe_config_dir(Path::new(BASH), "claude-max", T);
-            assert_eq!(got, Some(format!("{}/.claude-max", h.display())));
+            let got = probe_config_dir_with(Path::new(BASH), "claude-max", T, &[("HOME", h)]);
+            assert_eq!(got, Some(format!("{h}/.claude-max")));
         });
     }
 
     #[test]
     fn the_probe_gives_none_without_the_variable() {
-        with_home("alias claude-plain='claude'\n", |_| {
-            assert_eq!(probe_config_dir(Path::new(BASH), "claude-plain", T), None);
+        with_home("alias claude-plain='claude'\n", |h| {
+            assert_eq!(probe_config_dir_with(Path::new(BASH), "claude-plain", T, &[("HOME", h)]), None);
+        });
+    }
+
+    #[test]
+    fn the_probe_works_when_claude_is_an_alias() {
+        with_home("alias claude='echo real'\nalias claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'\n", |h| {
+            let got = probe_config_dir_with(Path::new(BASH), "claude-max", T, &[("HOME", h)]);
+            assert_eq!(got, Some(format!("{h}/.claude-max")));
         });
     }
 
