@@ -107,6 +107,11 @@ pub trait Executor: Send + Sync {
     fn agents(&self) -> Option<Vec<crate::agents::AgentInfo>> {
         None
     }
+    /// The custom agents a new session here can start, for the main's New
+    /// session modal; `None` from a Maya that cannot start one.
+    fn custom_agents(&self) -> Option<Vec<crate::custom_agent::CustomAgent>> {
+        None
+    }
     /// What was running on this machine when its Maya last stopped, for
     /// the main's banner; `None` from a Maya that does not remember.
     fn remembered(&self) -> Option<Vec<crate::remembered::Remembered>> {
@@ -849,7 +854,7 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
         if since.map_or(true, |d| d >= BOARD_GAP) && (board_wanted || refresh) {
             board_wanted = false;
             let (cards, dirs) = exec.board();
-            let frame = encode(&Up::Board { cards: board_up(cards), dirs, agents: exec.agents(), remembered: exec.remembered() });
+            let frame = encode(&Up::Board { cards: board_up(cards), dirs, agents: exec.agents(), remembered: exec.remembered(), custom_agents: exec.custom_agents() });
             if refresh || last_board.as_ref().map_or(true, |(_, f)| *f != frame) {
                 ch.send(&frame).map_err(|e| format!("Lost the connection to the main Maya: {e}"))?;
                 last_board = Some((Instant::now(), frame));

@@ -43,6 +43,15 @@ pub fn program_for(agent: Harness, custom: Option<&CustomAgent>) -> Result<Progr
     }
 }
 
+/// How a terminal starts `agent`: through `custom`'s command when given,
+/// else its binary by name, which the terminal's own shell finds.
+pub fn terminal_program(agent: Harness, custom: Option<&CustomAgent>) -> Result<Program, String> {
+    match custom {
+        Some(_) => program_for(agent, custom),
+        None => Ok(Program::Binary(PathBuf::from(crate::launch::binary_name(agent)))),
+    }
+}
+
 impl Program {
     /// The shell script: the command with the agent's arguments after it.
     fn script(command: &str) -> String {

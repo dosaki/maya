@@ -747,19 +747,11 @@ pub fn start_session(l: &Local, dir: Option<String>, prompt: String, options: la
         return Err("Type a prompt first.".into());
     }
     options.validate_shape()?;
-    let (root, maya_dir, agents, clones_root) = {
+    let (root, maya_dir, agents, clones_root, custom) = {
         let store = l.store.lock().unwrap();
-        (projects_root(&store)?, store.claude_dir().join("maya"), store.agents_source(), store.config.clones_dir_path())
+        (projects_root(&store)?, store.claude_dir().join("maya"), store.agents_source(), store.config.clones_dir_path(), store.config.custom_agents.clone())
     };
-    // Claude Code's models are Maya's own fixed list. Listing the agents is
-    // only for the others, and can take seconds, so a Claude start skips it.
-    let info = if options.agent == model::Harness::ClaudeCode {
-        crate::agents::claude()
-    } else {
-        agents().into_iter().find(|a| a.harness == options.agent).ok_or_else(|| format!("{} is not installed on this machine.", launch::label(options.agent)))?
-    };
-    options.validate(&info.model_ids())?;
-    check_codex_effort(&info, &options)?;
+    let (info, program) = session_agent(&options, &custom, agents)?;
     let dirs = launch::list_project_dirs(&root);
     let picked = match dir {
         Some(_) => None,
@@ -782,12 +774,42 @@ pub fn start_session(l: &Local, dir: Option<String>, prompt: String, options: la
         }
         target = crate::worktree::add_for_session(&target, &clones_root, options.chosen_name(), &prompt)?;
     }
-    open_session(l, &target, how, &prompt, &options, &info, &maya_dir)
+    open_session(l, &target, how, &prompt, &options, &info, &program, &maya_dir)
+}
+
+/// What a new session runs: the agent's models, which the options must
+/// name, and its program. A custom agent must still be on this machine and
+/// of the chosen kind; its models are the kind's (none but the default when
+/// the kind's own binary is not installed). Claude Code's models are Maya's
+/// own fixed list: listing the agents is only for the others, and can take
+/// seconds, so a Claude start skips it.
+fn session_agent(options: &launch::LaunchOptions, custom: &[crate::custom_agent::CustomAgent], agents: std::sync::Arc<dyn Fn() -> Vec<crate::agents::AgentInfo> + Send + Sync>) -> Result<(crate::agents::AgentInfo, crate::program::Program), String> {
+    let custom = match options.custom.as_deref() {
+        Some(id) => {
+            let agent = custom.iter().find(|a| a.id == id).ok_or("That custom agent no longer exists on this machine.")?;
+            if agent.kind != options.agent {
+                return Err(format!("That custom agent is not a {} agent.", launch::label(options.agent)));
+            }
+            Some(agent)
+        }
+        None => None,
+    };
+    let listed = || agents().into_iter().find(|a| a.harness == options.agent);
+    let info = match (options.agent, custom) {
+        (model::Harness::ClaudeCode, _) => crate::agents::claude(),
+        (agent, Some(_)) => listed().unwrap_or_else(|| crate::agents::AgentInfo { harness: agent, models: vec![], efforts: vec![], modes: vec![] }),
+        (agent, None) => listed().ok_or_else(|| format!("{} is not installed on this machine.", launch::label(agent)))?,
+    };
+    options.validate(&info.model_ids())?;
+    check_codex_effort(&info, options)?;
+    let program = crate::program::terminal_program(options.agent, custom)?;
+    Ok((info, program))
 }
 
 /// Starts the agent in `target`, which exists: through the server for
-/// OpenCode, else in a terminal running the prompt file.
-fn open_session(l: &Local, target: &Path, how: &str, prompt: &str, options: &launch::LaunchOptions, info: &crate::agents::AgentInfo, maya_dir: &Path) -> Result<StartResult, String> {
+/// OpenCode, else in a terminal running `program` on the prompt file.
+#[allow(clippy::too_many_arguments)]
+fn open_session(l: &Local, target: &Path, how: &str, prompt: &str, options: &launch::LaunchOptions, info: &crate::agents::AgentInfo, program: &crate::program::Program, maya_dir: &Path) -> Result<StartResult, String> {
     if options.agent == model::Harness::OpenCode {
         let terminal = start_opencode(l, target, prompt, options.chosen_name(), options, info)?;
         return Ok(StartResult { dir: target.to_string_lossy().into_owned(), how: how.to_string(), terminal });
@@ -801,7 +823,7 @@ fn open_session(l: &Local, target: &Path, how: &str, prompt: &str, options: &lau
         Store::refresh_shared(l.store, now_ms());
         l.store.lock().unwrap().live_session_ids()
     };
-    let terminal = l.terminal.open(&launch::session_command(target, &file, options, grok_id.as_deref()), target, &tmux_label())?;
+    let terminal = l.terminal.open(&launch::session_command(target, &file, options, grok_id.as_deref(), program), target, &tmux_label())?;
     if let (Some(name), false) = (options.chosen_name(), options.agent == model::Harness::ClaudeCode) {
         let target = target.to_string_lossy();
         l.store.lock().unwrap().add_pending_name(crate::pending_names::PendingName::new(options.agent, &target, name, now_ms(), known, grok_id));
@@ -817,20 +839,14 @@ pub fn start_scratch(l: &Local, prompt: String, options: launch::LaunchOptions) 
         return Err("Type a prompt first.".into());
     }
     options.validate_shape()?;
-    let (maya_dir, agents) = {
+    let (maya_dir, agents, custom) = {
         let store = l.store.lock().unwrap();
-        (store.claude_dir().join("maya"), store.agents_source())
+        (store.claude_dir().join("maya"), store.agents_source(), store.config.custom_agents.clone())
     };
-    let info = if options.agent == model::Harness::ClaudeCode {
-        crate::agents::claude()
-    } else {
-        agents().into_iter().find(|a| a.harness == options.agent).ok_or_else(|| format!("{} is not installed on this machine.", launch::label(options.agent)))?
-    };
-    options.validate(&info.model_ids())?;
-    check_codex_effort(&info, &options)?;
+    let (info, program) = session_agent(&options, &custom, agents)?;
     let target = launch::scratch_dir(&short_id());
     std::fs::create_dir_all(&target).map_err(|e| format!("cannot create {}: {e}", target.display()))?;
-    open_session(l, &target, "scratch", &prompt, &options, &info, &maya_dir)
+    open_session(l, &target, "scratch", &prompt, &options, &info, &program, &maya_dir)
 }
 
 /// Opens a terminal in the folder resuming `session_id` with `agent`. The id
@@ -959,12 +975,13 @@ pub fn resume_relayed(l: &Local, agent: model::Harness, dir: &str, session_id: &
 /// folder. For an agent that takes no name on its command line the review
 /// name waits in the store, as `start_session`'s does.
 pub fn start_review(l: &Local, pr: &crate::reviews::ReviewPr) -> Result<String, String> {
-    let (agent, clones, live, template, agents, sites) = {
+    let (agent, custom, clones, live, template, agents, sites) = {
         let store = l.store.lock().unwrap();
-        (store.config.brain(), store.config.clones_dir_path(), store.live_cwds(), store.config.review_prompt.clone(), store.agents_source(), crate::forge::sites(&store.config.git_connections()))
+        (store.config.brain(), store.config.brain_custom().is_some(), store.config.clones_dir_path(), store.live_cwds(), store.config.review_prompt.clone(), store.agents_source(), crate::forge::sites(&store.config.git_connections()))
     };
     let site = sites.into_iter().find(|s| s.provider == pr.forge).ok_or_else(|| format!("Turn on {} in Settings → Git first.", pr.forge.label()))?;
-    if agent != model::Harness::ClaudeCode && !agents().iter().any(|a| a.harness == agent) {
+    // A custom brain's command starts the agent whether or not its kind's binary is installed.
+    if agent != model::Harness::ClaudeCode && !custom && !agents().iter().any(|a| a.harness == agent) {
         return Err(format!("{} is not installed on this machine.", launch::label(agent)));
     }
     let target = crate::reviews::resolve_target(&clones, &site, &pr.repo, pr.number)?;
@@ -990,12 +1007,13 @@ struct WorkItemPlan {
 
 fn work_item_plan(l: &Local, item: &crate::work_items::WorkItem, repo: &crate::work_items::ItemRepo) -> Result<WorkItemPlan, String> {
     use crate::work_items::start;
-    let (agent, clones, live, template, agents, sites, maya_dir) = {
+    let (agent, custom, clones, live, template, agents, sites, maya_dir) = {
         let store = l.store.lock().unwrap();
-        (store.config.brain(), store.config.clones_dir_path(), store.live_cwds(), store.config.work_items.prompt.clone(), store.agents_source(), crate::forge::sites(&store.config.git_connections()), store.claude_dir().join("maya"))
+        (store.config.brain(), store.config.brain_custom().is_some(), store.config.clones_dir_path(), store.live_cwds(), store.config.work_items.prompt.clone(), store.agents_source(), crate::forge::sites(&store.config.git_connections()), store.claude_dir().join("maya"))
     };
     let site = sites.into_iter().find(|s| s.provider == repo.forge).ok_or_else(|| format!("Turn on {} in Settings → Git first.", repo.forge.label()))?;
-    if agent != model::Harness::ClaudeCode && !agents().iter().any(|a| a.harness == agent) {
+    // A custom brain's command starts the agent whether or not its kind's binary is installed.
+    if agent != model::Harness::ClaudeCode && !custom && !agents().iter().any(|a| a.harness == agent) {
         return Err(format!("{} is not installed on this machine.", launch::label(agent)));
     }
     let target = start::resolve_target(&clones, &site, &repo.path, &start::item_tag(item), &start::branch_name(item))?;
@@ -1051,12 +1069,13 @@ fn create_clones_dir(clones: &Path) -> Result<(), String> {
 /// directory `clones` (which exists), on `prompt`, as a session named
 /// `session`. OpenCode's session is created on its server first, so the
 /// core runs the steps itself; the others get a terminal in `clones` that
-/// runs them and then the agent. For an agent that takes no name on its
-/// command line the name waits in the store. Returns `dir`.
+/// runs them and then the agent: the brain's custom agent when it has one.
+/// For an agent that takes no name on its command line the name waits in
+/// the store. Returns `dir`.
 fn launch_in_clone(l: &Local, agent: model::Harness, clones: &Path, dir: &Path, steps: Vec<Vec<String>>, session: &str, prompt: &str) -> Result<String, String> {
-    let (maya_dir, agents) = {
+    let (maya_dir, agents, custom) = {
         let store = l.store.lock().unwrap();
-        (store.claude_dir().join("maya"), store.agents_source())
+        (store.claude_dir().join("maya"), store.agents_source(), store.config.brain_custom().filter(|c| c.kind == agent).cloned())
     };
     if agent == model::Harness::OpenCode {
         crate::reviews::run_git_steps(&steps)?;
@@ -1068,13 +1087,14 @@ fn launch_in_clone(l: &Local, agent: model::Harness, clones: &Path, dir: &Path, 
         start_opencode(l, dir, prompt, Some(session), &options, &info)?;
         return Ok(dir.to_string_lossy().into_owned());
     }
+    let program = crate::program::terminal_program(agent, custom.as_ref())?;
     let file = launch::write_prompt_file(&maya_dir, prompt)?;
     let grok_id = (agent == model::Harness::Grok).then(launch::new_session_uuid);
     let known = {
         Store::refresh_shared(l.store, now_ms());
         l.store.lock().unwrap().live_session_ids()
     };
-    let command = crate::reviews::shell_command(agent, dir, clones, &steps, session, &file, grok_id.as_deref());
+    let command = crate::reviews::shell_command(agent, &program, dir, clones, &steps, session, &file, grok_id.as_deref());
     l.terminal.open_for_folder(&command, clones, dir, &tmux_label())?;
     if agent != model::Harness::ClaudeCode {
         l.store.lock().unwrap().add_pending_name(crate::pending_names::PendingName::new(agent, &dir.to_string_lossy(), session, now_ms(), known, grok_id));
@@ -1851,6 +1871,24 @@ mod tests {
         assert!(!command.contains("git clone") && command.contains("fetch origin"), "{command}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_review_follows_a_custom_brain() {
+        let (_dir, store, clones) = store_reviewing_in_clones();
+        repo_with_origin(&clones.join("bedrock"), "git@github.com:Org/bedrock.git");
+        {
+            let mut s = store.lock().unwrap();
+            s.config.custom_agents.push(crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind: Harness::ClaudeCode, config_dir: None });
+            s.config.agent_custom = Some("agent-1".into());
+        }
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        start_review(&l, &bedrock_pr()).unwrap();
+        let calls = fake.calls.lock().unwrap();
+        let Call::Open { command, .. } = &calls[0] else { panic!("{calls:?}") };
+        assert!(command.contains(r#" -ic 'claude-max "$@"' maya-agent -n "#), "{command}");
+    }
+
     #[test]
     fn a_review_never_runs_in_the_projects_directory() {
         let (dir, store, clones) = store_reviewing_in_clones();
@@ -2289,6 +2327,66 @@ mod tests {
         assert!(label.starts_with("maya-") && label.len() == 13, "{label}");
         let calls = t.calls.lock().unwrap();
         assert!(matches!(&calls[0], Call::Open { command, cwd, label: l2 } if command.contains("claude") && cwd.ends_with("proj") && l2 == &label));
+        drop(dir);
+    }
+
+    /// A store with the `proj` project and `claude-max`, a custom agent of `kind`, as `agent-1`.
+    fn store_with_custom(kind: Harness) -> (tempfile::TempDir, Mutex<Store>) {
+        let (dir, store) = store_with_projects(&["proj"]);
+        store.lock().unwrap().config.custom_agents.push(crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind, config_dir: None });
+        (dir, store)
+    }
+
+    #[test]
+    fn a_start_with_a_custom_id_that_is_gone_is_refused() {
+        let (dir, store) = store_with_custom(Harness::ClaudeCode);
+        let t = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &t };
+        let options = LaunchOptions { custom: Some("agent-9".into()), ..Default::default() };
+        assert_eq!(start_session(&l, Some("proj".into()), "hello".into(), options.clone()).unwrap_err(), "That custom agent no longer exists on this machine.");
+        assert_eq!(start_scratch(&l, "hello".into(), options).unwrap_err(), "That custom agent no longer exists on this machine.");
+        assert!(t.calls.lock().unwrap().is_empty());
+        drop(dir);
+    }
+
+    #[test]
+    fn a_start_whose_custom_kind_differs_is_refused() {
+        let (dir, store) = store_with_custom(Harness::Codex);
+        let t = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &t };
+        let options = LaunchOptions { agent: Harness::ClaudeCode, custom: Some("agent-1".into()), ..Default::default() };
+        assert_eq!(start_session(&l, Some("proj".into()), "hello".into(), options).unwrap_err(), "That custom agent is not a Claude Code agent.");
+        assert!(t.calls.lock().unwrap().is_empty());
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_start_runs_the_agents_command_through_the_shell() {
+        let (dir, store) = store_with_custom(Harness::ClaudeCode);
+        let t = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &t };
+        let options = LaunchOptions { custom: Some("agent-1".into()), model: Some("sonnet".into()), ..Default::default() };
+        start_session(&l, Some("proj".into()), "hello".into(), options).unwrap();
+        let calls = t.calls.lock().unwrap();
+        assert!(matches!(&calls[0], Call::Open { command, .. } if command.contains(r#" -ic 'claude-max "$@"' maya-agent --model sonnet -- "$p""#)), "{calls:?}");
+        drop(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_start_of_a_kind_not_installed_takes_only_the_default_model() {
+        // Kiro is not installed here: the command alone starts it.
+        let (dir, store) = store_with_custom(Harness::Kiro);
+        let store = Mutex::new(store.into_inner().unwrap().with_agents(vec![]));
+        let t = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &t };
+        let with_model = LaunchOptions { agent: Harness::Kiro, custom: Some("agent-1".into()), model: Some("auto".into()), ..Default::default() };
+        assert_eq!(start_session(&l, Some("proj".into()), "hello".into(), with_model).unwrap_err(), "Unknown model: auto");
+        let plain = LaunchOptions { agent: Harness::Kiro, custom: Some("agent-1".into()), ..Default::default() };
+        start_session(&l, Some("proj".into()), "hello".into(), plain).unwrap();
+        let calls = t.calls.lock().unwrap();
+        assert!(matches!(&calls[0], Call::Open { command, .. } if command.ends_with(r#" -ic 'claude-max "$@"' maya-agent chat -- "$p""#)), "{calls:?}");
         drop(dir);
     }
 

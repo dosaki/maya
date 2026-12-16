@@ -159,6 +159,10 @@ pub struct LaunchOptions {
     /// Where to open this session's terminal; None uses the Settings choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<crate::config::NewSessionTerminal>,
+    /// The custom agent (its id) that starts the session, of kind `agent`;
+    /// None starts `agent`'s own binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
 }
 
 fn chosen(v: &Option<String>) -> Option<&str> {
@@ -747,7 +751,8 @@ pub fn applescript_run(cmd: &str) -> String {
 /// argument that is never read as an option: after `--`, or for
 /// Antigravity, whose Go flag parser has no `--`, as `--prompt-interactive="$p"`.
 /// `session_id` is Grok's `--session-id`, so Maya knows the new session's id.
-pub fn session_command(target: &Path, prompt_file: &Path, opts: &LaunchOptions, session_id: Option<&str>) -> String {
+/// `program` starts the agent: its binary by name, or a custom agent's command.
+pub fn session_command(target: &Path, prompt_file: &Path, opts: &LaunchOptions, session_id: Option<&str>, program: &crate::program::Program) -> String {
     let file = shell_single_quote(&prompt_file.to_string_lossy());
     let mut args = opts.flags();
     if opts.agent == Harness::ClaudeCode {
@@ -759,16 +764,12 @@ pub fn session_command(target: &Path, prompt_file: &Path, opts: &LaunchOptions, 
         args.push_str(&format!(" --session-id {}", shell_single_quote(id)));
     }
     let prompt = if opts.agent == Harness::Antigravity { " --prompt-interactive=\"$p\"" } else { " -- \"$p\"" };
-    // Kiro's interactive chat is a subcommand of its binary.
-    let program = match opts.agent {
-        Harness::Kiro => "kiro-cli chat",
-        agent => binary_name(agent),
-    };
+    let program = program.shell_line(opts.agent);
     format!("cd {} && p=\"$(cat {file})\" && rm -f {file} && {program}{args}{prompt}", shell_single_quote(&target.to_string_lossy()))
 }
 
 pub fn applescript_launch(target: &Path, prompt_file: &Path, opts: &LaunchOptions) -> String {
-    applescript_run(&session_command(target, prompt_file, opts, None))
+    applescript_run(&session_command(target, prompt_file, opts, None, &crate::program::Program::Binary(PathBuf::from(binary_name(opts.agent)))))
 }
 
 /// A random version-4 UUID, for Grok's `--session-id`.
@@ -1128,9 +1129,35 @@ mod tests {
         assert!(n(&"x".repeat(61)).validate_shape().unwrap_err().contains("too long"));
     }
 
+    /// A built-in agent's program, as a terminal finds it by name.
+    fn bin(agent: Harness) -> crate::program::Program {
+        crate::program::Program::Binary(PathBuf::from(binary_name(agent)))
+    }
+
+    #[test]
+    fn a_built_in_session_line_is_unchanged() {
+        let o = LaunchOptions { agent: Harness::ClaudeCode, model: Some("sonnet".into()), ..Default::default() };
+        assert_eq!(session_command(Path::new("/r/a"), Path::new("/p/1.txt"), &o, None, &bin(Harness::ClaudeCode)), r#"cd '/r/a' && p="$(cat '/p/1.txt')" && rm -f '/p/1.txt' && claude --model sonnet -- "$p""#);
+        let kiro = opts(Harness::Kiro);
+        assert_eq!(session_command(Path::new("/r/a"), Path::new("/p/1.txt"), &kiro, None, &bin(Harness::Kiro)), r#"cd '/r/a' && p="$(cat '/p/1.txt')" && rm -f '/p/1.txt' && kiro-cli chat -- "$p""#);
+    }
+
+    #[test]
+    fn a_custom_agents_session_line_runs_through_the_shell() {
+        let o = LaunchOptions { agent: Harness::ClaudeCode, model: Some("sonnet".into()), ..Default::default() };
+        let program = crate::program::Program::Shell { shell: PathBuf::from("/bin/zsh"), command: "claude-max".into() };
+        let s = session_command(Path::new("/r/a"), Path::new("/p/1.txt"), &o, None, &program);
+        assert!(s.contains(r#"'/bin/zsh' -ic 'claude-max "$@"' maya-agent --model sonnet -- "$p""#), "{s}");
+        assert!(s.starts_with(r#"cd '/r/a' && p="$(cat '/p/1.txt')" && rm -f '/p/1.txt' && "#), "{s}");
+        // Kiro's chat subcommand follows the wrapper, as an argument to the command.
+        let kiro = crate::program::Program::Shell { shell: PathBuf::from("/bin/zsh"), command: "kiro-work".into() };
+        let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &opts(Harness::Kiro), None, &kiro);
+        assert!(s.ends_with(r#"&& '/bin/zsh' -ic 'kiro-work "$@"' maya-agent chat -- "$p""#), "{s}");
+    }
+
     #[test]
     fn each_agent_runs_its_binary_with_the_prompt() {
-        let line = |o: &LaunchOptions, id| session_command(Path::new("/r/a"), Path::new("/p/1.txt"), o, id);
+        let line = |o: &LaunchOptions, id| session_command(Path::new("/r/a"), Path::new("/p/1.txt"), o, id, &bin(o.agent));
         assert!(line(&opts(Harness::ClaudeCode), None).ends_with("&& claude -- \"$p\""));
         assert!(line(&opts(Harness::Codex), None).ends_with("&& codex -- \"$p\""));
         assert!(line(&opts(Harness::Antigravity), None).ends_with("&& agy --prompt-interactive=\"$p\""));
@@ -1145,7 +1172,7 @@ mod tests {
         // The prompt is never in the line itself: it is read from the file into
         // $p, and given after `--`, or as `--flag="$p"` for Go's flag parser.
         for agent in [Harness::ClaudeCode, Harness::Codex, Harness::Antigravity, Harness::Grok, Harness::Kiro] {
-            let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &opts(agent), None);
+            let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &opts(agent), None, &bin(agent));
             assert!(s.ends_with(" -- \"$p\"") || s.ends_with("--prompt-interactive=\"$p\""), "{s}");
         }
     }
@@ -1153,11 +1180,11 @@ mod tests {
     #[test]
     fn a_claude_name_is_single_quoted() {
         let o = LaunchOptions { name: Some("it's \"$(rm -rf ~)\"".into()), ..Default::default() };
-        let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &o, None);
+        let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &o, None, &bin(o.agent));
         assert!(s.ends_with(r#"&& claude -n 'it'\''s "$(rm -rf ~)"' -- "$p""#), "{s}");
         // The other agents take no name flag: Maya renames them later.
         let codex = LaunchOptions { agent: Harness::Codex, name: Some("x".into()), ..Default::default() };
-        assert!(!session_command(Path::new("/r"), Path::new("/p/1.txt"), &codex, None).contains(" -n "));
+        assert!(!session_command(Path::new("/r"), Path::new("/p/1.txt"), &codex, None, &bin(Harness::Codex)).contains(" -n "));
     }
 
     #[test]

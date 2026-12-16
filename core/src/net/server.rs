@@ -41,7 +41,7 @@ use super::{tcp_of, Stream};
 use super::merge::{display_names, RemoteBoard};
 use super::identity::{encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
-use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
+use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_CUSTOM_AGENTS, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
 use super::secure::{self, Channel, ChannelError, Fail, Got};
 use super::routing::MachineInfo;
 use super::{AssistantStatus, NetworkStatus, PairingCode};
@@ -463,7 +463,7 @@ impl Server {
             .filter_map(|(p, (id, label))| {
                 self.by_id.get(&id).map(|b| {
                     let can = |cap: &str| self.peers.get(&id).is_some_and(|p| p.caps.iter().any(|c| c == cap));
-                    RemoteBoard { machine: label, hostname: p.hostname.clone(), platform: p.platform.clone(), address: p.address.clone(), worktrees: can(CAP_WORKTREE), terminals: self.terminals && can(CAP_TERMINAL), terminal_choices: self.peers.get(&id).and_then(|p| p.terminals.clone()).filter(|_| b.connected && can(CAP_PICK_TERMINAL)), commands: self.peers.get(&id).and_then(|p| p.commands.clone()), ..b.clone() }
+                    RemoteBoard { machine: label, hostname: p.hostname.clone(), platform: p.platform.clone(), address: p.address.clone(), worktrees: can(CAP_WORKTREE), terminals: self.terminals && can(CAP_TERMINAL), terminal_choices: self.peers.get(&id).and_then(|p| p.terminals.clone()).filter(|_| b.connected && can(CAP_PICK_TERMINAL)), commands: self.peers.get(&id).and_then(|p| p.commands.clone()), custom_agents: b.custom_agents.clone().filter(|_| can(CAP_CUSTOM_AGENTS)), ..b.clone() }
                 })
             })
             .collect();
@@ -2044,7 +2044,7 @@ fn pump(ctx: &Ctx, ch: &mut Chan, link: &Link) -> String {
 
 fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
     match up {
-        Up::Board { cards, dirs, agents, remembered } => {
+        Up::Board { cards, dirs, agents, remembered, custom_agents } => {
             // The first board of a connection is seeded, not announced, only
             // when this run of the main holds no board for the assistant: it
             // just paired, or the main just started. A reconnect's first board
@@ -2062,7 +2062,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
                 if current {
                     s.touch(&link.id);
                     // `sync_boards` fills in the label, hostname, platform and address.
-                    s.by_id.insert(link.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards, dirs, agents, remembered, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: now_ms(), connected: true });
+                    s.by_id.insert(link.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards, dirs, agents, remembered, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: now_ms(), connected: true, custom_agents });
                     s.sync_boards();
                 }
                 current
@@ -2973,7 +2973,7 @@ mod tests {
     }
 
     fn empty_board() -> Up {
-        Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None }
+        Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None }
     }
 
     #[test]
@@ -3036,7 +3036,7 @@ mod tests {
         send(&mut ch, &Up::Commands { agents: list.clone() });
         wait_until(|| super::super::merge::commands_of(&handle.boards(), "desk") == Some(list.clone()));
         // A later board keeps them: wait until it is the one held, then look.
-        send(&mut ch, &Up::Board { cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None });
+        send(&mut ch, &Up::Board { cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().iter().any(|b| b.machine == "desk" && b.cards.iter().any(|c| c.session_id == "r1")));
         assert_eq!(super::super::merge::commands_of(&handle.boards(), "desk"), Some(list.clone()), "a board does not drop them");
         let later = vec![AgentCommands { harness: Harness::Codex, commands: vec![] }];
@@ -3461,7 +3461,7 @@ mod tests {
     fn pairs_snapshots_and_round_trips_a_command() {
         let (handle, port) = test_server();
         let (mut ws, id, key) = pair_client(&handle, port, "laptop");
-        send(&mut ws, &Up::Board { cards: vec![card("r1", "remote")], dirs: vec!["proj".into()], agents: Some(vec![crate::agents::claude()]), remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![card("r1", "remote")], dirs: vec!["proj".into()], agents: Some(vec![crate::agents::claude()]), remembered: None, custom_agents: None });
         wait_until(|| handle.shared.lock().unwrap().boards.iter().any(|b| b.machine == "laptop" && b.cards.len() == 1));
         assert_eq!(handle.boards().iter().find(|b| b.machine == "laptop").unwrap().agents.as_ref().unwrap().len(), 1);
         // A command from the main reaches the client and its result comes back.
@@ -3485,12 +3485,27 @@ mod tests {
         let (handle, port) = test_server();
         let (mut new, _, _, _) = pair_client_caps(&handle, port, "new", &[CAP_WORKTREE]);
         let (mut old, _, _, _) = pair_client_caps(&handle, port, "old", &[]);
-        send(&mut new, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None });
-        send(&mut old, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None });
+        send(&mut new, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        send(&mut old, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().len() == 2);
         let boards = handle.boards();
         assert!(boards.iter().find(|b| b.machine == "new").unwrap().worktrees);
         assert!(!boards.iter().find(|b| b.machine == "old").unwrap().worktrees);
+        handle.stop();
+    }
+
+    #[test]
+    fn a_boards_custom_agents_count_only_with_the_cap() {
+        let (handle, port) = test_server();
+        let (mut new, _, _, _) = pair_client_caps(&handle, port, "new", &[super::CAP_CUSTOM_AGENTS]);
+        let (mut old, _, _, _) = pair_client_caps(&handle, port, "old", &[]);
+        let max = crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind: crate::model::Harness::ClaudeCode, config_dir: None };
+        send(&mut new, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: Some(vec![max.clone()]) });
+        send(&mut old, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: Some(vec![max.clone()]) });
+        wait_until(|| handle.boards().len() == 2);
+        let boards = handle.boards();
+        assert_eq!(crate::net::merge::custom_agents_of(&boards, "new"), Some(vec![max]));
+        assert_eq!(crate::net::merge::custom_agents_of(&boards, "old"), None, "no cap: it may not start one");
         handle.stop();
     }
 
@@ -3605,7 +3620,7 @@ mod tests {
         ws.send(r#"{"type":"dance"}"#).unwrap();
         send(&mut ws, &Up::Ping);
         assert_eq!(recv(&mut ws), Down::Pong);
-        send(&mut ws, &Up::Board { cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().iter().any(|b| b.machine == "desk" && b.connected));
         assert!(counter.boards.load(Ordering::SeqCst) >= 1);
         // A command in flight fails when its assistant goes away, and the
@@ -3703,7 +3718,7 @@ mod tests {
         let mut s = Server::new(GroupCopy::default(), group::me(&NetworkConfig::default(), "bWFpbg=="), "desk".into());
         let (first, previous, _) = s.record_pairing("a2V5", "192.168.55.70", "Gnowee", "TKC-0176", "macos", false);
         assert!(previous.is_none());
-        s.by_id.insert(first.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected: false });
+        s.by_id.insert(first.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected: false, custom_agents: None });
         // The same key from another address: the same machine, at its new address.
         let (second, previous, _) = s.record_pairing("a2V5", "192.168.55.80", "Gnowee", "TKC-0176", "macos", false);
         assert_eq!(previous.as_ref(), Some(&first));
@@ -3735,10 +3750,10 @@ mod tests {
         let state = |id: &str, state: State, since: u64| Card { state, state_since: since, ..card(id, "x") };
         let (mut ws, _, key) = pair_client(&handle, port, "desk");
         // Open when it paired: an ask and a finished turn. Nothing is announced.
-        send(&mut ws, &Up::Board { cards: vec![state("r1", State::Awaiting, 100), state("r2", State::Completed, 100)], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![state("r1", State::Awaiting, 100), state("r2", State::Completed, 100)], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().iter().any(|b| b.cards.len() == 2));
         // A new ask after that is announced, and only it.
-        send(&mut ws, &Up::Board { cards: vec![state("r1", State::Awaiting, 100), state("r2", State::Completed, 100), state("r3", State::Awaiting, 200)], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![state("r1", State::Awaiting, 100), state("r2", State::Completed, 100), state("r3", State::Awaiting, 200)], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| !counter.announced.lock().unwrap().is_empty());
         assert_eq!(*counter.announced.lock().unwrap(), ["r3"]);
         // It drops; while it is away r1 asks something new and r2 finishes again.
@@ -3747,7 +3762,7 @@ mod tests {
         let mut ws = connect_as(&handle, port, &key, "desk", &[]);
         assert!(matches!(recv(&mut ws), Down::Welcome { .. }));
         // The main still holds its board, so the reconnect's first board is news.
-        send(&mut ws, &Up::Board { cards: vec![state("r1", State::Awaiting, 300), state("r2", State::Completed, 300), state("r3", State::Awaiting, 200)], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![state("r1", State::Awaiting, 300), state("r2", State::Completed, 300), state("r3", State::Awaiting, 200)], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| counter.announced.lock().unwrap().len() == 3);
         assert_eq!(*counter.announced.lock().unwrap(), ["r3", "r1", "r2"], "what began while away is announced; r3 is not repeated");
         handle.stop();
@@ -3768,9 +3783,9 @@ mod tests {
         let _ = counter.server.set(restarted.shared.clone());
         let mut ws = connect_as(&restarted, restarted.port(), &key, "desk", &[]);
         assert!(matches!(recv(&mut ws), Down::Welcome { .. }));
-        send(&mut ws, &Up::Board { cards: vec![Card { state: State::Awaiting, state_since: 100, ..card("r1", "x") }], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![Card { state: State::Awaiting, state_since: 100, ..card("r1", "x") }], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| restarted.boards().iter().any(|b| b.cards.len() == 1));
-        send(&mut ws, &Up::Board { cards: vec![Card { state: State::Awaiting, state_since: 100, ..card("r1", "x") }, Card { state: State::Awaiting, state_since: 200, ..card("r2", "x") }], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![Card { state: State::Awaiting, state_since: 100, ..card("r1", "x") }, Card { state: State::Awaiting, state_since: 200, ..card("r2", "x") }], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| !counter.announced.lock().unwrap().is_empty());
         assert_eq!(*counter.announced.lock().unwrap(), ["r2"]);
         restarted.stop();
@@ -3883,11 +3898,11 @@ mod tests {
         let note = |handle: &ServerHandle| handle.status().assistants.iter().find(|a| a.id == id).unwrap().note.clone();
         let ours = env!("CARGO_PKG_VERSION");
         assert_eq!(note(&handle), Some(format!("runs Maya t; this Mac runs {ours}")));
-        send(&mut ws, &Up::Board { cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().iter().any(|b| b.cards.len() == 1));
         // A newer Maya's board: a card state this version does not know. (An
         // unknown harness is readable since 0.11.0: it decodes to Other.)
-        let mut future = serde_json::to_value(Up::Board { cards: vec![card("r2", "y")], dirs: vec![], agents: None, remembered: None }).unwrap();
+        let mut future = serde_json::to_value(Up::Board { cards: vec![card("r2", "y")], dirs: vec![], agents: None, remembered: None, custom_agents: None }).unwrap();
         future["cards"][0]["state"] = "future-state".into();
         ws.send(&future.to_string()).unwrap();
         wait_until(|| note(&handle).is_some_and(|n| n.ends_with(UNREADABLE_BOARD)));
@@ -3906,7 +3921,7 @@ mod tests {
         assert!(!cards[0].stale, "the kept cards stay un-stale while the note explains why they do not change");
         assert!(note(&handle).unwrap().ends_with(UNREADABLE_BOARD));
         // A readable board clears the note.
-        send(&mut ws, &Up::Board { cards: vec![card("r3", "z")], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![card("r3", "z")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| note(&handle).is_some_and(|n| !n.contains(UNREADABLE_BOARD)));
         // The same version says nothing.
         let (code, _) = handle.open_pairing(now_ms()).unwrap();
@@ -4032,7 +4047,7 @@ mod tests {
         let (mut ws, _, _) = pair_client(&handle, port, "desk");
         let mut big = card("r1", "x");
         big.snippet = "y".repeat(4 * PRE_AUTH_FRAME);
-        send(&mut ws, &Up::Board { cards: vec![big], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![big], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().iter().any(|b| b.cards.len() == 1));
         handle.stop();
     }
@@ -4486,7 +4501,7 @@ mod tests {
         let counter = Arc::new(Counter::default());
         let (handle, port) = test_server_with(counter.clone());
         let (mut ws, id, _) = pair_client(&handle, port, "desk");
-        send(&mut ws, &Up::Board { cards: vec![card("r1", "remote")], dirs: vec![], agents: None, remembered: None });
+        send(&mut ws, &Up::Board { cards: vec![card("r1", "remote")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| !handle.boards().is_empty());
         counter.fail_saves.store(true, Ordering::SeqCst);
         let err = handle.remove_assistant(&id).unwrap_err();
@@ -4830,7 +4845,7 @@ mod tests {
     fn an_assistant_s_remembered_list_is_kept_while_it_is_away_and_a_dismiss_drops_it() {
         let (handle, port) = test_server();
         let (mut ws, _, _) = pair_client(&handle, port, "desk");
-        send(&mut ws, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: Some(vec![was("r9"), was("r8")]) });
+        send(&mut ws, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: Some(vec![was("r9"), was("r8")]), custom_agents: None });
         wait_until(|| handle.boards().iter().any(|b| b.remembered.as_ref().is_some_and(|l| l.len() == 2)));
         assert!(handle.drop_remembered("desk", &[was("r8").key()]), "connected: the Forget can follow");
         drop(ws);

@@ -114,7 +114,7 @@ use config::Config;
 use listener::VoiceState;
 use maya_core::agents;
 use maya_core::config::GitProvider;
-use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_custom, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
 use model::{Card, Harness};
 use net::merge;
 use net::protocol::CommandKind;
@@ -342,6 +342,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_PICK_TERMINAL.to_string());
         // My Work: action items and deployment answers from any member.
         caps.push(net::protocol::CAP_WORK.to_string());
+        // A custom agent's start: on this machine, or relayed to one that can.
+        caps.push(net::protocol::CAP_CUSTOM_AGENTS.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -1973,7 +1975,8 @@ fn list_agents(state: TauriState<AppState>, machine: Option<String>) -> AgentsRe
     let name = machine.as_deref().unwrap_or_default();
     let remote = if local { None } else { merge::agents_of(&boards, name) };
     let terminals = if local { Some(maya_core::terminal_choice::local(saved_new_session_terminal())) } else { merge::terminal_choices_of(&boards, name) };
-    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current)
+    let custom = if local { state.store.lock().unwrap().config.custom_agents.clone() } else { merge::custom_agents_of(&boards, name).unwrap_or_default() };
+    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current, custom)
 }
 
 /// A session just started, and the Native terminal it runs in when it runs
@@ -1996,6 +1999,7 @@ fn start_session(app: AppHandle, state: TauriState<AppState>, dir: Option<String
         let machine = machine.unwrap();
         let boards = remote_boards(&state);
         check_remote_agent(options.agent, &merge::agents_of(&boards, &machine), &machine)?;
+        check_remote_custom(options.custom.as_deref(), &merge::custom_agents_of(&boards, &machine), &machine)?;
         check_remote_worktree(&options, merge::worktrees_of(&boards, &machine), &machine)?;
         check_remote_terminal(options.terminal, &merge::terminal_choices_of(&boards, &machine), merge::is_connected(&boards, &machine), &machine)?;
         return route_data(&app, &machine, start_kind_for(dir, prompt, options)).map(|result| Started { result, native_term: None });
@@ -2956,14 +2960,14 @@ mod route_tests {
 
     #[test]
     fn an_older_remote_offers_claude_and_no_name() {
-        let r = agents_reply(false, None, false, None, || panic!("not local"));
+        let r = agents_reply(false, None, false, None, || panic!("not local"), vec![]);
         assert_eq!(r.agents, vec![maya_core::agents::claude()]);
         assert!(!r.names);
-        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"));
+        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"), vec![]);
         assert_eq!(r.agents.len(), 2);
         assert!(r.names);
-        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()]).names);
-        assert!(agents_reply(false, None, true, None, || panic!("not local")).worktrees);
+        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()], vec![]).names);
+        assert!(agents_reply(false, None, true, None, || panic!("not local"), vec![]).worktrees);
     }
 
     #[test]
