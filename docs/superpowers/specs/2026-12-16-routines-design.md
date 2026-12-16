@@ -79,9 +79,12 @@ Recorded so the plan does not drift back to a rejected shape.
 
 ## Build order
 
-Four pull requests, each bumping the version and adding release notes:
+Five pull requests, each bumping the version and adding release notes:
 
-1. The shared agent picker with Custom (§1).
+1a. The shared agent picker with Custom, and launching custom agents
+    (§1), for new sessions, the brain and one-off runs.
+1b. Sessions of custom Claude agents that use their own config folder
+    show on the board (§1, "Custom Claude config folders").
 2. Reminders: due times, firing, Snooze, and the brain setting them (§6).
 3. Routines: definitions, scheduler, runner, Maya's tools, the Routines
    tab, the network (§2–§5, §7, §8).
@@ -112,23 +115,39 @@ run (`src/newsession.ts`, `src/resume.ts`, `src/settings.ts`,
   only those. This means each machine's custom agents travel with its
   routines snapshot (§7) so that other Mayas can show them.
 - **How a custom agent runs.** The command goes through the user's
-  interactive login shell, so aliases and shell functions resolve:
-  `$SHELL -ic '<command> <args>'` on Unix, PowerShell on Windows. Built-in
+  interactive shell, so aliases and shell functions resolve:
+  `$SHELL -ic '<command> "$@"' maya-agent <args>` on Unix, and Git Bash
+  `-ic` on Windows, the shell Maya's Windows launches already use. Built-in
   agents keep today's launch, which already uses the login shell's PATH
-  (PR #121).
+  (PR #121). The shell's startup files may print text, so the wrapper
+  prints a start marker and Maya reads the agent's output only after it.
+  An interactive shell takes seconds to start on some machines (2–4 s on
+  the user's Mac), so a custom agent starts that much slower.
+- **Kinds.** A custom agent can be Claude Code, Codex, Grok, Kiro or
+  Antigravity. Not OpenCode: Maya runs OpenCode as a server, which a shell
+  alias does not fit. OpenCode with a local model is already reachable
+  through the built-in agent and its model setting.
 - **Models.** The model list follows the kind: a custom Claude Code agent
   gets Claude's model list.
-- **Hooks for custom Claude agents.** Maya sees a session's state through
-  hooks installed in Claude's config folder. If `claude-work` points Claude
-  at another folder (`CLAUDE_CONFIG_DIR`), those hooks are missing and its
-  card would be blind. The first time a custom Claude Code agent starts a
-  session, Maya offers to install her hooks into its config folder. She
-  must find that folder from the command; whether that is possible (for
-  example by running the alias with a probe that prints
-  `CLAUDE_CONFIG_DIR`) is a check before building. If it is not, the
-  picker says that sessions started with this agent will not show their
-  state, and offers a field for the folder. Routines do not need hooks:
-  Maya reads their output directly.
+- **Custom Claude config folders.** The user's aliases are all of the form
+  `claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'`. Maya finds
+  sessions only through `~/.claude` (`core/src/lib.rs:75`): the session
+  registry, her hooks, transcripts and Resume all read it. So a session of
+  such an agent gets no card at all.
+  - **Finding the folder (PR 1a).** When a custom Claude Code agent is
+    saved, Maya runs the command in the interactive shell with a stand-in
+    `claude` shell function defined first, which prints
+    `CLAUDE_CONFIG_DIR` and exits. That works for any alias of the form
+    `VAR=… claude`. The folder is saved with the agent. If none is found,
+    the agent uses `~/.claude`.
+  - **Until PR 1b**, starting a session with a custom Claude agent whose
+    folder is not `~/.claude` shows a note: "Sessions started with
+    claude-max won't show on the board yet."
+  - **PR 1b** makes Maya watch every Claude config folder her custom
+    agents use: she reads each one's session registry and transcripts,
+    installs her hooks in each, lists their sessions in Resume and resumes
+    them with the custom command, and remembers them across restarts.
+  - Routines do not need any of this: Maya reads their output directly.
 
 ### 2. What a routine is, and when it runs
 
