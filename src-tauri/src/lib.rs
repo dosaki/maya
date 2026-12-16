@@ -1966,21 +1966,21 @@ fn is_local(machine: &Option<String>) -> bool {
 
 /// Past sessions of a project folder for `agent`, newest first, with running ones marked.
 #[tauri::command(async)]
-fn list_resumable_sessions(app: AppHandle, state: TauriState<AppState>, dir: String, machine: Option<String>, agent: Option<Harness>) -> Result<Vec<resume::ResumableSession>, String> {
+fn list_resumable_sessions(app: AppHandle, state: TauriState<AppState>, dir: String, machine: Option<String>, agent: Option<Harness>, custom: Option<String>) -> Result<Vec<resume::ResumableSession>, String> {
     let agent = agent.unwrap_or_default();
     if !is_local(&machine) {
         let machine = machine.unwrap();
         check_remote_agent(agent, &merge::agents_of(&remote_boards(&state), &machine), &machine)?;
         return route_data(&app, &machine, CommandKind::ListResumable { dir, agent });
     }
-    actions::list_resumable_sessions(&local(&state), agent, &dir)
+    actions::list_resumable_sessions(&local(&state), agent, custom.as_deref(), &dir)
 }
 
 /// Opens a terminal in the folder resuming the session with `agent`.
 /// Returns the Native terminal it runs in when it runs in one, for the page
 /// to open at once.
 #[tauri::command(async)]
-fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, session_id: String, machine: Option<String>, agent: Option<Harness>, terminal: Option<config::NewSessionTerminal>) -> Result<Option<u64>, String> {
+fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, session_id: String, machine: Option<String>, agent: Option<Harness>, custom: Option<String>, terminal: Option<config::NewSessionTerminal>) -> Result<Option<u64>, String> {
     let agent = agent.unwrap_or_default();
     if !is_local(&machine) {
         let machine = machine.unwrap();
@@ -1989,7 +1989,7 @@ fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, sess
         check_remote_terminal(terminal, &merge::terminal_choices_of(&boards, &machine), merge::is_connected(&boards, &machine), &machine)?;
         return route_done(&app, &machine, CommandKind::Resume { dir, session: session_id, agent, terminal }).map(|()| None);
     }
-    let (resumed, native_term) = native::route::opening(|| open_with_pick(terminal, || actions::resume_session(&local(&state), agent, &dir, &session_id)));
+    let (resumed, native_term) = native::route::opening(|| open_with_pick(terminal, || actions::resume_session(&local(&state), agent, custom.as_deref(), &dir, &session_id)));
     resumed.map(|()| native_term)
 }
 

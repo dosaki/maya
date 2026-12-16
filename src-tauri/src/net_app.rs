@@ -786,8 +786,8 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
             let pick = options.terminal;
             to_data(crate::open_with_pick(pick, || actions::start_session(&l, dir, prompt, options))?)
         }
-        CommandKind::Resume { dir, session, agent, terminal } => done(crate::open_with_pick(terminal, || actions::resume_relayed(&l, agent, &dir, &session))),
-        CommandKind::ListResumable { dir, agent } => to_data(actions::list_resumable_sessions(&l, agent, &dir)?),
+        CommandKind::Resume { dir, session, agent, terminal } => done(crate::open_with_pick(terminal, || actions::resume_relayed(&l, agent, None, &dir, &session))),
+        CommandKind::ListResumable { dir, agent } => to_data(actions::list_resumable_sessions(&l, agent, None, &dir)?),
         CommandKind::History { session } => to_data(actions::remote_history(&l, &session)?),
         CommandKind::ListCommands { session } => to_data(actions::session_commands(&l, &session)?),
         CommandKind::Forget { sessions } => {

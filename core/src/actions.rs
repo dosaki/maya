@@ -679,11 +679,35 @@ pub fn list_project_dirs(l: &Local) -> Result<Vec<String>, String> {
     Ok(launch::list_project_dirs(&root))
 }
 
-/// The agent's past sessions of a project folder, newest first, running ones marked.
-pub fn list_resumable_sessions(l: &Local, agent: model::Harness, dir: &str) -> Result<Vec<resume::ResumableSession>, String> {
+/// The custom agent `id` names, which must be a `agent` one; `None` for no id.
+fn custom_of(agents: &[crate::custom_agent::CustomAgent], agent: model::Harness, id: Option<&str>) -> Result<Option<crate::custom_agent::CustomAgent>, String> {
+    let Some(id) = id else { return Ok(None) };
+    agents.iter().find(|a| a.id == id && a.kind == agent).cloned().map(Some).ok_or_else(|| "That custom agent is not on this machine.".to_string())
+}
+
+/// True when `a` and `b` are the same folder, compared by path component.
+fn same_folder(a: &str, b: &str) -> bool {
+    Path::new(a).components().eq(Path::new(b).components())
+}
+
+/// The agent folders of a session run through `custom`: Claude Code's own
+/// files are read from the agent's config folder when the board uses one.
+fn dirs_for(store: &Store, custom: Option<&crate::custom_agent::CustomAgent>) -> resume::AgentDirs {
+    let dirs = store.agent_dirs();
+    let folder = custom.filter(|c| c.kind == model::Harness::ClaudeCode).and_then(|c| c.config_dir.as_deref()).and_then(|raw| store.config_dirs().into_iter().find(|d| same_folder(&d.to_string_lossy(), raw)));
+    match folder {
+        Some(d) => dirs.with_claude(d),
+        None => dirs,
+    }
+}
+
+/// The agent's past sessions of a project folder, newest first, running ones
+/// marked. With `custom`, the sessions of that custom agent's config folder.
+pub fn list_resumable_sessions(l: &Local, agent: model::Harness, custom: Option<&str>, dir: &str) -> Result<Vec<resume::ResumableSession>, String> {
     let (path, dirs, running, service) = {
         let store = l.store.lock().unwrap();
-        (project_path(&store, dir)?, store.agent_dirs(), store.live_session_ids(), store.opencode_service())
+        let custom = custom_of(&store.config.custom_agents, agent, custom)?;
+        (project_path(&store, dir)?, dirs_for(&store, custom.as_ref()), store.live_session_ids(), store.opencode_service())
     };
     if agent == model::Harness::OpenCode {
         // With the server down there is nothing to list, not an error.
@@ -851,31 +875,36 @@ pub fn start_scratch(l: &Local, prompt: String, options: launch::LaunchOptions) 
     open_session(l, &target, "scratch", &prompt, &options, &info, &program, &maya_dir)
 }
 
-/// Opens a terminal in the folder resuming `session_id` with `agent`. The id
-/// must be one the agent recorded for that folder, so nothing typed or
-/// relayed reaches the shell line unchecked.
-pub fn resume_session(l: &Local, agent: model::Harness, dir: &str, session_id: &str) -> Result<(), String> {
+/// Opens a terminal in the folder resuming `session_id` with `agent`, started
+/// through `custom`'s command when given. The id must be one the agent
+/// recorded for that folder, so nothing typed or relayed reaches the shell
+/// line unchecked.
+pub fn resume_session(l: &Local, agent: model::Harness, custom: Option<&str>, dir: &str, session_id: &str) -> Result<(), String> {
     if !resume::plain_session_id(session_id) {
         return Err("No such session in that folder.".into());
     }
-    let (path, dirs, running) = {
+    let (path, dirs, running, custom) = {
         let store = l.store.lock().unwrap();
-        (project_path(&store, dir)?, store.agent_dirs(), store.live_session_ids())
+        let custom = custom_of(&store.config.custom_agents, agent, custom)?;
+        (project_path(&store, dir)?, dirs_for(&store, custom.as_ref()), store.live_session_ids(), custom)
     };
     if running.iter().any(|id| id == session_id) {
         return Err("That session is already running.".into());
     }
-    let known = if agent == model::Harness::OpenCode { list_resumable_sessions(l, agent, dir)? } else { resume::list_sessions(agent, &dirs, &path.to_string_lossy(), &running) };
+    let known = if agent == model::Harness::OpenCode { list_resumable_sessions(l, agent, custom.as_ref().map(|c| c.id.as_str()), dir)? } else { resume::list_sessions(agent, &dirs, &path.to_string_lossy(), &running) };
     if !known.iter().any(|s| s.id == session_id) {
         return Err("No such session in that folder.".into());
     }
-    l.terminal.open(&resume::resume_command(agent, &path, session_id), &path, &tmux_label()).map(|_| ())
+    // After the store lock: a custom agent's program looks up the user's shell.
+    let program = crate::program::terminal_program(agent, custom.as_ref())?;
+    l.terminal.open(&resume::resume_command(agent, &path, session_id, &program), &path, &tmux_label()).map(|_| ())
 }
 
 /// Why a remembered session could not be resumed, as the banner words it:
 /// lowercase and with no full stop, inside "Couldn't resume 1: <name> (…)".
 pub const FOLDER_MISSING: &str = "its folder is gone";
 pub const SESSION_GONE: &str = "the agent no longer has that session";
+pub const NO_CUSTOM_AGENT: &str = "no custom agent uses its config folder now";
 
 fn not_installed(agent: model::Harness) -> String {
     format!("{} is not installed", launch::label(agent))
@@ -895,16 +924,26 @@ pub fn resume_remembered(l: &Local, entries: &[Remembered]) -> Vec<(Key, Result<
 fn resume_remembered_with(l: &Local, entries: &[Remembered], pause: &mut dyn FnMut(Duration)) -> Vec<(Key, Result<(), String>)> {
     let mut order: Vec<&Remembered> = entries.iter().collect();
     order.sort_by_key(|e| e.last_seen_ms);
-    let (dirs, running, agents, service) = {
+    let (dirs, running, agents, service, customs) = {
         let store = l.store.lock().unwrap();
-        (store.agent_dirs(), store.live_session_ids(), store.agents_source(), store.opencode_service())
+        (store.agent_dirs(), store.live_session_ids(), store.agents_source(), store.opencode_service(), store.config.custom_agents.clone())
     };
     // Listing the agents can take seconds: only when one beyond Claude Code is asked for.
     let installed: Vec<model::Harness> = if order.iter().any(|e| e.agent != model::Harness::ClaudeCode) { agents().into_iter().map(|a| a.harness).collect() } else { vec![] };
     let mut opened = false;
     let mut out = Vec::with_capacity(order.len());
     for e in order {
-        let result = match resume_one(e, &dirs, &running, &installed, service.as_ref()) {
+        // A session of a custom Claude agent's config folder resumes with the
+        // first agent that uses the folder, never with plain `claude`.
+        let custom = match e.config_dir.as_deref() {
+            Some(d) => customs.iter().find(|a| a.kind == model::Harness::ClaudeCode && a.config_dir.as_deref().is_some_and(|c| same_folder(c, d))).map(Some).ok_or(NO_CUSTOM_AGENT),
+            None => Ok(None),
+        };
+        let folder_dirs = match e.config_dir.as_deref() {
+            Some(d) => dirs.clone().with_claude(PathBuf::from(d)),
+            None => dirs.clone(),
+        };
+        let result = match resume_one(e, custom.as_ref().err().copied(), &folder_dirs, &running, &installed, service.as_ref()) {
             // Already live: nothing to open.
             Ok(None) => Ok(()),
             Ok(Some(path)) => {
@@ -912,10 +951,10 @@ fn resume_remembered_with(l: &Local, entries: &[Remembered], pause: &mut dyn FnM
                     pause(Duration::from_millis(crate::remembered::RESUME_GAP_MS));
                 }
                 opened = true;
-                let command = resume::resume_command(e.agent, &path, &e.session_id);
+                // Outside the store lock: a custom agent's program looks up the user's shell.
+                let command = crate::program::terminal_program(e.agent, custom.as_ref().ok().copied().flatten()).map(|p| resume::resume_command(e.agent, &path, &e.session_id, &p));
                 // A session that ran in a terminal Maya hosts comes back in one.
-                let result = if e.native { l.terminal.open_native(&command, &path, &tmux_label()) } else { l.terminal.open(&command, &path, &tmux_label()) };
-                result.map(|_| ())
+                command.and_then(|command| if e.native { l.terminal.open_native(&command, &path, &tmux_label()) } else { l.terminal.open(&command, &path, &tmux_label()) }).map(|_| ())
             }
             Err(why) => Err(why),
         };
@@ -935,9 +974,12 @@ fn resume_remembered_with(l: &Local, entries: &[Remembered], pause: &mut dyn FnM
 }
 
 /// The folder to resume `e` in, `None` when it is already live, or why it cannot be.
-fn resume_one(e: &Remembered, dirs: &resume::AgentDirs, running: &[String], installed: &[model::Harness], service: Option<&crate::opencode::Service>) -> Result<Option<PathBuf>, String> {
+fn resume_one(e: &Remembered, no_custom: Option<&str>, dirs: &resume::AgentDirs, running: &[String], installed: &[model::Harness], service: Option<&crate::opencode::Service>) -> Result<Option<PathBuf>, String> {
     if running.iter().any(|id| *id == e.session_id) {
         return Ok(None);
+    }
+    if let Some(why) = no_custom {
+        return Err(why.into());
     }
     if !resume::plain_session_id(&e.session_id) {
         return Err(SESSION_GONE.into());
@@ -964,11 +1006,11 @@ fn resume_one(e: &Remembered, dirs: &resume::AgentDirs, running: &[String], inst
 
 /// A `Resume` from the main: a remembered session when `dir` is the
 /// absolute folder this Maya recorded for it, else a project folder's.
-pub fn resume_relayed(l: &Local, agent: model::Harness, dir: &str, session_id: &str) -> Result<(), String> {
+pub fn resume_relayed(l: &Local, agent: model::Harness, custom: Option<&str>, dir: &str, session_id: &str) -> Result<(), String> {
     let remembered = l.store.lock().unwrap().remembered_entry(agent, session_id).filter(|e| e.dir == dir);
     match remembered {
         Some(e) => resume_remembered(l, &[e]).into_iter().next().map_or(Ok(()), |(_, r)| r),
-        None => resume_session(l, agent, dir, session_id),
+        None => resume_session(l, agent, custom, dir, session_id),
     }
 }
 
@@ -1597,13 +1639,13 @@ mod tests {
         store.lock().unwrap().config.projects_dir = Some(projects.path().to_string_lossy().into_owned());
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
-        let list = list_resumable_sessions(&l, Harness::OpenCode, "proj").unwrap();
+        let list = list_resumable_sessions(&l, Harness::OpenCode, None, "proj").unwrap();
         assert!(list.iter().any(|s| s.id == SES && s.title == "Saying \"Hi\" request"), "{list:?}");
         assert!(list.windows(2).all(|w| w[0].last_active_ms >= w[1].last_active_ms), "newest first");
-        resume_session(&l, Harness::OpenCode, "proj", SES).unwrap();
+        resume_session(&l, Harness::OpenCode, None, "proj", SES).unwrap();
         let opened: Vec<String> = fake.calls.lock().unwrap().iter().filter_map(|c| match c { Call::Open { command, .. } => Some(command.clone()), _ => None }).collect();
         assert!(opened[0].ends_with(&format!("&& opencode --session '{SES}'")), "{}", opened[0]);
-        assert_eq!(resume_session(&l, Harness::OpenCode, "proj", "ses_nope").unwrap_err(), "No such session in that folder.");
+        assert_eq!(resume_session(&l, Harness::OpenCode, None, "proj", "ses_nope").unwrap_err(), "No such session in that folder.");
     }
 
     #[test]
@@ -2397,8 +2439,8 @@ mod tests {
         let (dir, store) = store_with_projects_and_running(&["proj"], "s1");
         let t = FakeTerminal::default();
         let l = Local { store: &store, terminal: &t };
-        assert_eq!(resume_session(&l, Harness::ClaudeCode, "proj", "s1"), Err("That session is already running.".into()));
-        assert_eq!(resume_session(&l, Harness::ClaudeCode, "proj", "nope"), Err("No such session in that folder.".into()));
+        assert_eq!(resume_session(&l, Harness::ClaudeCode, None, "proj", "s1"), Err("That session is already running.".into()));
+        assert_eq!(resume_session(&l, Harness::ClaudeCode, None, "proj", "nope"), Err("No such session in that folder.".into()));
         assert!(t.calls.lock().unwrap().is_empty());
         drop(dir);
     }
@@ -2414,10 +2456,10 @@ mod tests {
         let store = Mutex::new(store.into_inner().unwrap().with_agent_dirs(dir.path().join("codex"), dir.path().join("agy"), grok_dir));
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
-        assert_eq!(resume_session(&l, Harness::Grok, "proj", "../g-1").unwrap_err(), "No such session in that folder.");
-        assert_eq!(resume_session(&l, Harness::Grok, "proj", "g-9").unwrap_err(), "No such session in that folder.");
-        assert_eq!(resume_session(&l, Harness::Codex, "proj", "g-1").unwrap_err(), "No such session in that folder.", "another agent's id");
-        resume_session(&l, Harness::Grok, "proj", "g-1").unwrap();
+        assert_eq!(resume_session(&l, Harness::Grok, None, "proj", "../g-1").unwrap_err(), "No such session in that folder.");
+        assert_eq!(resume_session(&l, Harness::Grok, None, "proj", "g-9").unwrap_err(), "No such session in that folder.");
+        assert_eq!(resume_session(&l, Harness::Codex, None, "proj", "g-1").unwrap_err(), "No such session in that folder.", "another agent's id");
+        resume_session(&l, Harness::Grok, None, "proj", "g-1").unwrap();
         let calls = fake.calls.lock().unwrap();
         assert!(matches!(&calls[0], Call::Open { command, .. } if command.ends_with("&& grok -r 'g-1'")), "{calls:?}");
     }
@@ -2927,9 +2969,85 @@ mod tests {
         let store = after_restart(&claude, vec![was(Harness::ClaudeCode, "r1", &dir, 1)]);
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
-        resume_relayed(&l, Harness::ClaudeCode, &dir.to_string_lossy(), "r1").unwrap();
+        resume_relayed(&l, Harness::ClaudeCode, None, &dir.to_string_lossy(), "r1").unwrap();
         assert_eq!(opened(&fake).len(), 1);
         assert!(store.lock().unwrap().was_running().is_empty());
-        assert_eq!(resume_relayed(&l, Harness::ClaudeCode, "calibre", "r2").unwrap_err(), "Set a projects directory in Settings first.");
+        assert_eq!(resume_relayed(&l, Harness::ClaudeCode, None, "calibre", "r2").unwrap_err(), "Set a projects directory in Settings first.");
+    }
+
+    fn max_agent(id: &str, command: &str, folder: &Path) -> crate::custom_agent::CustomAgent {
+        crate::custom_agent::CustomAgent { id: id.into(), command: command.into(), kind: Harness::ClaudeCode, config_dir: Some(folder.to_string_lossy().into_owned()) }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_with_a_custom_agent_lists_and_opens_from_its_folder() {
+        let (dir, store) = store_with_projects(&["proj"]);
+        let max = dir.path().join("max");
+        let proj = dir.path().join("projects").join("proj");
+        knows(&max, &proj, "m1");
+        store.lock().unwrap().config.custom_agents.push(max_agent("agent-1", "claude-max", &max));
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert_eq!(resume_session(&l, Harness::ClaudeCode, None, "proj", "m1").unwrap_err(), "No such session in that folder.");
+        let list = list_resumable_sessions(&l, Harness::ClaudeCode, Some("agent-1"), "proj").unwrap();
+        assert_eq!(list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), vec!["m1"]);
+        assert!(list_resumable_sessions(&l, Harness::ClaudeCode, None, "proj").unwrap().is_empty());
+        resume_session(&l, Harness::ClaudeCode, Some("agent-1"), "proj", "m1").unwrap();
+        let calls = fake.calls.lock().unwrap();
+        assert!(matches!(&calls[0], Call::Open { command, .. } if command.contains(r#"-ic 'claude-max "$@"'"#) && command.ends_with("--resume 'm1'")), "{calls:?}");
+    }
+
+    #[test]
+    fn an_unknown_custom_agent_is_refused() {
+        let (_dir, store) = store_with_projects(&["proj"]);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        let gone = "That custom agent is not on this machine.".to_string();
+        assert_eq!(resume_session(&l, Harness::ClaudeCode, Some("agent-9"), "proj", "m1"), Err(gone.clone()));
+        assert_eq!(list_resumable_sessions(&l, Harness::ClaudeCode, Some("agent-9"), "proj").unwrap_err(), gone);
+        assert!(fake.calls.lock().unwrap().is_empty());
+        // A custom agent of another kind is not one for this agent either.
+        store.lock().unwrap().config.custom_agents.push(crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "cx".into(), kind: Harness::Codex, config_dir: None });
+        assert_eq!(resume_session(&l, Harness::ClaudeCode, Some("agent-1"), "proj", "m1"), Err(gone));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remembered_sessions_resume_with_the_first_agent_using_their_folder() {
+        let (t, claude, dir) = away_from_projects("calibre");
+        let max = t.path().join("max");
+        knows(&max, &dir, "m1");
+        let entry = Remembered { config_dir: Some(max.to_string_lossy().into_owned()), ..was(Harness::ClaudeCode, "m1", &dir, 1) };
+        let store = after_restart(&claude, vec![entry]);
+        {
+            let mut s = store.lock().unwrap();
+            // The second spells the same folder with a trailing slash.
+            s.config.custom_agents.push(max_agent("agent-1", "claude-max", &max));
+            s.config.custom_agents.push(max_agent("agent-2", "claude-max2", Path::new(&format!("{}/", max.display()))));
+        }
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        let entries = store.lock().unwrap().was_running();
+        let out = resume_remembered_with(&l, &entries, &mut |_| ());
+        assert_eq!(out[0].1, Ok(()), "{out:?}");
+        let opened = opened(&fake);
+        assert!(opened[0].0.contains(r#"-ic 'claude-max "$@"'"#) && opened[0].0.ends_with("--resume 'm1'"), "{opened:?}");
+    }
+
+    #[test]
+    fn a_remembered_session_whose_folder_no_agent_uses_is_not_resumed() {
+        let (t, claude, dir) = away_from_projects("calibre");
+        let max = t.path().join("max");
+        knows(&max, &dir, "m1");
+        let entry = Remembered { config_dir: Some(max.to_string_lossy().into_owned()), ..was(Harness::ClaudeCode, "m1", &dir, 1) };
+        let store = after_restart(&claude, vec![entry]);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        let entries = store.lock().unwrap().was_running();
+        let out = resume_remembered_with(&l, &entries, &mut |_| ());
+        assert_eq!(out[0].1, Err(NO_CUSTOM_AGENT.to_string()));
+        assert!(opened(&fake).is_empty(), "no plain claude against the wrong account");
+        assert_eq!(store.lock().unwrap().was_running()[0].error.as_deref(), Some(NO_CUSTOM_AGENT));
     }
 }
