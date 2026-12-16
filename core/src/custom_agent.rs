@@ -152,6 +152,17 @@ pub fn add(config: &mut Config, command: &str, kind: Harness, config_dir: Option
         .ok_or_else(|| "Type the command that starts the agent.".to_string())
 }
 
+/// What to tell the user when a custom agent keeps its sessions in a config
+/// folder other than `claude_dir`, where the board does not look. Paths are
+/// compared by component, so a trailing slash does not matter.
+pub fn board_note(command: &str, config_dir: Option<&str>, claude_dir: &Path) -> Option<String> {
+    let dir = config_dir?;
+    if Path::new(dir).components().eq(claude_dir.components()) {
+        return None;
+    }
+    Some(format!("Sessions started with {command} won't show on the board yet."))
+}
+
 /// Deletes a custom agent, unless Maya's brain runs on it.
 pub fn remove(config: &mut Config, id: &str) -> Result<(), String> {
     if config.agent_custom.as_deref() == Some(id) {
@@ -159,6 +170,23 @@ pub fn remove(config: &mut Config, id: &str) -> Result<(), String> {
     }
     config.custom_agents.retain(|a| a.id != id);
     Ok(())
+}
+
+#[cfg(test)]
+mod note_tests {
+    use super::*;
+
+    #[test]
+    fn the_note_is_given_only_for_another_config_folder() {
+        let claude = Path::new("/home/x/.claude");
+        assert_eq!(board_note("claude-max", None, claude), None);
+        assert_eq!(board_note("claude-max", Some("/home/x/.claude/"), claude), None);
+        assert_eq!(board_note("claude-max", Some("/home/x/.claude"), claude), None);
+        assert_eq!(
+            board_note("claude-max", Some("/home/x/.claude-max"), claude),
+            Some("Sessions started with claude-max won't show on the board yet.".to_string())
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

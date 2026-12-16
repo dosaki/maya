@@ -609,6 +609,51 @@ fn log_clear() {
     log::clear();
 }
 
+/// A saved custom agent, with a note when its sessions will not show on the board.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedCustomAgent {
+    agent: maya_core::custom_agent::CustomAgent,
+    note: Option<String>,
+}
+
+/// Checks the command in the user's shell, finds the config folder a Claude
+/// Code alias sets, and saves the agent. The shell work runs outside any lock.
+#[tauri::command(async)]
+fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<SavedCustomAgent, String> {
+    use maya_core::custom_agent as ca;
+    let command = command.trim().to_string();
+    let shell = maya_core::program::custom_shell()?;
+    ca::check_command(&shell, &command, ca::SHELL_TIMEOUT)?;
+    let claude = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
+    let found = if kind == Harness::ClaudeCode { ca::probe_config_dir(&shell, &command, ca::SHELL_TIMEOUT) } else { None };
+    let note = ca::board_note(&command, found.as_deref(), &claude);
+    // A folder that is the Claude dir itself needs no note, and is not kept.
+    let config_dir = if note.is_some() { found } else { None };
+    let mut saved = None;
+    let mut failed = None;
+    update_config(&app, |c| match ca::add(c, &command, kind, config_dir, now_ms()) {
+        Ok(a) => saved = Some(a),
+        Err(e) => failed = Some(e),
+    })?;
+    match (saved, failed) {
+        (Some(agent), _) => Ok(SavedCustomAgent { agent, note }),
+        (None, e) => Err(e.unwrap_or_else(|| "Could not save the agent.".to_string())),
+    }
+}
+
+/// Deletes a custom agent, unless Maya's brain runs on it.
+#[tauri::command(async)]
+fn delete_custom_agent(app: AppHandle, id: String) -> Result<(), String> {
+    let mut failed = None;
+    update_config(&app, |c| {
+        if let Err(e) = maya_core::custom_agent::remove(c, &id) {
+            failed = Some(e);
+        }
+    })?;
+    failed.map_or(Ok(()), Err)
+}
+
 /// Where this launch's log file is.
 #[tauri::command(async)]
 fn log_path(state: TauriState<AppState>) -> String {
@@ -2415,6 +2460,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            save_custom_agent,
+            delete_custom_agent,
             native_app::native_attach,
             native_app::native_attach_term,
             native_app::native_input,
