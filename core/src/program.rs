@@ -82,24 +82,30 @@ impl Program {
     }
 
     /// `output` without the shell's start-up text: what follows the first
-    /// `START` line (empty when there is none). A binary prints none.
+    /// `is_start_line` line (empty when there is none). A binary prints none.
     pub fn after_start<'a>(&self, output: &'a str) -> &'a str {
         match self {
             Program::Binary(_) => output,
             Program::Shell { .. } => {
-                let marker = format!("{START}\n");
                 let mut from = 0;
-                while let Some(i) = output[from..].find(&marker) {
-                    let at = from + i;
-                    if at == 0 || output.as_bytes()[at - 1] == b'\n' {
-                        return &output[at + marker.len()..];
+                while let Some(i) = output[from..].find('\n') {
+                    let end = from + i;
+                    if is_start_line(&output[from..end]) {
+                        return &output[end + 1..];
                     }
-                    from = at + 1;
+                    from = end + 1;
                 }
                 ""
             }
         }
     }
+}
+
+/// Whether `line` (with or without its line ending) is the `START` line:
+/// it ends with the marker, which may follow start-up text printed without
+/// a newline (such as a terminal's shell-integration escape).
+pub fn is_start_line(line: &str) -> bool {
+    line.trim_end_matches(['\r', '\n']).ends_with(START)
 }
 
 /// Every process below `root`, from one `ps` listing. An interactive shell
@@ -181,6 +187,19 @@ mod tests {
         assert!(all.contains("noise"), "{all}");
         assert!(!p.after_start(&all).contains("noise"));
         assert_eq!(p.after_start(&all), "x");
+    }
+
+    #[test]
+    fn the_start_line_may_follow_unterminated_start_up_text() {
+        assert!(is_start_line("MAYA-AGENT-START"));
+        assert!(is_start_line("MAYA-AGENT-START\r\n"));
+        assert!(is_start_line("\x1b]1337;foo\x07MAYA-AGENT-START"));
+        assert!(is_start_line("\x1b]1337;foo\x07MAYA-AGENT-START\n"));
+        assert!(!is_start_line("say MAYA-AGENT-START and more\n"), "the marker mid-line is not the start");
+        assert!(!is_start_line("\n"));
+        let p = Program::Shell { shell: "/bin/bash".into(), command: "x".into() };
+        assert_eq!(p.after_start("noise\n\x1b]1337;foo\x07MAYA-AGENT-START\nreply\n"), "reply\n");
+        assert_eq!(p.after_start("x MAYA-AGENT-START y\nreply\n"), "");
     }
 
     #[test]

@@ -200,11 +200,6 @@ fn program_name(p: &Program) -> String {
     }
 }
 
-/// Whether `line` (as read, newline and all) is the `program::START` line.
-fn is_start_line(line: &str) -> bool {
-    line.strip_suffix('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)) == Some(crate::program::START)
-}
-
 /// Feeds `child`'s stdout to the protocol as process `generation`, stamping
 /// the output clock, and keeps its stderr's tail (returned, for `Shared`).
 /// A shell `program`'s lines up to its `START` line are the shell's own and
@@ -249,7 +244,7 @@ fn attach<P: Protocol>(shared: &Arc<Mutex<Shared<P>>>, child: &mut Child, progra
             // event; a stopped process's late lines do not.
             stamp.store(crate::now_ms(), Ordering::SeqCst);
             if shell_start_up {
-                shell_start_up = !is_start_line(&line);
+                shell_start_up = !crate::program::is_start_line(&line);
                 continue;
             }
             let Some((events, back)) = s.guarded("a line", |p| p.line(&line)) else { return };
@@ -588,6 +583,34 @@ mod tests {
         assert!(d.output_clock().unwrap().load(Ordering::SeqCst) > 0);
         d.shutdown();
         assert_eq!(rx.recv_timeout(wait).unwrap(), Event::Exited("the Echo process ended".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_programs_start_line_is_found_after_unterminated_start_up_text() {
+        // iTerm2's shell integration prints an escape with no newline.
+        let (dir, l, env) = fake_shell("read -r first\necho \"agent $first\"\ncat >/dev/null\n", "printf '\\033]1337;foo\\007'\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut d = spawn(&l, vec![], &env, Echo, tx).unwrap();
+        let wait = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Event::TurnEnded { text: "agent hello".into(), context_tokens: None });
+        d.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_program_that_never_prints_its_start_line_passes_nothing_on() {
+        // The rc ends the shell before the marker, after a line that looks like the agent's.
+        let (dir, l, env) = fake_shell("echo never\n", "echo '{\"type\":\"bogus\"}'\nexit 0\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = spawn(&l, vec![], &env, Echo, tx).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Event::Exited("the Echo process ended".into()));
+        assert!(d.output_clock().unwrap().load(Ordering::SeqCst) > 0, "its lines still stamp the clock");
+        drop(d);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

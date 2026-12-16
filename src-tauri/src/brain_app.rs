@@ -69,6 +69,8 @@ pub(crate) struct BrainState {
     /// Bumped on every start and shutdown: a replaced driver's events are ignored.
     generation: u64,
     agent: Harness,
+    /// The custom agent (its id) her session runs on; None for the built-in one.
+    custom: Option<String>,
     model: Option<String>,
     default_1m: bool,
     cwd: PathBuf,
@@ -140,6 +142,7 @@ impl BrainState {
             active: false,
             generation: 0,
             agent: Harness::ClaudeCode,
+            custom: None,
             model: None,
             default_1m: false,
             cwd: dir,
@@ -293,7 +296,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
     let record_path = dir.join("record.json");
     let start = match forced_fresh {
         Some(why) => Start::Fresh { reason: Some(why.to_string()) },
-        None => record::decide(record::load(&record_path).as_ref(), agent, model.as_deref()),
+        None => record::decide(record::load(&record_path).as_ref(), agent, custom.as_ref(), model.as_deref()),
     };
     let (resume, reason) = match start {
         Start::Resume(id) => (Some(id), None),
@@ -362,6 +365,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
         b.dormant = None;
         b.catch_up = catch_up;
         b.agent = agent;
+        b.custom = custom.map(|c| c.id);
         b.model = model;
         b.default_1m = default_1m;
         b.cwd = dir;
@@ -502,7 +506,7 @@ fn stalled_now(b: &BrainState) -> Option<&'static str> {
 
 /// Saves her record to resume `session_id`; running again, the dormant mark goes.
 fn save_record(b: &BrainState, session_id: String) {
-    let r = Record { agent: b.agent, model: b.model.clone(), session_id, dormant_since: None };
+    let r = Record { agent: b.agent, model: b.model.clone(), session_id, dormant_since: None, custom: b.custom.clone() };
     if let Err(err) = record::save(&b.record_path, &r) {
         log::line("brain", format!("could not save her record: {err}"));
     }
