@@ -1,8 +1,14 @@
 //! An agent the user runs through their own shell command, such as
 //! `claude-max`, and the kind of agent it is.
 
+use crate::config::Config;
 use crate::model::Harness;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::Duration;
+
+/// How long the user's shell may take to answer a check or a probe.
+pub const SHELL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The kinds a custom agent can be: the agents Maya can drive from a command.
 pub const KINDS: [Harness; 5] = [Harness::ClaudeCode, Harness::Codex, Harness::Grok, Harness::Kiro, Harness::Antigravity];
@@ -28,5 +34,199 @@ impl CustomAgent {
     /// The command and its kind, as `claude-max · Claude Code`.
     pub fn label(&self) -> String {
         format!("{} · {}", self.command, crate::launch::label(self.kind))
+    }
+}
+
+/// Whether `command`'s first word is a command in the user's interactive
+/// `shell` (an alias, a function or a program on its `PATH`).
+pub fn check_command(shell: &Path, command: &str, timeout: Duration) -> Result<(), String> {
+    let word = command.split_whitespace().next().unwrap_or("");
+    let script = format!("type -- {} >/dev/null 2>&1", sh_quote(word));
+    let mut child = spawn(shell, &script, false).map_err(|_| "Your shell did not answer in time.".to_string())?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
+            _ => break None,
+        }
+    };
+    crate::program::kill_tree(&mut child);
+    match status {
+        Some(st) if st.success() => Ok(()),
+        Some(_) => Err(format!("{word} is not a command in your shell on this machine.")),
+        None => Err("Your shell did not answer in time.".to_string()),
+    }
+}
+
+/// The `CLAUDE_CONFIG_DIR` that `command` (an alias such as
+/// `CLAUDE_CONFIG_DIR=$HOME/.claude-max claude`) gives the `claude` it runs.
+/// `claude` is replaced by a function that prints the variable, so no agent
+/// starts; `--version` keeps a command that bypasses the function harmless.
+pub fn probe_config_dir(shell: &Path, command: &str, timeout: Duration) -> Option<String> {
+    use std::io::Read;
+    const MARK: &str = "MAYA-DIR:";
+    let script = format!("claude() {{ printf '{MARK}%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; }}; {command} --version");
+    let mut child = spawn(shell, &script, true).ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Read up to the marker line, not to the end of the pipe: a job the rc
+    // files leave running can hold the pipe open long after the shell.
+    std::thread::spawn(move || {
+        let (mut out, mut buf) = (Vec::new(), [0u8; 4096]);
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            out.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&out);
+            if let Some(at) = text.find(MARK) {
+                if text[at..].contains('\n') {
+                    break;
+                }
+            }
+        }
+        let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
+    });
+    let out = rx.recv_timeout(timeout).ok();
+    crate::program::kill_tree(&mut child);
+    let out = out?;
+    let line = out.lines().find_map(|l| l.strip_prefix(MARK))?;
+    Some(line.trim().to_string()).filter(|d| !d.is_empty())
+}
+
+/// `shell -ic <script>`, stdin null, in its own process group so
+/// `kill_tree` reaches whatever the rc files start.
+fn spawn(shell: &Path, script: &str, pipe_stdout: bool) -> std::io::Result<std::process::Child> {
+    use std::process::Stdio;
+    let mut cmd = crate::command(shell);
+    cmd.args(["-ic", script]).stdin(Stdio::null()).stderr(Stdio::null());
+    cmd.stdout(if pipe_stdout { Stdio::piped() } else { Stdio::null() });
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn()
+}
+
+/// `s` as one single-quoted shell word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Saves a new custom agent: its kind must be one Maya can drive, and its
+/// command not saved yet. Returns it with the id it was given.
+pub fn add(config: &mut Config, command: &str, kind: Harness, config_dir: Option<String>, now_ms: u64) -> Result<CustomAgent, String> {
+    if !KINDS.contains(&kind) {
+        return Err("Pick what kind of agent it is.".to_string());
+    }
+    let command = command.trim();
+    if config.custom_agents.iter().any(|a| a.command == command) {
+        return Err("That command is already saved.".to_string());
+    }
+    let before: Vec<String> = config.custom_agents.iter().map(|a| a.id.clone()).collect();
+    config.custom_agents.push(CustomAgent { id: String::new(), command: command.to_string(), kind, config_dir });
+    config.normalize_custom_agents(now_ms);
+    config
+        .custom_agents
+        .iter()
+        .find(|a| !before.contains(&a.id))
+        .cloned()
+        .ok_or_else(|| "Type the command that starts the agent.".to_string())
+}
+
+/// Deletes a custom agent, unless Maya's brain runs on it.
+pub fn remove(config: &mut Config, id: &str) -> Result<(), String> {
+    if config.agent_custom.as_deref() == Some(id) {
+        return Err("Maya's brain uses this agent. Pick another brain agent first.".to_string());
+    }
+    config.custom_agents.retain(|a| a.id != id);
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn home(rc: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".bashrc"), rc).unwrap();
+        d
+    }
+
+    /// Runs `f` with HOME set to a temp home holding `rc`; the env is
+    /// process-wide, so the tests that need it take this lock.
+    fn with_home<T>(rc: &str, f: impl FnOnce(&Path) -> T) -> T {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let h = home(rc);
+        let old = std::env::var_os("HOME");
+        std::env::set_var("HOME", h.path());
+        let out = f(h.path());
+        match old {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        out
+    }
+
+    const BASH: &str = "/bin/bash";
+    const T: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn check_command_accepts_an_alias_and_refuses_an_unknown_word() {
+        with_home("echo noise\nalias claude-max='true'\n", |_| {
+            assert_eq!(check_command(Path::new(BASH), "claude-max --x", T), Ok(()));
+            assert_eq!(
+                check_command(Path::new(BASH), "claude-nope --x", T),
+                Err("claude-nope is not a command in your shell on this machine.".to_string())
+            );
+        });
+    }
+
+    #[test]
+    fn the_probe_reads_claude_config_dir_from_an_env_prefix_alias() {
+        with_home("echo hi; alias claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'\n", |h| {
+            let got = probe_config_dir(Path::new(BASH), "claude-max", T);
+            assert_eq!(got, Some(format!("{}/.claude-max", h.display())));
+        });
+    }
+
+    #[test]
+    fn the_probe_gives_none_without_the_variable() {
+        with_home("alias claude-plain='claude'\n", |_| {
+            assert_eq!(probe_config_dir(Path::new(BASH), "claude-plain", T), None);
+        });
+    }
+
+    fn agent(command: &str, kind: Harness) -> CustomAgent {
+        CustomAgent { id: String::new(), command: command.into(), kind, config_dir: None }
+    }
+
+    #[test]
+    fn add_refuses_opencode_and_duplicates() {
+        let mut c = Config::default();
+        assert_eq!(add(&mut c, "oc", Harness::OpenCode, None, 1).unwrap_err(), "Pick what kind of agent it is.");
+        add(&mut c, "claude-max", Harness::ClaudeCode, None, 1).unwrap();
+        assert_eq!(add(&mut c, "claude-max", Harness::Codex, None, 2).unwrap_err(), "That command is already saved.");
+        assert_eq!(c.custom_agents.len(), 1);
+    }
+
+    #[test]
+    fn add_returns_the_agent_with_its_new_id() {
+        let mut c = Config::default();
+        c.custom_agents.push(agent("grok-w", Harness::Grok));
+        c.normalize_custom_agents(5);
+        let a = add(&mut c, " claude-max ", Harness::ClaudeCode, Some("/h/.claude-max".into()), 100).unwrap();
+        assert!(a.id.starts_with("agent-") && !a.id.is_empty());
+        assert_eq!((a.command.as_str(), a.config_dir.as_deref()), ("claude-max", Some("/h/.claude-max")));
+        assert_eq!(c.custom_agent(&a.id), Some(&a));
+        assert_ne!(c.custom_agents[0].id, a.id);
+    }
+
+    #[test]
+    fn remove_refuses_the_brains_agent() {
+        let mut c = Config::default();
+        let a = add(&mut c, "claude-max", Harness::ClaudeCode, None, 1).unwrap();
+        let b = add(&mut c, "grok-w", Harness::Grok, None, 2).unwrap();
+        c.agent_custom = Some(a.id.clone());
+        assert_eq!(remove(&mut c, &a.id).unwrap_err(), "Maya's brain uses this agent. Pick another brain agent first.");
+        remove(&mut c, &b.id).unwrap();
+        assert_eq!(c.custom_agents.len(), 1);
     }
 }
