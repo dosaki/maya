@@ -60,21 +60,31 @@ impl Program {
 
     /// A command that starts the agent; the caller appends the agent's
     /// arguments. A shell program prints `START` first, and on Unix leads a
-    /// process group of its own so that `kill_tree` ends the agent too.
+    /// session of its own (see `own_session`) so that `kill_tree` ends the agent too.
     pub fn command(&self) -> Command {
         match self {
             Program::Binary(path) => crate::command(path),
             Program::Shell { shell, command } => {
                 let mut cmd = crate::command(shell);
                 cmd.args(["-ic", &format!("printf '%s\\n' {START}; {}", Self::script(command)), "maya-agent"]);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    cmd.process_group(0);
-                }
+                own_session(&mut cmd);
                 cmd
             }
         }
+    }
+
+    /// Once a shell program's shell has exited: ends what its rc files left
+    /// running in its session, so that a pipe they hold open closes. Nothing
+    /// for a binary. A process group outlives its leader while any member
+    /// lives, and its id is not reused until then, so only those are reached.
+    pub fn end_leftovers(&self, child: &Child) {
+        #[cfg(unix)]
+        if let (Program::Shell { .. }, Ok(pid)) = (self, i32::try_from(child.id())) {
+            // SAFETY: signals the shell's own process group, led by it.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+        #[cfg(not(unix))]
+        let _ = child;
     }
 
     /// The program part of a terminal shell line. No marker is printed there.
@@ -115,6 +125,24 @@ impl Program {
 /// a newline (such as a terminal's shell-integration escape).
 pub fn is_start_line(line: &str) -> bool {
     line.trim_end_matches(['\r', '\n']).ends_with(START)
+}
+
+/// Makes `cmd` (an interactive shell) lead a session of its own, on Unix.
+/// Then it has no terminal: one that shared the terminal Maya was started
+/// from would sit in a background group there, and zsh's job control stops
+/// such a shell (SIGTTIN/SIGTTOU). Without a terminal it runs no job control,
+/// so what it starts stays in its group, which `kill_tree` signals.
+pub fn own_session(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 /// Every process below `root`, from one `ps` listing. An interactive shell
@@ -165,7 +193,7 @@ pub fn kill_tree(child: &mut Child) {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Stdio;
 
@@ -245,5 +273,119 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert_ne!(unsafe { libc::kill(-pgid, 0) }, 0, "the group survived");
+    }
+
+    const ZSH: &str = "/bin/zsh";
+
+    /// A ZDOTDIR (and HOME) whose `.zshrc` is `rc`, given to the child only.
+    fn zdotdir(rc: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".zshrc"), rc).unwrap();
+        d
+    }
+
+    fn zsh_command(p: &Program, dir: &std::path::Path) -> Command {
+        let mut cmd = p.command();
+        cmd.env("ZDOTDIR", dir).env("HOME", dir).stdin(Stdio::null()).stderr(Stdio::null());
+        cmd
+    }
+
+    /// What `zsh_program_in_a_terminal` checks; run there under a terminal.
+    fn zsh_runs_and_is_killed() {
+        let d = zdotdir("echo 'Restored session: x'\nalias agent-x='printf \"%s|\" '\n");
+        let p = Program::Shell { shell: ZSH.into(), command: "agent-x".into() };
+        let out = zsh_command(&p, d.path()).args(["a b", "c"]).output().unwrap();
+        assert_eq!(p.after_start(&String::from_utf8_lossy(&out.stdout)), "a b|c|");
+
+        let p = Program::Shell { shell: ZSH.into(), command: "sleep 30; :".into() };
+        let mut child = zsh_command(&p, d.path()).stdout(Stdio::null()).spawn().unwrap();
+        let pgid = i32::try_from(child.id()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(unsafe { libc::kill(-pgid, 0) }, 0, "the group should be alive");
+        kill_tree(&mut child);
+        let start = std::time::Instant::now();
+        while unsafe { libc::kill(-pgid, 0) } == 0 && start.elapsed().as_secs() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_ne!(unsafe { libc::kill(-pgid, 0) }, 0, "the group survived");
+    }
+
+    #[test]
+    fn a_zsh_program_runs_its_alias_after_start_up_text() {
+        if std::path::Path::new(ZSH).exists() {
+            zsh_runs_and_is_killed();
+        }
+    }
+
+    /// Run only by `a_zsh_program_runs_under_a_terminal`, whose terminal it
+    /// has as its controlling terminal, as a Maya started from one does.
+    #[test]
+    #[ignore = "run under a terminal by a_zsh_program_runs_under_a_terminal"]
+    fn zsh_program_in_a_terminal() {
+        zsh_runs_and_is_killed();
+    }
+
+    /// An interactive zsh in a background process group of the terminal Maya
+    /// was started from stops itself (SIGTTIN/SIGTTOU), so a shell program
+    /// must not share that terminal.
+    #[test]
+    fn a_zsh_program_runs_under_a_terminal() {
+        if std::path::Path::new(ZSH).exists() {
+            passes_under_a_terminal("program::tests::zsh_program_in_a_terminal");
+        }
+    }
+
+    /// Runs the ignored test `name` of this test binary with a new pty as its
+    /// controlling terminal, as a Maya started from a terminal has one, and
+    /// fails when it fails or takes more than 30 s.
+    pub(crate) fn passes_under_a_terminal(name: &str) {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty writes the two descriptors it opens; the rest may be null.
+        let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut::<libc::termios>(), std::ptr::null_mut::<libc::winsize>()) };
+        assert_eq!(opened, 0, "no pty");
+        // SAFETY: each descriptor was just opened here and is owned once.
+        let (mut master, slave) = unsafe { (std::fs::File::from_raw_fd(master), std::fs::File::from_raw_fd(slave)) };
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", name, "--ignored", "--test-threads=1"]);
+        cmd.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave.try_clone().unwrap());
+        // SAFETY: setsid and ioctl are async-signal-safe and touch no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(slave);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Ends in EIO once every end of the terminal is closed; what was read is kept.
+            let mut out = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut master, &mut out);
+            let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
+        });
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break Some(st);
+            }
+            if start.elapsed().as_secs() > 30 {
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if status.is_none() {
+            let pid = i32::try_from(child.id()).unwrap();
+            // SAFETY: ends the test run's own process group, which it leads.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+            let _ = child.wait();
+        }
+        let out = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+        assert!(status.is_some(), "{name} hung under a terminal:\n{out}");
+        assert!(status.is_some_and(|s| s.success()) && out.contains("1 passed"), "{out}");
     }
 }

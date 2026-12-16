@@ -54,7 +54,14 @@ fn command_word(command: &str) -> Option<&str> {
     })
 }
 
+/// Shells that cannot run the `-ic` script a custom agent starts through.
+const NOT_POSIX: [&str; 6] = ["fish", "nu", "nushell", "elvish", "xonsh", "pwsh"];
+
 fn check_command_with(shell: &Path, command: &str, timeout: Duration, envs: &[(&str, &str)]) -> Result<(), String> {
+    let name = shell.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if NOT_POSIX.contains(&name.strip_suffix(".exe").unwrap_or(&name)) {
+        return Err(format!("Custom agents need a POSIX shell such as zsh or bash; your shell is {name}."));
+    }
     let Some(word) = command_word(command) else {
         return Err("Type the command that starts the agent.".to_string());
     };
@@ -87,7 +94,11 @@ pub fn probe_config_dir(shell: &Path, command: &str, timeout: Duration) -> Optio
 fn probe_config_dir_with(shell: &Path, command: &str, timeout: Duration, envs: &[(&str, &str)]) -> Option<String> {
     use std::io::Read;
     const MARK: &str = "MAYA-DIR:";
-    let script = format!("unalias claude 2>/dev/null\nclaude() {{ printf '{MARK}%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; }}; {command} --version");
+    // zsh reads the whole `-c` text before it runs any of it, so an alias
+    // named `claude` would already be expanded in the function's name: the
+    // rest goes through `eval`, read only after the `unalias`.
+    let rest = format!("claude() {{ printf '{MARK}%s\\n' \"${{CLAUDE_CONFIG_DIR-}}\"; }}; {command} --version");
+    let script = format!("unalias claude 2>/dev/null\neval {}", sh_quote(&rest));
     let mut child = spawn(shell, &script, true, envs).ok()?;
     let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -113,16 +124,18 @@ fn probe_config_dir_with(shell: &Path, command: &str, timeout: Duration, envs: &
     Some(line.trim().to_string()).filter(|d| !d.is_empty())
 }
 
-/// `shell -ic <script>`, stdin null, in its own process group so
-/// `kill_tree` reaches whatever the rc files start.
+/// `shell -ic <script>`, stdin null, in its own session so it has no
+/// terminal to stop on and `kill_tree` reaches whatever the rc files start.
 fn spawn(shell: &Path, script: &str, pipe_stdout: bool, envs: &[(&str, &str)]) -> std::io::Result<std::process::Child> {
     use std::process::Stdio;
     let mut cmd = crate::command(shell);
     cmd.envs(envs.iter().copied());
+    // Maya's own, when it was started from a Claude session: only the
+    // command's own setting is the agent's.
+    cmd.env_remove("CLAUDE_CONFIG_DIR");
     cmd.args(["-ic", script]).stdin(Stdio::null()).stderr(Stdio::null());
     cmd.stdout(if pipe_stdout { Stdio::piped() } else { Stdio::null() });
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    crate::program::own_session(&mut cmd);
     cmd.spawn()
 }
 
@@ -242,6 +255,78 @@ mod tests {
     fn the_probe_works_when_claude_is_an_alias() {
         with_home("alias claude='echo real'\nalias claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'\n", |h| {
             let got = probe_config_dir_with(Path::new(BASH), "claude-max", T, &[("HOME", h)]);
+            assert_eq!(got, Some(format!("{h}/.claude-max")));
+        });
+    }
+
+    #[test]
+    fn the_probe_ignores_mayas_own_claude_config_dir() {
+        // `envs` stands for the environment Maya was started with.
+        with_home("alias claude-plain='claude'\n", |h| {
+            let got = probe_config_dir_with(Path::new(BASH), "claude-plain", T, &[("HOME", h), ("CLAUDE_CONFIG_DIR", "/maya/own")]);
+            assert_eq!(got, None);
+        });
+    }
+
+    #[test]
+    fn a_shell_that_is_not_posix_is_refused() {
+        for shell in ["/usr/local/bin/fish", "/opt/homebrew/bin/nu", "/usr/bin/nushell", "/x/elvish", "/x/xonsh", "/usr/local/bin/pwsh"] {
+            let name = Path::new(shell).file_name().unwrap().to_str().unwrap();
+            assert_eq!(
+                check_command(Path::new(shell), "claude-max", T),
+                Err(format!("Custom agents need a POSIX shell such as zsh or bash; your shell is {name}."))
+            );
+        }
+    }
+
+    const ZSH: &str = "/bin/zsh";
+
+    /// Runs `f` with the path of a temp ZDOTDIR (and HOME) whose `.zshrc` is `rc`.
+    fn with_zdotdir<T>(rc: &str, f: impl FnOnce(&str) -> T) -> T {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".zshrc"), rc).unwrap();
+        f(d.path().to_str().unwrap())
+    }
+
+    const ZSH_RC: &str = "echo 'Restored session: x'\nalias claude='echo real'\nalias claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'\n";
+
+    /// The checks a save makes, in zsh, where `claude` is itself an alias.
+    fn zsh_save_checks() {
+        with_zdotdir(ZSH_RC, |d| {
+            let envs = [("ZDOTDIR", d), ("HOME", d)];
+            assert_eq!(check_command_with(Path::new(ZSH), "claude-max --x", T, &envs), Ok(()));
+            assert_eq!(
+                check_command_with(Path::new(ZSH), "claude-nope", T, &envs),
+                Err("claude-nope is not a command in your shell on this machine.".to_string())
+            );
+            assert_eq!(probe_config_dir_with(Path::new(ZSH), "claude-max", T, &envs), Some(format!("{d}/.claude-max")));
+        });
+    }
+
+    #[test]
+    fn zsh_checks_and_probes_when_claude_is_an_alias() {
+        if Path::new(ZSH).exists() {
+            zsh_save_checks();
+        }
+    }
+
+    #[test]
+    #[ignore = "run under a terminal by zsh_checks_and_probes_under_a_terminal"]
+    fn zsh_save_checks_in_a_terminal() {
+        zsh_save_checks();
+    }
+
+    #[test]
+    fn zsh_checks_and_probes_under_a_terminal() {
+        if Path::new(ZSH).exists() {
+            crate::program::tests::passes_under_a_terminal("custom_agent::tests::zsh_save_checks_in_a_terminal");
+        }
+    }
+
+    #[test]
+    fn the_probe_keeps_quotes_in_the_command() {
+        with_home("alias claude-max='CLAUDE_CONFIG_DIR=$HOME/.claude-max claude'\n", |h| {
+            let got = probe_config_dir_with(Path::new(BASH), "claude-max --append-system-prompt 'it'\"'\"'s'", T, &[("HOME", h)]);
             assert_eq!(got, Some(format!("{h}/.claude-max")));
         });
     }

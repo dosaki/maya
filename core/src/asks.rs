@@ -115,7 +115,7 @@ pub fn judge(agent: Harness, program: &crate::program::Program, model: Option<&s
     let mut cmd = program.command();
     cmd.args(crate::launch::oneshot_args(agent, model, Some(SYSTEM_PROMPT), &user)).current_dir(cwd).env_clear().envs(crate::launch::clean_env(std::env::vars()));
     let started = std::time::Instant::now();
-    let out = output_within(name, cmd, TIMEOUT).map(|o| program.after_start(&o).to_string()).inspect_err(|e| crate::log::line("asks", format!("failed after {:.1}s: {e}", started.elapsed().as_secs_f32())))?;
+    let out = output_within(name, program, cmd, TIMEOUT).map(|o| program.after_start(&o).to_string()).inspect_err(|e| crate::log::line("asks", format!("failed after {:.1}s: {e}", started.elapsed().as_secs_f32())))?;
     let ms = started.elapsed().as_millis();
     let verdict = parse_verdict(agent, &out, text).map_err(RunError::Failed);
     match &verdict {
