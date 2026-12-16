@@ -520,7 +520,7 @@ describe("settings flow", () => {
     document.getElementById("settings")!.hidden = false;
     await flush();
     const agent = document.querySelector<HTMLSelectElement>("select[name=agent]")!;
-    expect([...agent.options].map((o) => o.value)).toEqual(["claude-code", "grok"]);
+    expect([...agent.options].map((o) => o.value)).toEqual(["claude-code", "grok", "new-custom"]);
     agent.value = "grok";
     agent.dispatchEvent(new Event("change"));
     await flush();
@@ -1424,5 +1424,126 @@ describe("settings flow", () => {
       expect(src("custom-1").hasAttribute("data-open")).toBe(false);
       expect(JSON.parse(localStorage.getItem("maya.settingsSources")!)).toEqual({ "custom-99": true });
     });
+  });
+});
+
+describe("Settings custom agents", () => {
+  let added: Array<() => void> = [];
+  let stored: Record<string, unknown> = {};
+  const max = { id: "c1", command: "claude-max", kind: "claude-code" };
+  const work = { id: "c2", command: "codex-work", kind: "codex" };
+  const codex = { harness: "codex", models: [{ id: "gpt-5.5", label: "GPT-5.5", efforts: [] }], efforts: [], modes: [] };
+  const claude = { harness: "claude-code", models: [], efforts: [], modes: [] };
+  const writes = () => invoke.mock.calls.filter(([cmd]) => cmd === "set_config").map(([, args]) => (args as { config: Record<string, unknown> }).config);
+
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="settings" class="settings pane"></div>';
+    invoke.mockReset();
+    for (const target of [document, window] as EventTarget[]) {
+      const add = target.addEventListener.bind(target);
+      const spy = vi.spyOn(target, "addEventListener").mockImplementation((type, listener, options) => {
+        add(type, listener, options);
+        added.push(() => target.removeEventListener(type, listener, options));
+      });
+      added.push(() => spy.mockRestore());
+    }
+  });
+  afterEach(() => {
+    resetPendingForTests();
+    for (const remove of added) remove();
+    added = [];
+  });
+
+  const open = async (config: Record<string, unknown>, deleteReply: () => Promise<unknown> = () => Promise.resolve(null)) => {
+    stored = { completedTimeoutMinutes: 30, projectsDir: null, clonesDir: null, notifyOnAwaiting: true, speakNotifications: true, listen: false, microphone: null, agentModel: "", reviewPrompt: "", customAgents: [max, work], ...config };
+    invoke.mockImplementation((cmd: string, args?: { config?: Record<string, unknown> }) => {
+      if (cmd === "codex_hook_status") return Promise.resolve(false);
+      if (cmd === "hook_status") return Promise.resolve(true);
+      if (cmd === "get_config") return Promise.resolve({ ...stored });
+      if (cmd === "set_config") {
+        stored = { ...args!.config };
+        return Promise.resolve({ ...stored });
+      }
+      if (cmd === "voice_selftest") return Promise.resolve(JSON.stringify({ devices: [] }));
+      if (cmd === "list_whisper_models") return Promise.resolve([]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [claude, codex], names: true, custom: [max, work] });
+      if (cmd === "delete_custom_agent") return deleteReply();
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await initSettings();
+    await flush();
+  };
+  const brain = () => document.querySelector<HTMLSelectElement>(".settings__section--general select[name=agent]")!;
+  const choose = async (value: string) => {
+    brain().value = value;
+    brain().dispatchEvent(new Event("change"));
+    await flush();
+    await flush();
+  };
+
+  it("offers the custom agents and Custom… in the brain's select", async () => {
+    await open({ agent: "codex", agentCustom: "c2" });
+    expect([...brain().options].map((o) => o.textContent)).toEqual(["Claude Code", "Codex", "claude-max · Claude Code", "codex-work · Codex", "Custom…"]);
+    expect(brain().options[brain().selectedIndex].value).toBe("custom:c2");
+    // The model follows the agent's kind.
+    expect([...document.querySelectorAll<HTMLOptionElement>("select[name=agentModel] option")].map((o) => o.value)).toEqual(["", "gpt-5.5"]);
+  });
+
+  it("saving a custom brain agent writes agent and agentCustom together", async () => {
+    await open({ agent: "claude-code" });
+    await choose("custom:c2");
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]).toEqual(expect.objectContaining({ agent: "codex", agentCustom: "c2", agentModel: "" }));
+    expect(brain().options[brain().selectedIndex].value).toBe("custom:c2");
+    // A model picked for it keeps it the brain.
+    const model = document.querySelector<HTMLSelectElement>("select[name=agentModel]")!;
+    model.value = "gpt-5.5";
+    model.dispatchEvent(new Event("change"));
+    await flush();
+    await flush();
+    expect(writes()[1]).toEqual(expect.objectContaining({ agent: "codex", agentCustom: "c2", agentModel: "gpt-5.5" }));
+  });
+
+  it("picking a built-in brain agent clears agentCustom", async () => {
+    await open({ agent: "codex", agentCustom: "c2" });
+    await choose("codex");
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0].agent).toBe("codex");
+    expect("agentCustom" in writes()[0]).toBe(false);
+    expect(brain().options[brain().selectedIndex].value).toBe("codex");
+  });
+
+  it("lists this machine's custom agents, each with a Delete", async () => {
+    await open({ agent: "claude-code" });
+    const rows = [...document.querySelectorAll<HTMLElement>(".settings__customagent")];
+    expect(rows.map((r) => r.querySelector(".settings__label")?.textContent)).toEqual(["claude-max · Claude Code", "codex-work · Codex"]);
+    expect(rows[0].querySelector("button")!.getAttribute("data-pending")).toBe("custom-agent-delete:c1");
+    expect(document.querySelector("[data-action=custom-agent-add]")?.textContent).toBe("+ Add a custom agent");
+  });
+
+  it("Delete shows the backend's refusal on the row", async () => {
+    await open({ agent: "codex", agentCustom: "c2" }, () => Promise.reject("Maya's brain uses this agent. Pick another brain agent first."));
+    const row = () => document.querySelector<HTMLElement>(".settings__customagent[data-key=c2]")!;
+    const button = row().querySelector<HTMLButtonElement>("button[data-action=custom-agent-delete]")!;
+    button.click();
+    await flush();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("delete_custom_agent", { id: "c2" });
+    expect(row().textContent).toContain("Maya's brain uses this agent. Pick another brain agent first.");
+    // Repainted in place: the button under the pointer is the same node.
+    expect(row().querySelector("button[data-action=custom-agent-delete]")).toBe(button);
+    expect(document.querySelector(".settings__customagent[data-key=c1] .settings__customagent-error")).toBeNull();
+  });
+
+  it("Delete removes the agent from the list", async () => {
+    await open({ agent: "claude-code" }, () => {
+      stored = { ...stored, customAgents: [work] };
+      return Promise.resolve(null);
+    });
+    document.querySelector<HTMLButtonElement>(".settings__customagent[data-key=c1] button")!.click();
+    await flush();
+    await flush();
+    expect([...document.querySelectorAll(".settings__customagent")].map((r) => r.getAttribute("data-key"))).toEqual(["c2"]);
+    expect([...brain().options].map((o) => o.value)).toEqual(["claude-code", "codex", "custom:c2", "new-custom"]);
   });
 });

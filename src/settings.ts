@@ -10,6 +10,8 @@ import { KEY_ACTIONS, addCombo, asKeyBindings, comboLabel, comboOf, defaultKeys,
 import { OPEN_SETTINGS_GROUP } from "./reviews";
 import { CLAUDE_AGENT, type AgentInfo } from "./newsession";
 import { harnessLabel } from "./harness";
+import { agentOptions, agentValue, customLabel, fillAgentSelect, parseAgentValue } from "./agent-picker";
+import { openCustomAgentForm } from "./custom-agent-form";
 import art from "./assets/maya-full-body.png";
 import { morph } from "./morph";
 import { renderDevices, type DeviceRow, type DevicesHandlers, type DevicesModel } from "./devices";
@@ -175,6 +177,12 @@ export interface SettingsModel {
   agentModel: string;
   /** The agents installed on this machine, with their models; empty until listed. */
   agents: AgentInfo[];
+  /** This machine's custom agents, from the config. */
+  customAgents?: CustomAgent[];
+  /** The custom agent that powers Maya, by id; absent for a built-in one. */
+  agentCustom?: string;
+  /** Why a custom agent's Delete was refused, by its id. */
+  customAgentErrors?: Record<string, string>;
   /** The review prompt; "" means the built-in one. */
   reviewPrompt: string;
   /** My Work's Start prompt; "" (or absent) means the built-in one. */
@@ -322,9 +330,14 @@ export interface SettingsHandlers {
   onListen(on: boolean): void;
   onListenWord?(word: string): void;
   onMicrophone(name: string): void;
-  onAgent(agent: Harness): void;
+  /** Maya's agent: a built-in one, or custom agent `custom` of kind `agent`. */
+  onAgent(agent: Harness, custom?: string): void;
   /** Saves the model paired with the agent the Agent select shows. */
-  onAgentModel(agent: Harness, id: string): void;
+  onAgentModel(agent: Harness, id: string, custom?: string): void;
+  /** Opens the Custom agent form; a saved agent becomes Maya's when `asBrain`. */
+  onNewCustomAgent?(asBrain: boolean): void | Promise<unknown>;
+  /** Deletes a custom agent; a refusal shows on its row. */
+  onDeleteCustomAgent?(id: string): Promise<unknown>;
   onReviewPrompt(text: string): void;
   onActionPrompt?(text: string): void;
   onRecognizer(r: Recognizer): void;
@@ -1234,30 +1247,36 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
   show(model.settingsGroup ?? "general");
   const { general, keyboard, sessions, git, reviews, workItems, notifications, voice, network, devices, debug, releaseNotes } = sections;
   const agents = model.agents.length > 0 ? model.agents : [CLAUDE_AGENT];
+  const customAgents = model.customAgents ?? [];
+  const brainCustom = model.agentCustom ? customAgents.find((c) => c.id === model.agentCustom) : undefined;
+  const brainKind = brainCustom?.kind ?? model.agent;
   // An agent that is chosen but not listed (uninstalled, or the listing has
   // not landed yet) stays selected, with only its Default model, rather than
-  // the select silently showing another agent.
-  const chosenAgent: AgentInfo = agents.find((a) => a.harness === model.agent) ?? (model.agent ? { harness: model.agent, models: [], efforts: [], modes: [] } : agents[0]);
+  // the select silently showing another agent. A custom agent's models are
+  // its kind's.
+  const chosenAgent: AgentInfo = agents.find((a) => a.harness === brainKind) ?? (brainKind ? { harness: brainKind, models: [], efforts: [], modes: [] } : agents[0]);
+  const agentChoices = agentOptions(agents, customAgents, true);
+  if (!brainCustom && !agents.includes(chosenAgent)) {
+    agentChoices.splice(agents.length, 0, { value: chosenAgent.harness, label: harnessLabel(chosenAgent.harness) + (model.agents.length > 0 ? " (not installed)" : "") });
+  }
+  const shownAgent = agentValue(chosenAgent.harness, brainCustom?.id);
   const agentSel = document.createElement("select");
   agentSel.name = "agent";
-  for (const a of agents) {
-    const o = document.createElement("option");
-    o.value = a.harness;
-    o.textContent = harnessLabel(a.harness);
-    agentSel.append(o);
-  }
-  if (!agents.includes(chosenAgent)) {
-    const o = document.createElement("option");
-    o.value = chosenAgent.harness;
-    o.textContent = harnessLabel(chosenAgent.harness) + (model.agents.length > 0 ? " (not installed)" : "");
-    agentSel.append(o);
-  }
-  agentSel.value = chosenAgent.harness;
+  fillAgentSelect(agentSel, agentChoices, shownAgent);
+  const pickedAgent = () => parseAgentValue(agentSel.options[agentSel.selectedIndex]?.value ?? shownAgent, customAgents);
   agentSel.addEventListener("change", () => {
+    const choice = pickedAgent();
+    if (choice === "new") {
+      // The brain stays what it was until a saved agent replaces it.
+      fillAgentSelect(agentSel, agentChoices, shownAgent);
+      void h.onNewCustomAgent?.(true);
+      return;
+    }
     // The old agent's models stay on screen until the save repaints; a pick
     // in that window would pair the new agent with one of them.
     agentModelSel.disabled = true;
-    h.onAgent(agentSel.value as Harness);
+    if (choice.custom) h.onAgent(choice.agent, choice.custom);
+    else h.onAgent(choice.agent);
   });
   const agentHelp = "Interprets your voice commands, picks folders for 'Let Maya choose', and is the default for new and resumed sessions and reviews.";
 
@@ -1274,7 +1293,12 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
     agentModelSel.append(o);
   }
   agentModelSel.value = chosenAgent.models.some((m) => m.id === model.agentModel) ? model.agentModel : "";
-  agentModelSel.addEventListener("change", () => h.onAgentModel(agentSel.value as Harness, agentModelSel.value));
+  agentModelSel.addEventListener("change", () => {
+    const choice = pickedAgent();
+    if (choice === "new") return;
+    if (choice.custom) h.onAgentModel(choice.agent, agentModelSel.value, choice.custom);
+    else h.onAgentModel(choice.agent, agentModelSel.value);
+  });
 
   const themeSel = document.createElement("select");
   themeSel.name = "colorTheme";
@@ -1316,6 +1340,11 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
   }
   general.append(
     group({ title: "Agent" }, card(agentRow, row({ label: "Model", control: agentModelSel }))),
+    group(
+      { title: "Custom agents", note: "Commands from your shell on this machine, such as an alias, that start one of the agents." },
+      customAgentList(model, h),
+      addButton("+ Add a custom agent", "custom-agent-add", () => void h.onNewCustomAgent?.(false)),
+    ),
     group({ title: "Appearance" }, card(row({ label: "Theme", control: themeSel }), row({ label: "Cards", control: sizeSel }), row({ label: "Show Maya beside release notes", control: toggle("releaseNotesArt", model.releaseNotesArt !== false, (on) => h.onReleaseNotesArt?.(on)) }))),
     ...(updateRows.length > 0 ? [group({ title: "Updates" }, card(...updateRows))] : []),
   );
@@ -2387,6 +2416,48 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
 }
 
 /**
+ * This machine's custom agents, one row each with its Delete. Rows are keyed
+ * by id, so a `morph` repaint (a refused Delete) keeps the row and the button
+ * under the pointer.
+ */
+export function customAgentList(model: Pick<SettingsModel, "customAgents" | "customAgentErrors">, h: Pick<SettingsHandlers, "onDeleteCustomAgent">): HTMLElement {
+  const list = card();
+  list.classList.add("settings__customagents");
+  const agents = model.customAgents ?? [];
+  if (agents.length === 0) {
+    list.append(row({ help: "None yet." }));
+    return list;
+  }
+  for (const c of agents) {
+    const name = `custom-agent-delete:${c.id}`;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "settings__btn settings__btn--quiet settings__btn--danger";
+    del.textContent = "Delete";
+    del.dataset.action = "custom-agent-delete";
+    del.dataset.pending = name;
+    del.setAttribute("aria-label", `Delete ${c.command}`);
+    del.addEventListener("click", () => void pending.run(name, async () => { await h.onDeleteCustomAgent?.(c.id); }));
+    const error = model.customAgentErrors?.[c.id];
+    let help: HTMLElement | null = null;
+    if (error) {
+      help = document.createElement("span");
+      help.className = "settings__error settings__customagent-error";
+      help.setAttribute("role", "alert");
+      help.textContent = error;
+    } else if (c.configDir) {
+      help = document.createElement("span");
+      help.textContent = `Sessions started with ${c.command} won't show on the board yet.`;
+    }
+    const r = row({ label: customLabel(c), help, control: del });
+    r.classList.add("settings__customagent");
+    r.dataset.key = c.id;
+    list.append(r);
+  }
+  return list;
+}
+
+/**
  * Puts a fresh render in the panel. Everything is replaced, as its listeners
  * close over what they were rendered with, except the Devices section: it is
  * never detached, so a hovered row keeps its :hover (WebKit drops it on a
@@ -2590,6 +2661,8 @@ export async function initSettings(): Promise<void> {
     model.microphone = c.microphone ?? "";
     model.agent = c.agent ?? null;
     model.agentModel = c.agentModel ?? "";
+    model.customAgents = c.customAgents ?? [];
+    model.agentCustom = c.agentCustom;
     model.reviewPrompt = c.reviewPrompt ?? "";
     model.actionPrompt = c.actionPrompt ?? "";
     model.recognizer = c.recognizer;
@@ -2619,6 +2692,14 @@ export async function initSettings(): Promise<void> {
       config: { ...fresh, ...patch },
     });
     applyConfig(c);
+  };
+
+  /** Maya's agent, with `agentCustom` written for a custom one and taken out for a built-in one, in one save. */
+  const saveBrain = async (agent: Harness, custom: string | undefined, agentModel: string) => {
+    const config: ConfigJson = { ...(await invoke<ConfigJson>("get_config")), agent, agentModel };
+    if (custom) config.agentCustom = custom;
+    else delete config.agentCustom;
+    applyConfig(await invoke<ConfigJson>("set_config", { config }));
   };
 
   const saveServer = async (patch: Partial<VoiceServerJson>) => {
@@ -2758,8 +2839,32 @@ export async function initSettings(): Promise<void> {
     onListen: (on) => void run(async () => { await invoke("voice_listen", { on }); model.listen = on; }),
     onListenWord: (word) => void run(() => saveConfig({ listenWord: word || null })),
     onMicrophone: (name) => void run(() => saveConfig({ microphone: name || null })),
-    onAgent: (agent) => void run(() => saveConfig({ agent, agentModel: "" })),
-    onAgentModel: (agent, id) => void run(() => saveConfig({ agent, agentModel: id })),
+    onAgent: (agent, custom) => void run(() => saveBrain(agent, custom, "")),
+    onAgentModel: (agent, id, custom) => void run(() => saveBrain(agent, custom, id)),
+    onNewCustomAgent: async (asBrain) => {
+      // Awaited to the end: the form owns Escape until it closes.
+      const saved = await openCustomAgentForm();
+      if (!saved) return;
+      await run(async () => {
+        if (asBrain) await saveBrain(saved.agent.kind, saved.agent.id, "");
+        else applyConfig(await invoke<ConfigJson>("get_config"));
+      });
+    },
+    onDeleteCustomAgent: async (id) => {
+      const { [id]: _was, ...errors } = model.customAgentErrors ?? {};
+      try {
+        await invoke("delete_custom_agent", { id });
+        model.customAgentErrors = errors;
+        applyConfig(await invoke<ConfigJson>("get_config"));
+        paint();
+      } catch (e) {
+        model.customAgentErrors = { ...errors, [id]: e instanceof Error ? e.message : String(e) };
+        // In place: the row and its button stay under the pointer.
+        const list = panel.querySelector<HTMLElement>(".settings__customagents");
+        if (list) morph(list, customAgentList(model, handlers));
+        else paint();
+      }
+    },
     onReviewPrompt: (text) => void run(() => saveConfig({ reviewPrompt: text })),
     // My Work's Start reads the prompt main.ts keeps: tell it, as Debug mode does.
     onActionPrompt: (text) =>
