@@ -72,18 +72,25 @@ export function openCustomAgentForm(): Promise<SavedCustomAgent | null> {
     panel.append(head, body);
     root.append(backdrop, panel);
 
+    const opener = document.activeElement;
     const finish = (result: SavedCustomAgent | null) => {
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       root.remove();
+      if (opener instanceof HTMLElement && document.contains(opener)) opener.focus();
       resolve(result);
     };
+    // In the capture phase, so Escape reaches this form before the New session
+    // form or viewer under it, and stops there.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") finish(null);
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      finish(null);
     };
     const submit = async () => {
       const text = command.value.trim();
       if (!text) {
-        error.textContent = "Type the command.";
+        error.textContent = "Type the command that starts the agent.";
         error.hidden = false;
         command.focus();
         return;
@@ -108,7 +115,7 @@ export function openCustomAgentForm(): Promise<SavedCustomAgent | null> {
         void submit();
       }
     });
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     document.body.append(root);
     command.focus();
   });

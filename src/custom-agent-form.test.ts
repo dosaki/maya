@@ -11,6 +11,8 @@ const q = <T extends Element>(s: string) => document.querySelector<T>(s)!;
 
 describe("custom agent form", () => {
   beforeEach(() => {
+    // Close forms an earlier test left open: each holds a document listener.
+    for (let i = 0; i < 10; i++) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     document.body.innerHTML = "";
     invoke.mockReset();
     resetPendingForTests();
@@ -62,5 +64,32 @@ describe("custom agent form", () => {
     void openCustomAgentForm();
     q<HTMLButtonElement>("button[data-action=save]").click();
     expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("keeps Escape to itself", async () => {
+    const under = vi.fn();
+    document.addEventListener("keydown", under);
+    const done = openCustomAgentForm();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(await done).toBeNull();
+    expect(under).not.toHaveBeenCalled();
+    document.removeEventListener("keydown", under);
+  });
+
+  it("gives focus back to what had it", async () => {
+    const opener = document.createElement("button");
+    document.body.append(opener);
+    opener.focus();
+    const done = openCustomAgentForm();
+    expect(document.activeElement).not.toBe(opener);
+    q<HTMLButtonElement>("button[data-action=cancel]").click();
+    await done;
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it("asks for the command in the backend's words", () => {
+    void openCustomAgentForm();
+    q<HTMLButtonElement>("button[data-action=save]").click();
+    expect(q(".customagent__error").textContent).toBe("Type the command that starts the agent.");
   });
 });
