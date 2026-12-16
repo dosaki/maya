@@ -1535,15 +1535,50 @@ describe("Settings custom agents", () => {
     expect(document.querySelector(".settings__customagent[data-key=c1] .settings__customagent-error")).toBeNull();
   });
 
+  it("an added agent joins the list in place", async () => {
+    await open({ agent: "claude-code" });
+    const fresh = { id: "c3", command: "grok-work", kind: "grok" };
+    const base = invoke.getMockImplementation()!;
+    invoke.mockImplementation((cmd: string, args?: unknown) => {
+      if (cmd === "save_custom_agent") {
+        stored = { ...stored, customAgents: [max, work, fresh] };
+        return Promise.resolve({ agent: fresh });
+      }
+      return base(cmd, args);
+    });
+    const kept = document.querySelector<HTMLButtonElement>(".settings__customagent[data-key=c1] button")!;
+    const select = brain();
+    document.querySelector<HTMLButtonElement>("[data-action=custom-agent-add]")!.click();
+    await flush();
+    document.querySelector<HTMLInputElement>(".customagent input[name=command]")!.value = "grok-work";
+    document.querySelector<HTMLButtonElement>(".customagent button[data-action=save]")!.click();
+    await flush();
+    await flush();
+    await flush();
+    expect([...document.querySelectorAll(".settings__customagent")].map((r) => r.getAttribute("data-key"))).toEqual(["c1", "c2", "c3"]);
+    expect(document.querySelector(".settings__customagent[data-key=c1] button")).toBe(kept);
+    expect(brain()).toBe(select);
+    expect([...brain().options].map((o) => o.value)).toContain("custom:c3");
+    expect(brain().options[brain().selectedIndex].value).toBe("claude-code");
+    // The kept select knows the new agent.
+    await choose("custom:c3");
+    expect(writes().pop()).toEqual(expect.objectContaining({ agent: "grok", agentCustom: "c3" }));
+  });
+
   it("Delete removes the agent from the list", async () => {
     await open({ agent: "claude-code" }, () => {
       stored = { ...stored, customAgents: [work] };
       return Promise.resolve(null);
     });
+    const kept = document.querySelector<HTMLButtonElement>(".settings__customagent[data-key=c2] button")!;
+    const select = brain();
     document.querySelector<HTMLButtonElement>(".settings__customagent[data-key=c1] button")!.click();
     await flush();
     await flush();
     expect([...document.querySelectorAll(".settings__customagent")].map((r) => r.getAttribute("data-key"))).toEqual(["c2"]);
+    // Repainted in place: the other row's button and the brain's select are the same nodes.
+    expect(document.querySelector(".settings__customagent[data-key=c2] button")).toBe(kept);
+    expect(brain()).toBe(select);
     expect([...brain().options].map((o) => o.value)).toEqual(["claude-code", "codex", "custom:c2", "new-custom"]);
   });
 });

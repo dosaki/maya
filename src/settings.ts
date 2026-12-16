@@ -1246,29 +1246,22 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
   content.append(...Object.values(sections));
   show(model.settingsGroup ?? "general");
   const { general, keyboard, sessions, git, reviews, workItems, notifications, voice, network, devices, debug, releaseNotes } = sections;
-  const agents = model.agents.length > 0 ? model.agents : [CLAUDE_AGENT];
-  const customAgents = model.customAgents ?? [];
-  const brainCustom = model.agentCustom ? customAgents.find((c) => c.id === model.agentCustom) : undefined;
-  const brainKind = brainCustom?.kind ?? model.agent;
-  // An agent that is chosen but not listed (uninstalled, or the listing has
-  // not landed yet) stays selected, with only its Default model, rather than
-  // the select silently showing another agent. A custom agent's models are
-  // its kind's.
-  const chosenAgent: AgentInfo = agents.find((a) => a.harness === brainKind) ?? (brainKind ? { harness: brainKind, models: [], efforts: [], modes: [] } : agents[0]);
-  const agentChoices = agentOptions(agents, customAgents, true);
-  if (!brainCustom && !agents.includes(chosenAgent)) {
-    agentChoices.splice(agents.length, 0, { value: chosenAgent.harness, label: harnessLabel(chosenAgent.harness) + (model.agents.length > 0 ? " (not installed)" : "") });
-  }
-  const shownAgent = agentValue(chosenAgent.harness, brainCustom?.id);
+  const { chosenAgent, agentChoices, shownAgent } = brainPicker(model);
   const agentSel = document.createElement("select");
   agentSel.name = "agent";
   fillAgentSelect(agentSel, agentChoices, shownAgent);
-  const pickedAgent = () => parseAgentValue(agentSel.options[agentSel.selectedIndex]?.value ?? shownAgent, customAgents);
+  // Read from the model when used, not from this render: a `morph` repaint
+  // keeps these selects, and their listeners, when the custom agents change.
+  const pickedAgent = () => {
+    const now = brainPicker(model);
+    return parseAgentValue(agentSel.options[agentSel.selectedIndex]?.value ?? now.shownAgent, now.customAgents);
+  };
   agentSel.addEventListener("change", () => {
     const choice = pickedAgent();
     if (choice === "new") {
       // The brain stays what it was until a saved agent replaces it.
-      fillAgentSelect(agentSel, agentChoices, shownAgent);
+      const now = brainPicker(model);
+      fillAgentSelect(agentSel, now.agentChoices, now.shownAgent);
       void h.onNewCustomAgent?.(true);
       return;
     }
@@ -2416,6 +2409,26 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
 }
 
 /**
+ * The brain's Agent select: the installed agents, this machine's custom
+ * agents, then Custom…. An agent that is chosen but not listed (uninstalled,
+ * or the listing has not landed yet) stays selected, with only its Default
+ * model, rather than the select silently showing another agent. A custom
+ * agent's models are its kind's.
+ */
+function brainPicker(model: Pick<SettingsModel, "agents" | "agent" | "agentCustom" | "customAgents">) {
+  const agents = model.agents.length > 0 ? model.agents : [CLAUDE_AGENT];
+  const customAgents = model.customAgents ?? [];
+  const brainCustom = model.agentCustom ? customAgents.find((c) => c.id === model.agentCustom) : undefined;
+  const brainKind = brainCustom?.kind ?? model.agent;
+  const chosenAgent: AgentInfo = agents.find((a) => a.harness === brainKind) ?? (brainKind ? { harness: brainKind, models: [], efforts: [], modes: [] } : agents[0]);
+  const agentChoices = agentOptions(agents, customAgents, true);
+  if (!brainCustom && !agents.includes(chosenAgent)) {
+    agentChoices.splice(agents.length, 0, { value: chosenAgent.harness, label: harnessLabel(chosenAgent.harness) + (model.agents.length > 0 ? " (not installed)" : "") });
+  }
+  return { customAgents, chosenAgent, agentChoices, shownAgent: agentValue(chosenAgent.harness, brainCustom?.id) };
+}
+
+/**
  * This machine's custom agents, one row each with its Delete. Rows are keyed
  * by id, so a `morph` repaint (a refused Delete) keeps the row and the button
  * under the pointer.
@@ -2727,6 +2740,30 @@ export async function initSettings(): Promise<void> {
     if (focused) restoreFocus(panel, focused);
   };
 
+  /**
+   * The custom agents changed: their list and the brain's selects follow in
+   * place, so the row under the pointer keeps its hover (WebKit drops it on a
+   * replaced node). Anything not on screen falls back to a full paint.
+   */
+  const repaintCustomAgents = () => {
+    const fresh = renderSettings(model, handlers);
+    const parts = [".settings__customagents", ".settings__section--general select[name=agent]", ".settings__section--general select[name=agentModel]"];
+    const pairs = parts.map((q) => [panel.querySelector<HTMLElement>(q), fresh.querySelector<HTMLElement>(q)] as const);
+    if (pairs.some(([live, next]) => !live || !next)) {
+      paint();
+      return;
+    }
+    for (const [live, next] of pairs) {
+      morph(live!, next!);
+      // A select's choice and state are properties `morph` does not carry.
+      if (live instanceof HTMLSelectElement && next instanceof HTMLSelectElement) {
+        live.selectedIndex = next.selectedIndex;
+        live.disabled = next.disabled;
+      }
+    }
+    pending.apply(panel);
+  };
+
   const run = async (action: () => Promise<void>) => {
     model.error = null;
     try {
@@ -2845,10 +2882,15 @@ export async function initSettings(): Promise<void> {
       // Awaited to the end: the form owns Escape until it closes.
       const saved = await openCustomAgentForm();
       if (!saved) return;
-      await run(async () => {
+      model.error = null;
+      try {
         if (asBrain) await saveBrain(saved.agent.kind, saved.agent.id, "");
         else applyConfig(await invoke<ConfigJson>("get_config"));
-      });
+        repaintCustomAgents();
+      } catch (e) {
+        model.error = String(e);
+        paint();
+      }
     },
     onDeleteCustomAgent: async (id) => {
       const { [id]: _was, ...errors } = model.customAgentErrors ?? {};
@@ -2856,14 +2898,10 @@ export async function initSettings(): Promise<void> {
         await invoke("delete_custom_agent", { id });
         model.customAgentErrors = errors;
         applyConfig(await invoke<ConfigJson>("get_config"));
-        paint();
       } catch (e) {
         model.customAgentErrors = { ...errors, [id]: e instanceof Error ? e.message : String(e) };
-        // In place: the row and its button stay under the pointer.
-        const list = panel.querySelector<HTMLElement>(".settings__customagents");
-        if (list) morph(list, customAgentList(model, handlers));
-        else paint();
       }
+      repaintCustomAgents();
     },
     onReviewPrompt: (text) => void run(() => saveConfig({ reviewPrompt: text })),
     // My Work's Start reads the prompt main.ts keeps: tell it, as Debug mode does.

@@ -4,7 +4,7 @@ import { pending } from "./pending";
 import { openStarted } from "./nativeopen";
 import { composerKey, sendShortcut } from "./keys";
 import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, type MachineInfo } from "./machines";
-import { brainAgent, defaultAgent } from "./brain";
+import { brainChoice, defaultAgent } from "./brain";
 import { renderTerminalPick } from "./terminalpick";
 import { agentOptions, agentValue, fillAgentSelect, parseAgentValue } from "./agent-picker";
 import { openCustomAgentForm } from "./custom-agent-form";
@@ -683,6 +683,9 @@ function repaint(): void {
   // A repaint replaces every field; the one being used must keep the focus
   // (and the caret), or a late reply sends the next keystrokes to the Prompt.
   const active = document.activeElement;
+  // A field in the Custom agent form over this one keeps the focus. (The
+  // button that opened this form, also outside it, does not: the Prompt takes it.)
+  const outside = active instanceof HTMLElement && !host.contains(active) && active.closest(".customagent") !== null;
   const focused = active instanceof HTMLElement && host.contains(active) ? active.getAttribute("name") : null;
   const caret = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : null;
   host.replaceChildren(
@@ -725,6 +728,7 @@ function repaint(): void {
     }),
   );
   pending.apply(host);
+  if (outside) return;
   const again = focused ? host.querySelector<HTMLElement>(`[name="${focused}"]`) : null;
   if (!again) {
     host.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")?.focus();
@@ -797,11 +801,14 @@ async function loadAgents(machine: string, pick?: { agent: Harness; custom: stri
   me.model.customAgents = reply.custom ?? [];
   // Only this machine makes one, and only once its Maya says it knows them.
   me.model.allowNew = machine === "" && hasLocalMachine() && reply.custom !== undefined;
-  const added = pick && me.model.customAgents.some((c) => c.id === pick.custom) ? pick : null;
-  const wanted = added ? added.agent : defaultAgent(me.model.agents, await brainAgent());
+  const listed = (p: { custom?: string } | null | undefined) => !!p?.custom && me.model.customAgents!.some((c) => c.id === p.custom);
+  // A custom brain is this machine's own: another machine's ids name its own agents.
+  const brain = pick ? null : await brainChoice();
+  const custom = pick && listed(pick) ? pick : machine === "" && brain && listed(brain) ? brain : null;
+  const wanted = custom ? custom.agent : defaultAgent(me.model.agents, brain?.agent ?? "claude-code");
   if (current !== me || me.model.machine !== machine) return;
   me.model.agent = wanted;
-  me.model.custom = added ? added.custom : undefined;
+  me.model.custom = custom?.custom;
   me.model.options = optionsFor(wanted);
   me.model.agentsLoaded = true;
   repaint();
