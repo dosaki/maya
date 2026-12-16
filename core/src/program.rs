@@ -1,0 +1,186 @@
+//! How an agent is started: its own binary, or a shell command (an alias,
+//! a function or a script) that the user's interactive shell runs.
+
+use crate::custom_agent::CustomAgent;
+use crate::model::Harness;
+use std::path::PathBuf;
+use std::process::{Child, Command};
+
+/// The line a shell program prints before the agent runs, so that what an
+/// interactive shell prints at start-up (a restored-session notice) can be
+/// told from the agent's own output.
+pub const START: &str = "MAYA-AGENT-START";
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Program {
+    Binary(PathBuf),
+    Shell { shell: PathBuf, command: String },
+}
+
+/// The user's shell: `$SHELL` when it is absolute and exists, else the login shell.
+pub fn user_shell() -> PathBuf {
+    let shell = std::env::var("SHELL").ok().filter(|s| std::path::Path::new(s).is_absolute() && std::path::Path::new(s).exists());
+    PathBuf::from(shell.as_deref().unwrap_or(crate::launch::LOGIN_SHELL))
+}
+
+/// The shell a custom agent's command runs in: the user's, or Git Bash on Windows.
+pub fn custom_shell() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    {
+        crate::launch::git_bash().ok_or_else(|| "Custom agents need Git Bash on Windows.".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(user_shell())
+    }
+}
+
+/// How `agent` starts: through `custom`'s command when given, else its own binary.
+pub fn program_for(agent: Harness, custom: Option<&CustomAgent>) -> Result<Program, String> {
+    match custom {
+        Some(c) => Ok(Program::Shell { shell: custom_shell()?, command: c.command.clone() }),
+        None => Ok(Program::Binary(crate::launch::find_binary(agent)?)),
+    }
+}
+
+impl Program {
+    /// The shell script: the command with the agent's arguments after it.
+    fn script(command: &str) -> String {
+        format!("{command} \"$@\"")
+    }
+
+    /// A command that starts the agent; the caller appends the agent's
+    /// arguments. A shell program prints `START` first, and on Unix leads a
+    /// process group of its own so that `kill_tree` ends the agent too.
+    pub fn command(&self) -> Command {
+        match self {
+            Program::Binary(path) => crate::command(path),
+            Program::Shell { shell, command } => {
+                let mut cmd = crate::command(shell);
+                cmd.args(["-ic", &format!("printf '%s\\n' {START}; {}", Self::script(command)), "maya-agent"]);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
+                cmd
+            }
+        }
+    }
+
+    /// The program part of a terminal shell line. No marker is printed there.
+    pub fn shell_line(&self, agent: Harness) -> String {
+        let kiro = agent == Harness::Kiro;
+        match self {
+            Program::Binary(_) => if kiro { "kiro-cli chat" } else { crate::launch::binary_name(agent) }.to_string(),
+            Program::Shell { shell, command } => {
+                use crate::launch::shell_single_quote as q;
+                let line = format!("{} -ic {} maya-agent", q(&shell.to_string_lossy()), q(&Self::script(command)));
+                if kiro { format!("{line} chat") } else { line }
+            }
+        }
+    }
+
+    /// `output` without the shell's start-up text: what follows the first
+    /// `START` line (empty when there is none). A binary prints none.
+    pub fn after_start<'a>(&self, output: &'a str) -> &'a str {
+        match self {
+            Program::Binary(_) => output,
+            Program::Shell { .. } => {
+                let marker = format!("{START}\n");
+                let mut from = 0;
+                while let Some(i) = output[from..].find(&marker) {
+                    let at = from + i;
+                    if at == 0 || output.as_bytes()[at - 1] == b'\n' {
+                        return &output[at + marker.len()..];
+                    }
+                    from = at + 1;
+                }
+                ""
+            }
+        }
+    }
+}
+
+/// Ends the agent and what it started: the whole process group on Unix.
+/// The child must have been made by a `Program::command` (its own group).
+pub fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: signals the child's own process group, which it leads.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    fn home(rc: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join(".bashrc"), rc).unwrap();
+        d
+    }
+
+    fn run(home: &std::path::Path, command: &str, args: &[&str]) -> String {
+        let p = Program::Shell { shell: "/bin/bash".into(), command: command.into() };
+        let out = p.command().args(args).env("HOME", home).stdin(Stdio::null()).stderr(Stdio::null()).output().unwrap();
+        p.after_start(&String::from_utf8_lossy(&out.stdout)).to_string()
+    }
+
+    #[test]
+    fn a_shell_program_runs_an_alias_with_its_args() {
+        let h = home("echo noise; alias agent-x='printf \"%s|\" '\n");
+        assert_eq!(run(h.path(), "agent-x", &["a b", "c"]), "a b|c|");
+    }
+
+    #[test]
+    fn start_up_text_before_the_marker_is_dropped() {
+        let h = home("echo noise\n");
+        let p = Program::Shell { shell: "/bin/bash".into(), command: "printf x".into() };
+        let out = p.command().env("HOME", h.path()).stdin(Stdio::null()).stderr(Stdio::null()).output().unwrap();
+        let all = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(all.contains("noise"), "{all}");
+        assert!(!p.after_start(&all).contains("noise"));
+        assert_eq!(p.after_start(&all), "x");
+    }
+
+    #[test]
+    fn quotes_in_the_command_survive() {
+        let h = home("");
+        assert_eq!(run(h.path(), "printf \"%s;\" 'it'\"'\"'s'", &[]), "it's;");
+    }
+
+    #[test]
+    fn the_terminal_line_for_a_binary_is_unchanged() {
+        let p = Program::Binary("/x/claude".into());
+        assert_eq!(p.shell_line(Harness::ClaudeCode), "claude");
+        assert_eq!(p.shell_line(Harness::Kiro), "kiro-cli chat");
+    }
+
+    #[test]
+    fn the_terminal_line_for_a_shell_runs_it_interactive() {
+        let p = Program::Shell { shell: "/bin/zsh".into(), command: "claude-max".into() };
+        assert_eq!(p.shell_line(Harness::ClaudeCode), "'/bin/zsh' -ic 'claude-max \"$@\"' maya-agent");
+        assert!(p.shell_line(Harness::Kiro).ends_with(" maya-agent chat"));
+    }
+
+    #[test]
+    fn kill_tree_ends_the_agent_too() {
+        let h = home("");
+        let p = Program::Shell { shell: "/bin/bash".into(), command: "sleep 30; :".into() };
+        let mut child = p.command().env("HOME", h.path()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let pgid = i32::try_from(child.id()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(unsafe { libc::kill(-pgid, 0) }, 0, "the group should be alive");
+        kill_tree(&mut child);
+        let start = std::time::Instant::now();
+        while unsafe { libc::kill(-pgid, 0) } == 0 && start.elapsed().as_secs() < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_ne!(unsafe { libc::kill(-pgid, 0) }, 0, "the group survived");
+    }
+}
