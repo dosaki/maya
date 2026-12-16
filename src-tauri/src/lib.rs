@@ -628,9 +628,9 @@ fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<S
     ca::check_command(&shell, &command, ca::SHELL_TIMEOUT)?;
     let claude = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
     let found = if kind == Harness::ClaudeCode { ca::probe_config_dir(&shell, &command, ca::SHELL_TIMEOUT) } else { None };
-    let note = ca::board_note(&command, found.as_deref(), &claude);
-    // A folder that is the Claude dir itself needs no note, and is not kept.
-    let config_dir = if note.is_some() { found } else { None };
+    // The Claude dir itself is not kept: the board reads it anyway.
+    let config_dir = ca::own_config_dir(found, &claude);
+    let note = None;
     let mut saved = None;
     let mut failed = None;
     update_config(&app, |c| match ca::add(c, &command, kind, config_dir, now_ms()) {
@@ -2830,7 +2830,7 @@ mod route_tests {
             machine: Some("laptop".into()),
             machine_address: None, machine_platform: None,
             terminal: None,
-            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None };
+            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: None };
         assert_eq!(pr_link(&card(" https://github.com/o/r/pull/7 ")), Ok("https://github.com/o/r/pull/7".to_string()));
         assert_eq!(pr_link(&card("file:///Applications/Calculator.app")).unwrap_err(), "That pull request's link is not a web address.");
         assert_eq!(pr_link(&card("/Applications/Calculator.app")).unwrap_err(), "That pull request's link is not a web address.");

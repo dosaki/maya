@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::model::Harness;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// How long the user's shell may take to answer a check or a probe.
@@ -165,15 +165,24 @@ pub fn add(config: &mut Config, command: &str, kind: Harness, config_dir: Option
         .ok_or_else(|| "Type the command that starts the agent.".to_string())
 }
 
-/// What to tell the user when a custom agent keeps its sessions in a config
-/// folder other than `claude_dir`, where the board does not look. Paths are
-/// compared by component, so a trailing slash does not matter.
-pub fn board_note(command: &str, config_dir: Option<&str>, claude_dir: &Path) -> Option<String> {
-    let dir = config_dir?;
-    if Path::new(dir).components().eq(claude_dir.components()) {
-        return None;
+/// `found`, the config folder a custom agent's command sets, unless it is
+/// `claude_dir` itself (compared by component, so a trailing slash does not
+/// matter): the board already reads that one.
+pub fn own_config_dir(found: Option<String>, claude_dir: &Path) -> Option<String> {
+    found.filter(|d| !Path::new(d).components().eq(claude_dir.components()))
+}
+
+/// The config folders the board reads besides `claude_dir`: those of the
+/// Claude Code agents, in their order, absolute, each once. Paths are
+/// compared by component.
+pub fn config_dirs(agents: &[CustomAgent], claude_dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in agents.iter().filter(|a| a.kind == Harness::ClaudeCode).filter_map(|a| a.config_dir.as_deref()).map(Path::new) {
+        if dir.is_absolute() && !dir.components().eq(claude_dir.components()) && !out.iter().any(|d| d.components().eq(dir.components())) {
+            out.push(dir.components().collect());
+        }
     }
-    Some(format!("Sessions started with {command} won't show on the board yet."))
+    out
 }
 
 /// Deletes a custom agent, unless Maya's brain runs on it.
@@ -186,19 +195,32 @@ pub fn remove(config: &mut Config, id: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod note_tests {
+mod dir_tests {
     use super::*;
 
+    fn agent(id: &str, kind: Harness, dir: &str) -> CustomAgent {
+        CustomAgent { id: id.into(), command: id.into(), kind, config_dir: Some(dir.into()) }
+    }
+
     #[test]
-    fn the_note_is_given_only_for_another_config_folder() {
-        let claude = Path::new("/home/x/.claude");
-        assert_eq!(board_note("claude-max", None, claude), None);
-        assert_eq!(board_note("claude-max", Some("/home/x/.claude/"), claude), None);
-        assert_eq!(board_note("claude-max", Some("/home/x/.claude"), claude), None);
-        assert_eq!(
-            board_note("claude-max", Some("/home/x/.claude-max"), claude),
-            Some("Sessions started with claude-max won't show on the board yet.".to_string())
-        );
+    fn config_dirs_are_absolute_distinct_and_not_the_claude_dir() {
+        let agents = [
+            agent("claude-max", Harness::ClaudeCode, "/h/.claude-max"),
+            agent("claude-max2", Harness::ClaudeCode, "/h/.claude-max/"),
+            agent("claude-home", Harness::ClaudeCode, "/h/.claude"),
+            agent("claude-rel", Harness::ClaudeCode, "rel/dir"),
+            agent("codex-x", Harness::Codex, "/h/.codex-x"),
+            agent("claude-personal", Harness::ClaudeCode, "/h/.claude-personal"),
+        ];
+        assert_eq!(config_dirs(&agents, Path::new("/h/.claude")), [PathBuf::from("/h/.claude-max"), PathBuf::from("/h/.claude-personal")]);
+    }
+
+    #[test]
+    fn own_config_dir_drops_the_claude_dir_itself() {
+        let claude = Path::new("/h/.claude");
+        assert_eq!(own_config_dir(Some("/h/.claude/".into()), claude), None);
+        assert_eq!(own_config_dir(Some("/h/.claude-max".into()), claude), Some("/h/.claude-max".to_string()));
+        assert_eq!(own_config_dir(None, claude), None);
     }
 }
 

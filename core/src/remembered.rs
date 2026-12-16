@@ -56,6 +56,9 @@ pub struct Remembered {
     /// It ran in a terminal Maya hosted (Native), so it resumes in one.
     #[serde(default, skip_serializing_if = "is_false")]
     pub native: bool,
+    /// The config folder of the custom Claude agent it ran on; `None` for `~/.claude`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
 }
 
 impl Remembered {
@@ -72,11 +75,12 @@ pub struct LiveSession {
     pub dir: String,
     pub name: String,
     pub native: bool,
+    pub config_dir: Option<String>,
 }
 
 impl LiveSession {
     pub fn of(card: &Card) -> LiveSession {
-        LiveSession { agent: card.harness, session_id: card.session_id.clone(), dir: card.cwd.clone(), name: card.name.clone(), native: card.native }
+        LiveSession { agent: card.harness, session_id: card.session_id.clone(), dir: card.cwd.clone(), name: card.name.clone(), native: card.native, config_dir: card.config_dir.clone() }
     }
 }
 
@@ -189,10 +193,11 @@ impl Memory {
             seen.push(key.clone());
             match self.record.sessions.iter_mut().find(|e| e.key() == key) {
                 Some(e) => {
-                    if e.name != s.name || e.dir != s.dir || e.native != s.native || e.gone_at_ms.is_some() || e.offered || e.error.is_some() {
+                    if e.name != s.name || e.dir != s.dir || e.native != s.native || e.config_dir != s.config_dir || e.gone_at_ms.is_some() || e.offered || e.error.is_some() {
                         e.name = s.name.clone();
                         e.dir = s.dir.clone();
                         e.native = s.native;
+                        e.config_dir = s.config_dir.clone();
                         e.gone_at_ms = None;
                         e.offered = false;
                         e.offered_at_ms = None;
@@ -203,7 +208,7 @@ impl Memory {
                     e.last_seen_ms = now_ms;
                 }
                 None => {
-                    self.record.sessions.push(Remembered { agent: s.agent, session_id: s.session_id.clone(), dir: s.dir.clone(), name: s.name.clone(), first_seen_ms: now_ms, last_seen_ms: now_ms, gone_at_ms: None, offered: false, offered_at_ms: None, error: None, native: s.native });
+                    self.record.sessions.push(Remembered { agent: s.agent, session_id: s.session_id.clone(), dir: s.dir.clone(), name: s.name.clone(), first_seen_ms: now_ms, last_seen_ms: now_ms, gone_at_ms: None, offered: false, offered_at_ms: None, error: None, native: s.native, config_dir: s.config_dir.clone() });
                     self.dirty = true;
                 }
             }
@@ -391,11 +396,11 @@ mod tests {
     use crate::model::Harness;
 
     fn live(id: &str) -> LiveSession {
-        LiveSession { agent: Harness::ClaudeCode, session_id: id.into(), dir: format!("/Users/x/dev/{id}"), name: format!("{id}-name"), native: false }
+        LiveSession { agent: Harness::ClaudeCode, session_id: id.into(), dir: format!("/Users/x/dev/{id}"), name: format!("{id}-name"), native: false, config_dir: None }
     }
 
     fn entry(id: &str) -> Remembered {
-        Remembered { agent: Harness::ClaudeCode, session_id: id.into(), dir: format!("/Users/x/dev/{id}"), name: format!("{id}-name"), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false }
+        Remembered { agent: Harness::ClaudeCode, session_id: id.into(), dir: format!("/Users/x/dev/{id}"), name: format!("{id}-name"), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false, config_dir: None }
     }
 
     fn memory() -> (tempfile::TempDir, Memory) {
@@ -445,6 +450,23 @@ mod tests {
         assert!(m.entry(Harness::ClaudeCode, "a").unwrap().native);
         m.observe(&[live("a")], 2_000);
         assert!(!m.entry(Harness::ClaudeCode, "a").unwrap().native);
+    }
+
+    #[test]
+    fn a_remembered_session_keeps_its_config_folder() {
+        let (_t, mut m) = memory();
+        m.classify_at_start(1);
+        m.observe(&[LiveSession { config_dir: Some("/h/.claude-max".into()), ..live("a") }], 1_000);
+        let a = m.entry(Harness::ClaudeCode, "a").unwrap();
+        assert_eq!(a.config_dir.as_deref(), Some("/h/.claude-max"));
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json["configDir"], "/h/.claude-max");
+        let back: Remembered = serde_json::from_value(json).unwrap();
+        assert_eq!(back, a);
+        let plain = serde_json::to_value(entry("b")).unwrap();
+        assert!(plain.get("configDir").is_none(), "left out when None");
+        let old: Remembered = serde_json::from_str(r#"{"agent":"claude-code","sessionId":"c","dir":"/x","name":"c","firstSeenMs":1,"lastSeenMs":2}"#).unwrap();
+        assert_eq!(old.config_dir, None);
     }
 
     #[test]

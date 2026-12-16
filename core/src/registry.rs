@@ -26,6 +26,10 @@ pub struct RegistrySession {
     /// present it is used instead of asking `ps`.
     #[serde(default)]
     pub tty: Option<String>,
+    /// The custom agent's config folder this entry was listed from; `None`
+    /// for `~/.claude`. Not in the file.
+    #[serde(skip)]
+    pub config_dir: Option<String>,
 }
 
 fn default_entrypoint() -> String {
