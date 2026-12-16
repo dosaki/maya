@@ -125,21 +125,26 @@ fn descendants(root: u32) -> Vec<i32> {
     found.into_iter().skip(1).filter_map(|p| i32::try_from(p).ok()).collect()
 }
 
+/// Sends `signal` to the child's process group and every process below it.
+/// The child must have been made by a shell `Program::command`.
+#[cfg(unix)]
+pub fn signal_tree(child: &Child, signal: libc::c_int) {
+    let below = descendants(child.id());
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: signals the child's own process group, which it leads.
+        unsafe { libc::killpg(pid, signal) };
+    }
+    for pid in below {
+        // SAFETY: signals a process that was below the child a moment ago.
+        unsafe { libc::kill(pid, signal) };
+    }
+}
+
 /// Ends the agent and what it started: its process group and every process
 /// below it on Unix. The child must have been made by a `Program::command`.
 pub fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
-    {
-        let below = descendants(child.id());
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // SAFETY: signals the child's own process group, which it leads.
-            unsafe { libc::killpg(pid, libc::SIGKILL) };
-        }
-        for pid in below {
-            // SAFETY: signals a process that was below the child a moment ago.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-        }
-    }
+    signal_tree(child, libc::SIGKILL);
     let _ = child.kill();
     let _ = child.wait();
 }

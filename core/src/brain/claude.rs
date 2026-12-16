@@ -226,7 +226,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn launch() -> Launch {
-        Launch { agent: Harness::ClaudeCode, binary: "claude".into(), model: Some("sonnet".into()), cwd: std::env::temp_dir(), system_prompt: "sys".into(), resume: None, writable: vec![] }
+        Launch { agent: Harness::ClaudeCode, program: crate::program::Program::Binary("claude".into()), model: Some("sonnet".into()), cwd: std::env::temp_dir(), system_prompt: "sys".into(), resume: None, writable: vec![] }
     }
 
     #[test]
@@ -343,7 +343,7 @@ mod tests {
         let bin = dir.join("claude");
         crate::test_script::write(&bin, "#!/bin/sh\nexit 0\n");
         let mut l = launch();
-        l.binary = bin;
+        l.program = crate::program::Program::Binary(bin);
         l.cwd = dir.join("work");
         let (tx, rx) = std::sync::mpsc::channel();
         let d = spawn(&l, tx).unwrap();
@@ -364,7 +364,7 @@ mod tests {
         let bin = dir.join("claude");
         crate::test_script::write(&bin, "#!/bin/sh\nread line\necho 'not json, still output'\ncat >/dev/null\n");
         let mut l = launch();
-        l.binary = bin;
+        l.program = crate::program::Program::Binary(bin);
         l.cwd = dir.join("work");
         let (tx, rx) = std::sync::mpsc::channel();
         let mut d = super::super::driver::spawn(&l, tx).unwrap();
@@ -390,7 +390,7 @@ mod tests {
         let bin = dir.join("claude");
         crate::test_script::write(&bin, "#!/bin/sh\nread line\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fake-1\"}'\necho '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}'\necho '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}'\ncat >/dev/null\n");
         let mut l = launch();
-        l.binary = bin;
+        l.program = crate::program::Program::Binary(bin);
         l.cwd = dir.join("work");
         let (tx, rx) = std::sync::mpsc::channel();
         let mut d = super::super::driver::spawn(&l, tx).unwrap();

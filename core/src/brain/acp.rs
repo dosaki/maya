@@ -491,7 +491,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn launch(agent: Harness) -> Launch {
-        Launch { agent, binary: "x".into(), model: None, cwd: "/tmp/maya-brain".into(), system_prompt: "You are Maya.".into(), resume: None, writable: vec![] }
+        Launch { agent, program: crate::program::Program::Binary("x".into()), model: None, cwd: "/tmp/maya-brain".into(), system_prompt: "You are Maya.".into(), resume: None, writable: vec![] }
     }
 
     fn json_of(line: &str) -> Value {
@@ -919,7 +919,7 @@ mod tests {
         let body = format!("#!/bin/sh\nlog=\"$(dirname \"$0\")/in.log\"\ngot() {{ read -r line; printf '%s\\n' \"$line\" >> \"$log\"; }}\n{script}");
         crate::test_script::write(&bin, &body);
         let mut l = launch(agent);
-        l.binary = bin;
+        l.program = crate::program::Program::Binary(bin);
         l.cwd = dir.join("work");
         (dir, l)
     }

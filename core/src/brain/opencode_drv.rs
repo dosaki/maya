@@ -849,9 +849,13 @@ impl Drop for OpenCodeDriver {
 /// first if it is not running. An Err when it cannot be: the quick
 /// interpreter answers instead.
 pub fn spawn(l: &Launch, events: Sender<Event>) -> Result<OpenCodeDriver, String> {
+    // Normalising never makes OpenCode a custom agent's kind; guarded anyway.
+    let crate::program::Program::Binary(binary) = &l.program else {
+        return Err("OpenCode can't be a custom agent.".to_string());
+    };
     let home = dirs::home_dir().unwrap_or_else(|| "/".into());
     let state_file = crate::store::opencode_state_file(&home);
-    let service = crate::opencode::ensure_service(&state_file, &crate::registry::pid_alive, || crate::opencode::start_service(&l.binary), START_WAIT)?;
+    let service = crate::opencode::ensure_service(&state_file, &crate::registry::pid_alive, || crate::opencode::start_service(binary), START_WAIT)?;
     start(l, service, events, &RETRY_MS)
 }
 
@@ -891,7 +895,7 @@ mod tests {
     const HER: &str = "ses_her";
 
     fn launch() -> Launch {
-        Launch { agent: Harness::OpenCode, binary: "opencode".into(), model: Some("anthropic/claude-sonnet-5".into()), cwd: "/tmp/maya-brain".into(), system_prompt: "You are Maya.".into(), resume: None, writable: vec![] }
+        Launch { agent: Harness::OpenCode, program: crate::program::Program::Binary("opencode".into()), model: Some("anthropic/claude-sonnet-5".into()), cwd: "/tmp/maya-brain".into(), system_prompt: "You are Maya.".into(), resume: None, writable: vec![] }
     }
 
     /// Turns on her open session `ses_her`, fresh.

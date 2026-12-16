@@ -7,6 +7,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 use crate::model::Harness;
+use crate::program::Program;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -28,7 +29,8 @@ pub enum Event {
 #[derive(Clone)]
 pub struct Launch {
     pub agent: Harness,
-    pub binary: PathBuf,
+    /// How her process starts: the agent's binary, or a custom agent's shell command.
+    pub program: Program,
     pub model: Option<String>,
     pub cwd: PathBuf,
     pub system_prompt: String,
@@ -77,7 +79,7 @@ mod tests {
 
     #[test]
     fn an_unknown_agent_has_no_resident_brain() {
-        let l = Launch { agent: Harness::Other, binary: "future-agent".into(), model: None, cwd: std::env::temp_dir(), system_prompt: String::new(), resume: None, writable: vec![] };
+        let l = Launch { agent: Harness::Other, program: Program::Binary("future-agent".into()), model: None, cwd: std::env::temp_dir(), system_prompt: String::new(), resume: None, writable: vec![] };
         let (tx, _rx) = std::sync::mpsc::channel();
         assert_eq!(spawn(&l, tx).err().as_deref(), Some("no resident brain for Unknown agent"));
     }

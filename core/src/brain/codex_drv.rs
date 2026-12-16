@@ -559,7 +559,7 @@ mod tests {
     fn launch() -> Launch {
         Launch {
             agent: Harness::Codex,
-            binary: "codex".into(),
+            program: crate::program::Program::Binary("codex".into()),
             model: None,
             cwd: "/tmp/maya-brain".into(),
             system_prompt: "You are Maya.".into(),
@@ -1016,7 +1016,7 @@ mod tests {
         let body = format!("#!/bin/sh\nhere=\"$(dirname \"$0\")\"\nlog=\"$here/in.log\"\necho \"$@\" > \"$here/args\"\ngot() {{ read -r line; printf '%s\\n' \"$line\" >> \"$log\"; }}\n{script}");
         crate::test_script::write(&bin, &body);
         let mut l = launch();
-        l.binary = bin;
+        l.program = crate::program::Program::Binary(bin);
         l.cwd = dir.join("work");
         (dir, l)
     }
