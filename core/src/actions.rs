@@ -764,13 +764,13 @@ pub fn start_session(l: &Local, dir: Option<String>, prompt: String, options: la
     let picked = match dir {
         Some(_) => None,
         None => {
-            let (brain, model) = {
+            let (brain, model, program) = {
                 let store = l.store.lock().unwrap();
-                (store.config.brain(), store.config.brain_model().map(String::from))
+                (store.config.brain(), store.config.brain_model().map(String::from), store.config.brain_program())
             };
-            let binary = launch::find_binary(brain)?;
+            let program = program?;
             // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
-            launch::classify(brain, &binary, model.as_deref(), &root, &prompt, &dirs, &maya_dir, launch::CLASSIFIER_TIMEOUT)
+            launch::classify(brain, &program, model.as_deref(), &root, &prompt, &dirs, &maya_dir, launch::CLASSIFIER_TIMEOUT)
         }
     };
     let (mut target, how) = launch::resolve_target(&root, &dirs, dir.as_deref(), picked.as_deref())?;

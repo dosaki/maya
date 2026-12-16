@@ -102,13 +102,43 @@ impl Program {
     }
 }
 
-/// Ends the agent and what it started: the whole process group on Unix.
-/// The child must have been made by a `Program::command` (its own group).
+/// Every process below `root`, from one `ps` listing. An interactive shell
+/// gives the agent a process group of its own, so the group kill alone misses it.
+#[cfg(unix)]
+fn descendants(root: u32) -> Vec<i32> {
+    let Ok(out) = crate::command("ps").args(["-A", "-o", "pid=,ppid="]).output() else { return vec![] };
+    let rows: Vec<(u32, u32)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect();
+    let mut found = vec![root];
+    let mut i = 0;
+    while i < found.len() {
+        let parent = found[i];
+        let kids: Vec<u32> = rows.iter().filter(|r| r.1 == parent && !found.contains(&r.0)).map(|r| r.0).collect();
+        found.extend(kids);
+        i += 1;
+    }
+    found.into_iter().skip(1).filter_map(|p| i32::try_from(p).ok()).collect()
+}
+
+/// Ends the agent and what it started: its process group and every process
+/// below it on Unix. The child must have been made by a `Program::command`.
 pub fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: signals the child's own process group, which it leads.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    {
+        let below = descendants(child.id());
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // SAFETY: signals the child's own process group, which it leads.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+        for pid in below {
+            // SAFETY: signals a process that was below the child a moment ago.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
     }
     let _ = child.kill();
     let _ = child.wait();

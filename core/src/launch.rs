@@ -645,16 +645,17 @@ pub fn agent_binary(name: &str) -> Option<PathBuf> {
 
 /// Runs the headless folder picker on `agent`; None on NONE, no match,
 /// timeout or any error.
-pub fn classify(agent: Harness, binary: &Path, model: Option<&str>, root: &Path, user_prompt: &str, dirs: &[String], cwd: &Path, timeout: Duration) -> Option<String> {
+pub fn classify(agent: Harness, program: &crate::program::Program, model: Option<&str>, root: &Path, user_prompt: &str, dirs: &[String], cwd: &Path, timeout: Duration) -> Option<String> {
     let _ = root; // the folders are in the prompt; the run itself happens in `cwd` (Maya's data folder)
-    let text = oneshot_text(agent, binary, model, &classifier_prompt(user_prompt, dirs), cwd, timeout)?;
+    let text = oneshot_text(agent, program, model, &classifier_prompt(user_prompt, dirs), cwd, timeout)?;
     pick_dir(&text, dirs)
 }
 
 /// One non-interactive turn of `agent` on `prompt`, run in `cwd`: its reply
 /// text; None on a failed start, a timeout, a failing exit or an unreadable reply.
-pub fn oneshot_text(agent: Harness, binary: &Path, model: Option<&str>, prompt: &str, cwd: &Path, timeout: Duration) -> Option<String> {
-    let mut child = crate::command(binary)
+pub fn oneshot_text(agent: Harness, program: &crate::program::Program, model: Option<&str>, prompt: &str, cwd: &Path, timeout: Duration) -> Option<String> {
+    let mut child = program
+        .command()
         .args(oneshot_args(agent, model, None, prompt))
         .current_dir(cwd)
         .env_clear()
@@ -670,8 +671,7 @@ pub fn oneshot_text(agent: Harness, binary: &Path, model: Option<&str>, prompt: 
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::program::kill_tree(&mut child);
                 return None;
             }
         }
@@ -680,7 +680,7 @@ pub fn oneshot_text(agent: Harness, binary: &Path, model: Option<&str>, prompt: 
     if !out.status.success() {
         return None;
     }
-    final_text(agent, &String::from_utf8_lossy(&out.stdout)).ok()
+    final_text(agent, program.after_start(&String::from_utf8_lossy(&out.stdout))).ok()
 }
 
 /// Prompt files older than this are removed whenever a new one is written.
@@ -1201,12 +1201,12 @@ mod tests {
     fn classify_uses_the_reply_and_ignores_none() {
         let t = tempfile::tempdir().unwrap();
         let bin = fake_binary(t.path(), r#"echo '{"type":"result","result":"b"}'"#);
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("b"));
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("b"));
         let bin = fake_binary(t.path(), r#"echo '{"type":"result","result":"NONE"}'"#);
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)), None);
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)), None);
         // Another agent's envelope is read the same way.
         let bin = fake_binary(t.path(), r#"echo '{"text":"sonarqube","stopReason":"end_turn"}'"#);
-        assert_eq!(classify(Harness::Grok, &bin, Some("grok-4.7"), t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("sonarqube"));
+        assert_eq!(classify(Harness::Grok, &crate::program::Program::Binary(bin.clone()), Some("grok-4.7"), t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("sonarqube"));
     }
 
     #[cfg(unix)]
@@ -1218,7 +1218,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let bin = fake_binary(t.path(), r#"echo "{\"type\":\"result\",\"result\":\"$(basename "$(pwd)")\"}""#);
         let dirs = vec!["maya-data".to_string(), "other".to_string()];
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs, &data, Duration::from_secs(5)).as_deref(), Some("maya-data"));
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs, &data, Duration::from_secs(5)).as_deref(), Some("maya-data"));
     }
 
     #[cfg(unix)]
@@ -1227,8 +1227,53 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let bin = fake_binary(t.path(), "sleep 5; echo b");
         let start = Instant::now();
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(1)), None);
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(1)), None);
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    /// A shell whose start-up prints `noise`, as an interactive shell's rc file may; no env change, so tests can run in parallel.
+    #[cfg(unix)]
+    fn with_noisy_home<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(h.path().join("rc"), "echo noise\n").unwrap();
+        f(h.path())
+    }
+
+    #[cfg(unix)]
+    fn shell_program(script: &Path) -> crate::program::Program {
+        let dir = script.parent().unwrap();
+        let shell = dir.join("noisy-shell");
+        crate::test_script::write(&shell, &format!("#!/bin/sh\nexec /bin/bash --rcfile '{}' \"$@\"\n", dir.join("rc").display()));
+        crate::program::Program::Shell { shell, command: script.to_string_lossy().into_owned() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oneshot_text_reads_a_shell_programs_reply_after_the_marker() {
+        with_noisy_home(|home| {
+            let bin = fake_binary(home, r#"echo '{"type":"result","result":"hello"}'"#);
+            let got = oneshot_text(Harness::ClaudeCode, &shell_program(&bin), None, "p", home, Duration::from_secs(10));
+            assert_eq!(got.as_deref(), Some("hello"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oneshot_text_times_out_a_shell_program_and_its_agent() {
+        with_noisy_home(|home| {
+            let pidfile = home.join("pid");
+            let bin = fake_binary(home, &format!("echo $$ > '{}'\nsleep 30", pidfile.display()));
+            let start = Instant::now();
+            assert_eq!(oneshot_text(Harness::ClaudeCode, &shell_program(&bin), None, "p", home, Duration::from_secs(4)), None);
+            assert!(start.elapsed() < Duration::from_secs(8), "ended at the timeout, not at the agent's 30 s");
+            let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+            let gone = (0..20).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: signal 0 only checks that the process exists.
+                unsafe { libc::kill(pid, 0) != 0 }
+            });
+            assert!(gone, "the agent outlived the timeout");
+        });
     }
 
     #[test]

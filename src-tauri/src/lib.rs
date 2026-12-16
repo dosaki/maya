@@ -333,10 +333,10 @@ impl Notify for TauriNetNotify {
 
     fn main_caps(&self) -> Vec<String> {
         // Voice needs Maya's agent on this machine to interpret.
-        let brain = self.app.state::<AppState>().store.lock().unwrap().config.brain();
+        let voice = self.app.state::<AppState>().store.lock().unwrap().config.brain_program().is_ok();
         // A main always runs a brain, so it always has Chat to give.
         let mut caps = vec![net::protocol::CAP_CHAT.to_string()];
-        if launch::find_binary(brain).is_ok() {
+        if voice {
             caps.push(net::protocol::CAP_VOICE.to_string());
         }
         caps.push(net::protocol::CAP_PICK_TERMINAL.to_string());
@@ -1805,16 +1805,16 @@ fn judged(judge: impl FnOnce() -> Result<maya_core::asks::Verdict, maya_core::in
 /// Judges the finished messages the store queued, outside the store lock,
 /// and repaints once their verdicts are in.
 pub(crate) fn poll_asks(app: &AppHandle) {
-    let (due, brain, model, cwd) = {
+    let (due, brain, model, program, cwd) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        (store.take_due_asks(), store.config.brain(), judge_model(&store.config), store.claude_dir().join("maya"))
+        (store.take_due_asks(), store.config.brain(), judge_model(&store.config), store.config.brain_program(), store.claude_dir().join("maya"))
     };
     if due.is_empty() {
         return;
     }
     let _ = std::fs::create_dir_all(&cwd);
-    let binary = launch::find_binary(brain).inspect_err(|e| log::line("asks", format!("cannot judge finished messages: {e}")));
+    let binary = program.inspect_err(|e| log::line("asks", format!("cannot judge finished messages: {e}")));
     let answers: Vec<_> = due
         .into_iter()
         .map(|(key, text)| {

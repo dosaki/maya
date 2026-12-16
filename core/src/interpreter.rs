@@ -589,13 +589,11 @@ pub fn output_within(program: &str, mut cmd: Command, timeout: Duration) -> Resu
             Ok(Some(_)) => break,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::program::kill_tree(&mut child);
                 return Err(RunError::TimedOut);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::program::kill_tree(&mut child);
                 return Err(RunError::Failed(e.to_string()));
             }
         }
@@ -603,19 +601,19 @@ pub fn output_within(program: &str, mut cmd: Command, timeout: Duration) -> Resu
     reader.join().map_err(|_| RunError::Failed(format!("could not read {program}'s output")))
 }
 
-/// Runs the interpreter on `agent` at `binary`. `cwd` is a neutral directory
+/// Runs the interpreter on `agent`, started as `program`. `cwd` is a neutral directory
 /// (Maya's data dir), so no project's instructions or settings load.
-pub fn run(agent: crate::model::Harness, binary: &Path, model: Option<&str>, command: &str, cards: &[Card], prs: &[ReviewPr], now_ms: u64, history: &[(String, String)], cwd: &Path, timeout: Duration) -> Result<Reply, RunError> {
+pub fn run(agent: crate::model::Harness, program: &crate::program::Program, model: Option<&str>, command: &str, cards: &[Card], prs: &[ReviewPr], now_ms: u64, history: &[(String, String)], cwd: &Path, timeout: Duration) -> Result<Reply, RunError> {
     std::fs::create_dir_all(cwd).map_err(|e| RunError::Failed(format!("could not create {}: {e}", cwd.display())))?;
     let summary = board_summary(cards, now_ms);
     let pr_lines = pr_summary(prs);
     let prompt = user_prompt(command, &summary, &pr_lines, history);
-    let program = crate::launch::binary_name(agent);
-    crate::log::line("interpreter", format!("asking {program} {}: {command}\nboard:\n{summary}\npull requests:\n{}\nrecent exchanges: {}", model.unwrap_or("(default model)"), if pr_lines.is_empty() { "none" } else { pr_lines.as_str() }, history.len()));
-    let mut cmd = crate::command(binary);
+    let name = crate::launch::binary_name(agent);
+    crate::log::line("interpreter", format!("asking {name} {}: {command}\nboard:\n{summary}\npull requests:\n{}\nrecent exchanges: {}", model.unwrap_or("(default model)"), if pr_lines.is_empty() { "none" } else { pr_lines.as_str() }, history.len()));
+    let mut cmd = program.command();
     cmd.args(crate::launch::oneshot_args(agent, model, Some(&system_prompt()), &prompt)).current_dir(cwd).env_clear().envs(crate::launch::clean_env(std::env::vars()));
     let started = std::time::Instant::now();
-    let out = output_within(program, cmd, timeout).inspect_err(|e| crate::log::line("interpreter", format!("failed after {:.1}s: {e}", started.elapsed().as_secs_f32())))?;
+    let out = output_within(name, cmd, timeout).map(|o| program.after_start(&o).to_string()).inspect_err(|e| crate::log::line("interpreter", format!("failed after {:.1}s: {e}", started.elapsed().as_secs_f32())))?;
     let ms = started.elapsed().as_millis();
     let reply = parse_reply(agent, &out).map_err(RunError::Failed);
     match &reply {

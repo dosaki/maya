@@ -14,10 +14,10 @@ use tauri::{AppHandle, Manager};
 /// goes to Chat.
 pub(crate) fn answer(app: &AppHandle, question: &str) -> Result<Option<Value>, String> {
     let state = app.state::<AppState>();
-    let (role, claude_dir, brain, model) = {
+    let (role, claude_dir, brain, model, program) = {
         let store = state.store.lock().unwrap();
         let c = &store.config;
-        let settings = (c.network.role, store.claude_dir().to_path_buf(), c.brain(), c.brain_model().map(String::from));
+        let settings = (c.network.role, store.claude_dir().to_path_buf(), c.brain(), c.brain_model().map(String::from), c.brain_program());
         settings
     };
     if role == NetworkRole::Main {
@@ -25,15 +25,14 @@ pub(crate) fn answer(app: &AppHandle, question: &str) -> Result<Option<Value>, S
     }
     let dir = brain_dir(&claude_dir);
     let notes = gather(&dir, &memory_dir(&claude_dir, &dir), notes_cap());
-    let binary = launch::find_binary(brain);
-    if binary.is_err() && !notes.trim().is_empty() {
+    if program.is_err() && !notes.trim().is_empty() {
         log::line("brain", format!("asked \"{}\": failed, its agent is not installed", cut(question, 80)));
         return Err("Its brain's agent is not installed.".into());
     }
     let question = cut(question, QUESTION_CHARS);
     let result = answer_with(&notes, &question, |p| {
-        let binary = binary.as_ref().ok()?;
-        launch::oneshot_text(brain, binary, model.as_deref(), p, &claude_dir.join("maya"), ANSWER_TIMEOUT)
+        let program = program.as_ref().ok()?;
+        launch::oneshot_text(brain, program, model.as_deref(), p, &claude_dir.join("maya"), ANSWER_TIMEOUT)
     });
     let outcome = match &result {
         Ok(Some(_)) => "answered",

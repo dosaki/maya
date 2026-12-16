@@ -872,6 +872,12 @@ impl Config {
         self.agent_custom.as_deref().and_then(|id| self.custom_agent(id)).filter(|a| a.kind == self.brain())
     }
 
+    /// How Maya's own one-off runs start the brain: its custom agent's
+    /// command, else the brain's binary.
+    pub fn brain_program(&self) -> Result<crate::program::Program, String> {
+        crate::program::program_for(self.brain(), self.brain_custom())
+    }
+
     pub fn custom_agent(&self, id: &str) -> Option<&CustomAgent> {
         self.custom_agents.iter().find(|a| a.id == id)
     }
