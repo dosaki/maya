@@ -208,17 +208,17 @@ pub fn list_agents(hub: H, machine: Option<String>) -> AgentsReply {
 }
 
 #[tauri::command(async)]
-pub fn list_resumable_sessions(hub: H, dir: String, machine: Option<String>, agent: Option<Harness>) -> Result<Vec<ResumableSession>, String> {
+pub fn list_resumable_sessions(hub: H, dir: String, machine: Option<String>, agent: Option<Harness>, custom: Option<String>) -> Result<Vec<ResumableSession>, String> {
     let machine = machine_arg(machine)?;
     let agent = agent.unwrap_or_default();
-    data(hub.send_to(&machine, CommandKind::ListResumable { dir, agent, custom: None })?)
+    data(hub.send_to(&machine, CommandKind::ListResumable { dir, agent, custom })?)
 }
 
 #[tauri::command(async)]
-pub fn resume_session(hub: H, dir: String, session_id: String, machine: Option<String>, agent: Option<Harness>, terminal: Option<NewSessionTerminal>) -> Result<(), String> {
+pub fn resume_session(hub: H, dir: String, session_id: String, machine: Option<String>, agent: Option<Harness>, terminal: Option<NewSessionTerminal>, custom: Option<String>) -> Result<(), String> {
     let machine = machine_arg(machine)?;
     let agent = agent.unwrap_or_default();
-    hub.send_to(&machine, CommandKind::Resume { dir, session: session_id, agent, terminal, custom: None }).map(|_| ())
+    hub.send_to(&machine, CommandKind::Resume { dir, session: session_id, agent, terminal, custom }).map(|_| ())
 }
 
 #[tauri::command(async)]
