@@ -49,6 +49,11 @@ pub const CAP_WORK: &str = "work";
 /// agents (`LaunchOptions::custom`), which its board lists. From a main in
 /// `welcome.caps`: it starts one on itself or relays one to a machine that can.
 pub const CAP_CUSTOM_AGENTS: &str = "custom-agents";
+/// From an assistant in `hello`: it resumes and lists sessions with one of its
+/// custom agents (`custom` in Resume and ListResumable). Without it, it would
+/// read `~/.claude` and ignore the custom agent. From a main in `welcome.caps`:
+/// it resumes with one on itself or relays one to a machine that can.
+pub const CAP_CUSTOM_RESUME: &str = "custom-resume";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -277,8 +282,18 @@ pub enum CommandKind {
         /// Where to open it; None uses the Settings choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<crate::config::NewSessionTerminal>,
+        /// The custom agent (its id) to resume with; None is the built-in agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom: Option<String>,
     },
-    ListResumable { dir: String, #[serde(default)] agent: crate::model::Harness },
+    ListResumable {
+        dir: String,
+        #[serde(default)]
+        agent: crate::model::Harness,
+        /// The custom agent (its id) whose sessions to list; None is the built-in agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom: Option<String>,
+    },
     History { session: String },
     /// The slash commands the session's agent offers there: the machine-wide
     /// ones plus its project's.
@@ -485,16 +500,38 @@ mod tests {
     #[test]
     fn resume_without_an_agent_means_claude_code() {
         let k: CommandKind = serde_json::from_str(r#"{"kind":"resume","dir":"maya","session":"abc"}"#).unwrap();
-        assert_eq!(k, CommandKind::Resume { dir: "maya".into(), session: "abc".into(), agent: crate::model::Harness::ClaudeCode, terminal: None });
+        assert_eq!(k, CommandKind::Resume { dir: "maya".into(), session: "abc".into(), agent: crate::model::Harness::ClaudeCode, terminal: None, custom: None });
         let k: CommandKind = serde_json::from_str(r#"{"kind":"list_resumable","dir":"maya","agent":"grok"}"#).unwrap();
-        assert_eq!(k, CommandKind::ListResumable { dir: "maya".into(), agent: crate::model::Harness::Grok });
+        assert_eq!(k, CommandKind::ListResumable { dir: "maya".into(), agent: crate::model::Harness::Grok, custom: None });
+    }
+
+    #[test]
+    fn a_resume_with_a_custom_agent_round_trips() {
+        let old: CommandKind = serde_json::from_str(r#"{"kind":"resume","dir":"d","session":"s"}"#).unwrap();
+        assert!(matches!(old, CommandKind::Resume { custom: None, .. }));
+        let new = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: None, custom: Some("agent-1".into()) };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""custom":"agent-1""#), "{text}");
+        assert_eq!(serde_json::from_str::<CommandKind>(&text).unwrap(), new);
+        let none = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: None, custom: None };
+        assert!(!serde_json::to_string(&none).unwrap().contains("custom"));
+
+        let old: CommandKind = serde_json::from_str(r#"{"kind":"list_resumable","dir":"d"}"#).unwrap();
+        assert!(matches!(old, CommandKind::ListResumable { custom: None, .. }));
+        let new = CommandKind::ListResumable { dir: "d".into(), agent: Default::default(), custom: Some("agent-1".into()) };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""custom":"agent-1""#), "{text}");
+        assert_eq!(serde_json::from_str::<CommandKind>(&text).unwrap(), new);
+        let none = CommandKind::ListResumable { dir: "d".into(), agent: Default::default(), custom: None };
+        assert!(!serde_json::to_string(&none).unwrap().contains("custom"));
+        assert_eq!(CAP_CUSTOM_RESUME, "custom-resume");
     }
 
     #[test]
     fn a_resume_without_a_terminal_reads_as_before_and_one_with_it_round_trips() {
         let old: CommandKind = serde_json::from_str(r#"{"kind":"resume","dir":"d","session":"s"}"#).unwrap();
         assert!(matches!(old, CommandKind::Resume { terminal: None, .. }));
-        let new = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: Some(crate::config::NewSessionTerminal::Native) };
+        let new = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: Some(crate::config::NewSessionTerminal::Native), custom: None };
         let back: CommandKind = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back, new);
     }

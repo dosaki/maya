@@ -114,7 +114,7 @@ use config::Config;
 use listener::VoiceState;
 use maya_core::agents;
 use maya_core::config::GitProvider;
-use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_start, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
 use model::{Card, Harness};
 use net::merge;
 use net::protocol::CommandKind;
@@ -345,6 +345,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_WORK.to_string());
         // A custom agent's start: on this machine, or relayed to one that can.
         caps.push(net::protocol::CAP_CUSTOM_AGENTS.to_string());
+        // A custom agent's resume: on this machine, or relayed to one that can.
+        caps.push(net::protocol::CAP_CUSTOM_RESUME.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -1970,8 +1972,10 @@ fn list_resumable_sessions(app: AppHandle, state: TauriState<AppState>, dir: Str
     let agent = agent.unwrap_or_default();
     if !is_local(&machine) {
         let machine = machine.unwrap();
-        check_remote_agent(agent, &merge::agents_of(&remote_boards(&state), &machine), &machine)?;
-        return route_data(&app, &machine, CommandKind::ListResumable { dir, agent });
+        let boards = remote_boards(&state);
+        check_remote_agent(agent, &merge::agents_of(&boards, &machine), &machine)?;
+        check_remote_resume(custom.as_deref(), &merge::custom_agents_of(&boards, &machine), merge::custom_resume_of(&boards, &machine), &machine)?;
+        return route_data(&app, &machine, CommandKind::ListResumable { dir, agent, custom });
     }
     actions::list_resumable_sessions(&local(&state), agent, custom.as_deref(), &dir)
 }
@@ -1986,8 +1990,9 @@ fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, sess
         let machine = machine.unwrap();
         let boards = remote_boards(&state);
         check_remote_agent(agent, &merge::agents_of(&boards, &machine), &machine)?;
+        check_remote_resume(custom.as_deref(), &merge::custom_agents_of(&boards, &machine), merge::custom_resume_of(&boards, &machine), &machine)?;
         check_remote_terminal(terminal, &merge::terminal_choices_of(&boards, &machine), merge::is_connected(&boards, &machine), &machine)?;
-        return route_done(&app, &machine, CommandKind::Resume { dir, session: session_id, agent, terminal }).map(|()| None);
+        return route_done(&app, &machine, CommandKind::Resume { dir, session: session_id, agent, terminal, custom }).map(|()| None);
     }
     let (resumed, native_term) = native::route::opening(|| open_with_pick(terminal, || actions::resume_session(&local(&state), agent, custom.as_deref(), &dir, &session_id)));
     resumed.map(|()| native_term)
@@ -2023,7 +2028,7 @@ fn list_agents(state: TauriState<AppState>, machine: Option<String>) -> AgentsRe
     let remote = if local { None } else { merge::agents_of(&boards, name) };
     let terminals = if local { Some(maya_core::terminal_choice::local(saved_new_session_terminal())) } else { merge::terminal_choices_of(&boards, name) };
     let custom = if local { state.store.lock().unwrap().config.custom_agents.clone() } else { merge::custom_agents_of(&boards, name).unwrap_or_default() };
-    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current, custom)
+    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current, custom, local || merge::custom_resume_of(&boards, name))
 }
 
 /// A session just started, and the Native terminal it runs in when it runs
@@ -3008,14 +3013,14 @@ mod route_tests {
 
     #[test]
     fn an_older_remote_offers_claude_and_no_name() {
-        let r = agents_reply(false, None, false, None, || panic!("not local"), vec![]);
+        let r = agents_reply(false, None, false, None, || panic!("not local"), vec![], false);
         assert_eq!(r.agents, vec![maya_core::agents::claude()]);
         assert!(!r.names);
-        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"), vec![]);
+        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"), vec![], false);
         assert_eq!(r.agents.len(), 2);
         assert!(r.names);
-        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()], vec![]).names);
-        assert!(agents_reply(false, None, true, None, || panic!("not local"), vec![]).worktrees);
+        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()], vec![], false).names);
+        assert!(agents_reply(false, None, true, None, || panic!("not local"), vec![], false).worktrees);
     }
 
     #[test]

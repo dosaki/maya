@@ -291,7 +291,7 @@ impl Hub {
                 if i > 0 {
                     std::thread::sleep(Duration::from_millis(remembered::RESUME_GAP_MS));
                 }
-                let kind = CommandKind::Resume { dir: e.dir.clone(), session: e.session_id.clone(), agent: e.agent, terminal: None };
+                let kind = CommandKind::Resume { dir: e.dir.clone(), session: e.session_id.clone(), agent: e.agent, terminal: None, custom: None };
                 out.push(ResumeOutcome::of(Some(machine), e, &self.send_to(machine, kind).map(|_| ())));
             }
         }
@@ -1556,7 +1556,7 @@ mod tests {
     }
 
     fn remembered_row(machine: Option<&str>, waiting: bool, id: &str) -> maya_core::remembered::RememberedRow {
-        maya_core::remembered::RememberedRow { machine: machine.map(String::from), waiting, entry: maya_core::remembered::Remembered { agent: maya_core::model::Harness::ClaudeCode, session_id: id.into(), dir: "/x".into(), name: id.into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false } }
+        maya_core::remembered::RememberedRow { machine: machine.map(String::from), waiting, entry: maya_core::remembered::Remembered { agent: maya_core::model::Harness::ClaudeCode, session_id: id.into(), dir: "/x".into(), name: id.into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false, config_dir: None } }
     }
 
     #[test]
@@ -1973,7 +1973,7 @@ mod tests {
         Card {
             session_id: id.into(), pid: 0, name: "hexgrid".into(), cwd: "/w".into(), state: maya_core::model::State::Working, state_since: 1, snippet: String::new(), awaiting: None, has_inbox: true,
             harness: maya_core::model::Harness::ClaudeCode, pr: None, context: None, machine: Some("laptop".into()), machine_address: None, machine_platform: None, terminal: None, stale: false,
-            model: None, branch: None, brain: false, native: true, shell: false, usage: None, limits: None, status_line: None, live, transcript_size: None,
+            model: None, branch: None, brain: false, native: true, shell: false, usage: None, limits: None, status_line: None, live, transcript_size: None, config_dir: None,
         }
     }
 

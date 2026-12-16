@@ -10,9 +10,9 @@ use crate::listener::{self, Interpreted, VoiceContext};
 use crate::net::client::{pair_with, reconnect, reply_with_attachments, ClientHandle, ClientNotify, Executor, RequestLane, NOT_PAIRED, REMOVED};
 use crate::net::promote;
 use crate::net::merge;
-use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
+use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
-use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
 use crate::net::AssistantLink;
 use crate::config::{self, NetworkRole};
@@ -692,14 +692,14 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         Request::ListAgents => match machine {
             Some(m) => {
                 let boards = crate::remote_boards(&state);
-                to_data(agents_reply(false, merge::agents_of(&boards, m), merge::worktrees_of(&boards, m), merge::terminal_choices_of(&boards, m), Vec::new, merge::custom_agents_of(&boards, m).unwrap_or_default()))
+                to_data(agents_reply(false, merge::agents_of(&boards, m), merge::worktrees_of(&boards, m), merge::terminal_choices_of(&boards, m), Vec::new, merge::custom_agents_of(&boards, m).unwrap_or_default(), merge::custom_resume_of(&boards, m)))
             }
             None => {
                 let (saved, custom) = {
                     let store = state.store.lock().unwrap();
                     (store.config.new_session_terminal, store.config.custom_agents.clone())
                 };
-                to_data(agents_reply(true, None, false, Some(maya_core::terminal_choice::local(saved)), maya_core::agents::current, custom))
+                to_data(agents_reply(true, None, false, Some(maya_core::terminal_choice::local(saved)), maya_core::agents::current, custom, true))
             }
         },
         Request::Command(kind) => match target_of(&kind) {
@@ -722,6 +722,10 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
                         check_remote_start(options, &merge::agents_of(&boards, m), &merge::custom_agents_of(&boards, m), m)?;
                         check_remote_worktree(options, merge::worktrees_of(&boards, m), m)?;
                         check_remote_terminal(options.terminal, &merge::terminal_choices_of(&boards, m), merge::is_connected(&boards, m), m)?;
+                    }
+                    if let CommandKind::Resume { custom, .. } | CommandKind::ListResumable { custom, .. } = &kind {
+                        let boards = crate::remote_boards(&state);
+                        check_remote_resume(custom.as_deref(), &merge::custom_agents_of(&boards, m), merge::custom_resume_of(&boards, m), m)?;
                     }
                     if let CommandKind::Resume { terminal, .. } = &kind {
                         let boards = crate::remote_boards(&state);
@@ -786,8 +790,8 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
             let pick = options.terminal;
             to_data(crate::open_with_pick(pick, || actions::start_session(&l, dir, prompt, options))?)
         }
-        CommandKind::Resume { dir, session, agent, terminal } => done(crate::open_with_pick(terminal, || actions::resume_relayed(&l, agent, None, &dir, &session))),
-        CommandKind::ListResumable { dir, agent } => to_data(actions::list_resumable_sessions(&l, agent, None, &dir)?),
+        CommandKind::Resume { dir, session, agent, terminal, custom } => done(crate::open_with_pick(terminal, || actions::resume_relayed(&l, agent, custom.as_deref(), &dir, &session))),
+        CommandKind::ListResumable { dir, agent, custom } => to_data(actions::list_resumable_sessions(&l, agent, custom.as_deref(), &dir)?),
         CommandKind::History { session } => to_data(actions::remote_history(&l, &session)?),
         CommandKind::ListCommands { session } => to_data(actions::session_commands(&l, &session)?),
         CommandKind::Forget { sessions } => {
@@ -804,7 +808,7 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
 
 /// What an assistant offers the main to ask of it.
 fn caps_list() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into()]
+    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into()]
 }
 
 #[cfg(test)]
@@ -817,6 +821,7 @@ mod tests {
         assert!(caps_list().contains(&CAP_ASK_BRAIN.to_string()));
         assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
         assert!(caps_list().contains(&CAP_CUSTOM_AGENTS.to_string()), "it starts its custom agents");
+        assert!(caps_list().contains(&CAP_CUSTOM_RESUME.to_string()), "it resumes with its custom agents");
     }
 
     use crate::model::{AwaitKind, Awaiting, Choice, Harness, Question, State};
