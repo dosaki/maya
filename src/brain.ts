@@ -4,11 +4,17 @@ import type { Harness } from "./types";
 
 /** The agent that powers Maya, from the config; Claude Code when unset or unreadable. */
 export async function brainAgent(): Promise<Harness> {
+  return (await brainChoice()).agent;
+}
+
+/** Maya's agent with, when it is one, the id of the custom agent (of that kind) on this machine. */
+export async function brainChoice(): Promise<{ agent: Harness; custom?: string }> {
   try {
-    const c = await invoke<{ agent?: Harness | null }>("get_config");
-    return c.agent ?? "claude-code";
+    const c = await invoke<{ agent?: Harness | null; agentCustom?: string | null }>("get_config");
+    const agent = c.agent ?? "claude-code";
+    return c.agentCustom ? { agent, custom: c.agentCustom } : { agent };
   } catch {
-    return "claude-code";
+    return { agent: "claude-code" };
   }
 }
 

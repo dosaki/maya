@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::driver::{Driver, Event, Launch};
+use crate::program::Program;
 
 /// How much of her stderr is kept for the reason her process ended.
 pub const STDERR_TAIL_BYTES: usize = 2_048;
@@ -65,11 +66,16 @@ pub trait Protocol: Send + 'static {
     }
 }
 
-/// The last `STDERR_TAIL_BYTES` of her stderr.
+/// The last `STDERR_TAIL_BYTES` of her stderr. A shell program's tail
+/// leaves out the warnings an interactive shell prints with no terminal.
 #[derive(Clone, Default)]
-struct Tail(Arc<Mutex<Vec<u8>>>);
+struct Tail(Arc<Mutex<Vec<u8>>>, bool);
 
 impl Tail {
+    fn new(shell: bool) -> Self {
+        Tail(Arc::default(), shell)
+    }
+
     fn push(&self, bytes: &[u8]) {
         let mut t = self.0.lock().unwrap();
         t.extend_from_slice(bytes);
@@ -81,7 +87,7 @@ impl Tail {
     fn reason(&self, why: String) -> String {
         let t = self.0.lock().unwrap();
         let text = String::from_utf8_lossy(&t);
-        let said: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let said: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !(self.1 && crate::program::is_shell_noise(l))).collect();
         if said.is_empty() {
             why
         } else {
@@ -175,11 +181,11 @@ pub struct LineDriver<P: Protocol> {
     env: Vec<(String, String)>,
 }
 
-/// Starts `l.binary` with `args` (and `env` on top of the clean
+/// Starts `l.program` with `args` (and `env` on top of the clean
 /// environment) in `l.cwd`, its stdio piped.
 fn start_process(l: &Launch, args: &[String], env: &[(String, String)]) -> Result<Child, String> {
     std::fs::create_dir_all(&l.cwd).map_err(|e| format!("cannot create {}: {e}", l.cwd.display()))?;
-    let mut cmd = crate::command(&l.binary);
+    let mut cmd = l.program.command();
     cmd.args(args)
         .current_dir(&l.cwd)
         .env_clear()
@@ -188,17 +194,27 @@ fn start_process(l: &Launch, args: &[String], env: &[(String, String)]) -> Resul
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd.spawn().map_err(|e| format!("cannot start {}: {e}", l.binary.display()))
+    cmd.spawn().map_err(|e| format!("cannot start {}: {e}", program_name(&l.program)))
+}
+
+/// What a failed start names: the binary's path, or the shell command.
+fn program_name(p: &Program) -> String {
+    match p {
+        Program::Binary(path) => path.display().to_string(),
+        Program::Shell { command, .. } => command.clone(),
+    }
 }
 
 /// Feeds `child`'s stdout to the protocol as process `generation`, stamping
 /// the output clock, and keeps its stderr's tail (returned, for `Shared`).
-/// Its end is `Exited` unless a later process has replaced it. Gives her stdin.
-fn attach<P: Protocol>(shared: &Arc<Mutex<Shared<P>>>, child: &mut Child, generation: u64, stamp: Arc<AtomicU64>, label: &'static str) -> Result<(Option<ChildStdin>, Tail), String> {
+/// A shell `program`'s lines up to its `START` line are the shell's own and
+/// never reach the protocol (they still stamp the clock). Its end is
+/// `Exited` unless a later process has replaced it. Gives her stdin.
+fn attach<P: Protocol>(shared: &Arc<Mutex<Shared<P>>>, child: &mut Child, program: &Program, generation: u64, stamp: Arc<AtomicU64>, label: &'static str) -> Result<(Option<ChildStdin>, Tail), String> {
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take();
-    let tail = Tail::default();
+    let tail = Tail::new(matches!(program, Program::Shell { .. }));
     let (stderr_done, stderr_ended) = std::sync::mpsc::channel::<()>();
     if let Some(mut err) = stderr {
         let tail = tail.clone();
@@ -214,6 +230,7 @@ fn attach<P: Protocol>(shared: &Arc<Mutex<Shared<P>>>, child: &mut Child, genera
         });
     }
     let reader_shared = shared.clone();
+    let mut shell_start_up = matches!(program, Program::Shell { .. });
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut buf = Vec::new();
@@ -231,6 +248,10 @@ fn attach<P: Protocol>(shared: &Arc<Mutex<Shared<P>>>, child: &mut Child, genera
             // Any line of hers shows she is alive, whether or not it is an
             // event; a stopped process's late lines do not.
             stamp.store(crate::now_ms(), Ordering::SeqCst);
+            if shell_start_up {
+                shell_start_up = !crate::program::is_start_line(&line);
+                continue;
+            }
             let Some((events, back)) = s.guarded("a line", |p| p.line(&line)) else { return };
             s.write_logged(back);
             s.emit(events);
@@ -258,7 +279,7 @@ pub fn spawn<P: Protocol>(l: &Launch, args: Vec<String>, env: &[(&str, &str)], m
     let last_output = Arc::new(AtomicU64::new(0));
     {
         let mut s = shared.lock().unwrap();
-        let (stdin, tail) = attach(&shared, &mut child, 0, last_output.clone(), label)?;
+        let (stdin, tail) = attach(&shared, &mut child, &l.program, 0, last_output.clone(), label)?;
         (s.stdin, s.stderr) = (stdin, tail);
         s.write_logged(first);
     }
@@ -275,10 +296,15 @@ pub fn spawn<P: Protocol>(l: &Launch, args: Vec<String>, env: &[(&str, &str)], m
     Ok(LineDriver { child: Arc::new(Mutex::new(child)), shared, background, assumed, last_output, launch: l.clone(), env })
 }
 
-/// Asks her process to stop its turn and end: SIGINT on unix; elsewhere,
-/// where there is none to send, it is killed.
+/// Asks her process to stop its turn and end: SIGINT on unix (to the
+/// shell and the agent below it, for a shell program); elsewhere, where
+/// there is none to send, it is killed.
 #[cfg(unix)]
-fn interrupt_process(child: &mut Child) {
+fn interrupt_process(child: &mut Child, program: &Program) {
+    if matches!(program, Program::Shell { .. }) {
+        crate::program::signal_tree(child, libc::SIGINT);
+        return;
+    }
     // SAFETY: kill(2) on the pid of a child not yet waited for.
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGINT);
@@ -286,8 +312,20 @@ fn interrupt_process(child: &mut Child) {
 }
 
 #[cfg(not(unix))]
-fn interrupt_process(child: &mut Child) {
+fn interrupt_process(child: &mut Child, _program: &Program) {
     let _ = child.kill();
+}
+
+/// Kills her process and waits for it: a shell program's whole tree, so
+/// the agent the shell started ends too.
+fn kill_process(child: &mut Child, program: &Program) {
+    match program {
+        Program::Binary(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Program::Shell { .. } => crate::program::kill_tree(child),
+    }
 }
 
 impl<P: Protocol> LineDriver<P> {
@@ -299,7 +337,7 @@ impl<P: Protocol> LineDriver<P> {
     /// `RELAUNCH_GRACE`), starts another with `args` in its place, as
     /// process `generation`. A start that fails ends her session.
     fn relaunch(&self, generation: u64, args: Vec<String>) {
-        interrupt_process(&mut self.child.lock().unwrap());
+        interrupt_process(&mut self.child.lock().unwrap(), &self.launch.program);
         let (child, shared, clock, l, env) = (self.child.clone(), self.shared.clone(), self.last_output.clone(), self.launch.clone(), self.env.clone());
         std::thread::spawn(move || {
             let deadline = Instant::now() + RELAUNCH_GRACE;
@@ -308,8 +346,7 @@ impl<P: Protocol> LineDriver<P> {
                 match c.try_wait() {
                     Ok(None) if Instant::now() < deadline => {}
                     Ok(None) => {
-                        let _ = c.kill();
-                        let _ = c.wait();
+                        kill_process(&mut c, &l.program);
                         break;
                     }
                     _ => break,
@@ -329,7 +366,7 @@ impl<P: Protocol> LineDriver<P> {
                 return;
             }
             let started = start_process(&l, &args, &env).and_then(|mut new| {
-                let attached = attach(&shared, &mut new, generation, clock, label);
+                let attached = attach(&shared, &mut new, &l.program, generation, clock, label);
                 *child.lock().unwrap() = new;
                 attached
             });
@@ -416,9 +453,7 @@ impl<P: Protocol> Driver for LineDriver<P> {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        let mut c = self.child.lock().unwrap();
-        let _ = c.kill();
-        let _ = c.wait();
+        kill_process(&mut self.child.lock().unwrap(), &self.launch.program);
     }
 }
 
@@ -435,6 +470,19 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::model::Harness;
+
+    #[test]
+    fn a_shell_programs_job_control_warnings_are_not_her_last_words() {
+        let noise = b"bash: cannot set terminal process group (-1): Inappropriate ioctl for device\nbash: no job control in this shell\n";
+        let shell = Tail::new(true);
+        shell.push(noise);
+        assert_eq!(shell.reason("ended".into()), "ended", "the shell's own warnings are not a reason");
+        shell.push(b"Error: Not logged in\n");
+        assert_eq!(shell.reason("ended".into()), "ended (stderr: Error: Not logged in)");
+        let binary = Tail::new(false);
+        binary.push(noise);
+        assert!(binary.reason("ended".into()).contains("no job control"), "a binary's stderr is kept as it is");
+    }
 
     #[test]
     fn the_stderr_tail_keeps_the_last_bytes_on_one_line() {
@@ -476,14 +524,151 @@ mod tests {
         }
     }
 
+    /// `Echo`, but a stop starts her process again.
+    #[cfg(unix)]
+    struct Restart;
+
+    #[cfg(unix)]
+    impl Protocol for Restart {
+        fn label(&self) -> &'static str {
+            "Restart"
+        }
+        fn line(&mut self, line: &str) -> (Vec<Event>, Option<String>) {
+            Echo.line(line)
+        }
+        fn send(&mut self, text: &str) -> (Vec<Event>, Option<String>) {
+            Echo.send(text)
+        }
+        fn cancel(&mut self, _now_ms: u64) -> (Vec<Event>, Option<String>) {
+            (vec![], None)
+        }
+        fn background_subagents(&self) -> bool {
+            false
+        }
+        fn relaunch(&mut self) -> Option<Vec<String>> {
+            Some(vec![])
+        }
+    }
+
+    /// Whether `pid` still runs once `within` has passed (or ends sooner).
+    #[cfg(unix)]
+    fn outlives(pid: i32, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        // SAFETY: probes (signal 0) a pid a test's process named.
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        if alive {
+            // SAFETY: as above; the test is failing, so nothing is left running.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        alive
+    }
+
     #[cfg(unix)]
     fn fake(script: &str) -> (std::path::PathBuf, Launch) {
         let dir = std::env::temp_dir().join(format!("maya-fake-stdio-{}", crate::launch::new_session_uuid()));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("agent");
         crate::test_script::write(&bin, &format!("#!/bin/sh\n{script}"));
-        let l = Launch { agent: Harness::Other, binary: bin, model: None, cwd: dir.join("work"), system_prompt: String::new(), resume: None, writable: vec![] };
+        let l = Launch { agent: Harness::Other, program: Program::Binary(bin), model: None, cwd: dir.join("work"), system_prompt: String::new(), resume: None, writable: vec![] };
         (dir, l)
+    }
+
+    /// `fake(script)` run as a shell program through bash, with a home
+    /// whose `.bashrc` is `rc`; the env to pass for that home.
+    #[cfg(unix)]
+    fn fake_shell(script: &str, rc: &str) -> (std::path::PathBuf, Launch, Vec<(String, String)>) {
+        let (dir, mut l) = fake(script);
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".bashrc"), rc).unwrap();
+        let Program::Binary(bin) = &l.program else { unreachable!() };
+        l.program = Program::Shell { shell: "/bin/bash".into(), command: crate::launch::shell_single_quote(&bin.to_string_lossy()) };
+        (dir, l, vec![("HOME".into(), home.to_string_lossy().into_owned())])
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_programs_start_up_text_never_reaches_the_protocol() {
+        let (dir, l, env) = fake_shell("read -r first\necho \"agent $first\"\ncat >/dev/null\n", "echo '{\"type\":\"bogus\"}'\necho 'Restored session: x'\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut d = spawn(&l, vec![], &env, Echo, tx).unwrap();
+        let wait = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Event::TurnEnded { text: "agent hello".into(), context_tokens: None }, "the agent's line is the first the protocol sees");
+        assert!(d.output_clock().unwrap().load(Ordering::SeqCst) > 0);
+        d.shutdown();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Event::Exited("the Echo process ended".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_programs_start_line_is_found_after_unterminated_start_up_text() {
+        // iTerm2's shell integration prints an escape with no newline.
+        let (dir, l, env) = fake_shell("read -r first\necho \"agent $first\"\ncat >/dev/null\n", "printf '\\033]1337;foo\\007'\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut d = spawn(&l, vec![], &env, Echo, tx).unwrap();
+        let wait = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Event::TurnEnded { text: "agent hello".into(), context_tokens: None });
+        d.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_program_that_never_prints_its_start_line_passes_nothing_on() {
+        // The rc ends the shell before the marker, after a line that looks like the agent's.
+        let (dir, l, env) = fake_shell("echo never\n", "echo '{\"type\":\"bogus\"}'\nexit 0\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = spawn(&l, vec![], &env, Echo, tx).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), Event::Exited("the Echo process ended".into()));
+        assert!(d.output_clock().unwrap().load(Ordering::SeqCst) > 0, "its lines still stamp the clock");
+        drop(d);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutting_down_a_shell_brain_ends_its_agent() {
+        // The agent names its pid and ignores the end of her stdin, so only
+        // a kill ends it; an interactive shell may give it a group of its own.
+        let (dir, l, env) = fake_shell("echo $$\nexec sleep 30\n", "");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut d = spawn(&l, vec![], &env, Echo, tx).unwrap();
+        let Event::TurnEnded { text, .. } = rx.recv_timeout(Duration::from_secs(10)).unwrap() else { panic!("no pid") };
+        let agent: i32 = text.parse().unwrap();
+        d.shutdown();
+        assert!(!outlives(agent, Duration::from_secs(3)), "her agent outlived the shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_brain_started_again_after_a_stop_ends_its_old_agent() {
+        // The agent names its pid and ignores SIGINT, so the stop's grace
+        // ends with a kill.
+        let (dir, l, env) = fake_shell("echo $$\ntrap '' INT\nexec sleep 30\n", "echo noise\n");
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut d = spawn(&l, vec![], &env, Restart, tx).unwrap();
+        let pid = |e: Event| match e {
+            Event::TurnEnded { text, .. } => text.parse::<i32>().unwrap(),
+            e => panic!("{e:?}"),
+        };
+        let first = pid(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        d.interrupt().unwrap();
+        assert!(!outlives(first, RELAUNCH_GRACE + Duration::from_secs(3)), "the old agent outlived the stop");
+        let second = pid(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+        assert_ne!(first, second, "a new agent, its shell's start-up text dropped again");
+        d.shutdown();
+        assert!(!outlives(second, Duration::from_secs(3)), "the new agent outlived the shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

@@ -45,6 +45,10 @@ pub const CAP_ASK_BRAIN: &str = "ask-brain";
 /// (`Down::Work`). From a main in `welcome.caps`: it accepts
 /// `Request::Action` and `Request::Deployment`.
 pub const CAP_WORK: &str = "work";
+/// From an assistant in `hello`: it starts a session with one of its custom
+/// agents (`LaunchOptions::custom`), which its board lists. From a main in
+/// `welcome.caps`: it starts one on itself or relays one to a machine that can.
+pub const CAP_CUSTOM_AGENTS: &str = "custom-agents";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -99,6 +103,9 @@ pub enum Up {
         /// What was running on this machine when its Maya last stopped; an older Maya sends none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         remembered: Option<Vec<crate::remembered::Remembered>>,
+        /// The custom agents a new session here can start; an older Maya sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "known_custom_agents")]
+        custom_agents: Option<Vec<crate::custom_agent::CustomAgent>>,
     },
     Result { id: u64, ok: bool, #[serde(default)] error: Option<String>, #[serde(default)] data: Option<Value> },
     /// Act on the pool through the main (a mirroring Maya only). `machine`
@@ -122,6 +129,13 @@ pub enum Up {
 fn known_agents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<crate::agents::AgentInfo>>, D::Error> {
     let raw: Option<Vec<Value>> = Option::deserialize(d)?;
     Ok(raw.map(|list| list.into_iter().filter_map(|a| serde_json::from_value::<crate::agents::AgentInfo>(a).ok()).filter(|a| a.harness != crate::model::Harness::Other).collect()))
+}
+
+/// A board's custom agents, without one of a kind this Maya cannot start
+/// or cannot read, as `known_agents` does for the agents.
+fn known_custom_agents<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<crate::custom_agent::CustomAgent>>, D::Error> {
+    let raw: Option<Vec<Value>> = Option::deserialize(d)?;
+    Ok(raw.map(|list| list.into_iter().filter_map(|a| serde_json::from_value::<crate::custom_agent::CustomAgent>(a).ok()).filter(|a| crate::custom_agent::KINDS.contains(&a.kind)).collect()))
 }
 
 /// A machine's command lists, without the ones this Maya cannot read: an
@@ -510,15 +524,43 @@ mod tests {
         let old = r#"{"type":"board","cards":[],"dirs":["proj"]}"#;
         let Up::Board { agents, .. } = serde_json::from_str::<Up>(old).unwrap() else { panic!() };
         assert_eq!(agents, None);
-        let new = encode(&Up::Board { cards: vec![], dirs: vec![], agents: Some(vec![crate::agents::claude()]), remembered: None });
+        let new = encode(&Up::Board { cards: vec![], dirs: vec![], agents: Some(vec![crate::agents::claude()]), remembered: None, custom_agents: None });
         assert!(new.contains("\"agents\":[{\"harness\":\"claude-code\""), "{new}");
+    }
+
+    #[test]
+    fn a_board_without_custom_agents_still_reads() {
+        let old = r#"{"type":"board","cards":[],"dirs":["proj"],"agents":[]}"#;
+        let Up::Board { custom_agents, .. } = decode_up(old).unwrap() else { panic!() };
+        assert_eq!(custom_agents, None, "an older Maya cannot start one");
+        assert!(!encode(&Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None }).contains("custom_agents"));
+    }
+
+    #[test]
+    fn a_board_with_custom_agents_round_trips() {
+        let max = crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind: crate::model::Harness::ClaudeCode, config_dir: Some("/h/.claude-max".into()) };
+        let board = Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: Some(vec![max.clone()]) };
+        let text = encode(&board);
+        assert!(text.contains(r#""custom_agents":[{"id":"agent-1","command":"claude-max","kind":"claude-code","configDir":"/h/.claude-max"}]"#), "{text}");
+        assert_eq!(decode_up(&text).unwrap(), board);
+        let none = Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: Some(vec![]) };
+        assert_eq!(decode_up(&encode(&none)).unwrap(), none, "a newer Maya with none still says so");
+        // One of a kind this Maya does not know is dropped, the rest kept.
+        let future = text.replacen(r#"[{"id""#, r#"[{"id":"agent-2","command":"x","kind":"future-agent"},{"id""#, 1);
+        let Up::Board { custom_agents, .. } = decode_up(&future).unwrap() else { panic!() };
+        assert_eq!(custom_agents, Some(vec![max]));
+    }
+
+    #[test]
+    fn the_custom_agents_cap_is_named() {
+        assert_eq!(CAP_CUSTOM_AGENTS, "custom-agents");
     }
 
     #[test]
     fn a_card_from_an_agent_this_maya_does_not_know_still_decodes() {
         use crate::model::{Card, Harness, State};
         let card = Card { session_id: "s1".into(), pid: 1, name: "s1".into(), cwd: "/x".into(), state: State::Idle, state_since: 0, snippet: String::new(), awaiting: None, has_inbox: false, harness: Harness::Kiro, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None };
-        let text = encode(&Up::Board { cards: vec![card], dirs: vec![], agents: None, remembered: None }).replace("\"harness\":\"kiro\"", "\"harness\":\"future-agent\"");
+        let text = encode(&Up::Board { cards: vec![card], dirs: vec![], agents: None, remembered: None, custom_agents: None }).replace("\"harness\":\"kiro\"", "\"harness\":\"future-agent\"");
         let Up::Board { cards, .. } = decode_up(&text).unwrap() else { panic!() };
         assert_eq!(cards[0].harness, Harness::Other);
     }
@@ -731,13 +773,13 @@ mod tests {
 
     #[test]
     fn a_board_carries_what_was_running_and_an_older_board_has_none() {
-        let board = Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: Some(vec![was("s1")]) };
+        let board = Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: Some(vec![was("s1")]), custom_agents: None };
         let s = encode(&board);
         assert!(s.contains(r#""remembered":[{"agent":"claude-code","sessionId":"s1""#), "{s}");
         assert_eq!(decode_up(&s).unwrap(), board);
         let Up::Board { remembered, .. } = decode_up(r#"{"type":"board","cards":[],"dirs":[]}"#).unwrap() else { panic!() };
         assert_eq!(remembered, None);
-        assert!(!encode(&Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None }).contains("remembered"));
+        assert!(!encode(&Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None }).contains("remembered"));
     }
 
     #[test]

@@ -509,9 +509,12 @@ pub(crate) fn runs_brain(c: &Config) -> bool {
 }
 
 /// A settings change that starts, stops or replaces her session: the role
-/// moving to or from assistant, or a new brain or model where she runs.
+/// moving to or from assistant, or a new brain, model or custom agent (its
+/// id or command) where she runs.
 pub(crate) fn needs_restart(before: &Config, after: &Config) -> bool {
-    runs_brain(before) != runs_brain(after) || (runs_brain(after) && (before.brain() != after.brain() || before.brain_model() != after.brain_model()))
+    let custom = |c: &Config| c.brain_custom().map(|a| (a.id.clone(), a.command.clone()));
+    runs_brain(before) != runs_brain(after)
+        || (runs_brain(after) && (before.brain() != after.brain() || before.brain_model() != after.brain_model() || custom(before) != custom(after)))
 }
 
 /// Whether `agent`'s resident brain hands long jobs to background subagents
@@ -965,6 +968,26 @@ mod tests {
         assert!(needs_restart(&main, &Config { agent_model: "sonnet".into(), ..main.clone() }));
         assert!(!needs_restart(&main, &Config { muted: true, ..main.clone() }));
         assert!(!needs_restart(&assistant, &Config { agent: Some(Harness::Grok), ..assistant.clone() }), "an assistant never runs her");
+    }
+
+    #[test]
+    fn a_new_custom_brain_agent_restarts_her() {
+        use maya_core::custom_agent::CustomAgent;
+        let agent = |id: &str, command: &str, kind| CustomAgent { id: id.into(), command: command.into(), kind, config_dir: None };
+        let built_in = Config {
+            agent: Some(Harness::ClaudeCode),
+            custom_agents: vec![agent("agent-1", "claude-max", Harness::ClaudeCode), agent("agent-2", "codex-work", Harness::Codex)],
+            ..Default::default()
+        };
+        let custom = Config { agent_custom: Some("agent-1".into()), ..built_in.clone() };
+        assert!(needs_restart(&built_in, &custom), "the built-in agent to a custom one");
+        assert!(needs_restart(&custom, &built_in), "and back");
+        let mut retyped = custom.clone();
+        retyped.custom_agents[0].command = "claude-work".into();
+        assert!(needs_restart(&custom, &retyped), "her custom agent's command changed");
+        let mut unrelated = custom.clone();
+        unrelated.custom_agents[1].command = "codex-home".into();
+        assert!(!needs_restart(&custom, &unrelated), "another custom agent changed");
     }
 
     #[test]

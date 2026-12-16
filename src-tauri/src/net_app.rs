@@ -10,9 +10,9 @@ use crate::listener::{self, Interpreted, VoiceContext};
 use crate::net::client::{pair_with, reconnect, reply_with_attachments, ClientHandle, ClientNotify, Executor, RequestLane, NOT_PAIRED, REMOVED};
 use crate::net::promote;
 use crate::net::merge;
-use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
+use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
-use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
 use crate::net::AssistantLink;
 use crate::config::{self, NetworkRole};
@@ -479,6 +479,10 @@ impl Executor for TauriExecutor {
         Some(maya_core::agents::snapshot())
     }
 
+    fn custom_agents(&self) -> Option<Vec<maya_core::custom_agent::CustomAgent>> {
+        Some(self.app.state::<AppState>().store.lock().unwrap().config.custom_agents.clone())
+    }
+
     fn commands(&self) -> Option<Vec<maya_core::commands::AgentCommands>> {
         Some(maya_core::commands::shared())
     }
@@ -688,11 +692,14 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         Request::ListAgents => match machine {
             Some(m) => {
                 let boards = crate::remote_boards(&state);
-                to_data(agents_reply(false, merge::agents_of(&boards, m), merge::worktrees_of(&boards, m), merge::terminal_choices_of(&boards, m), Vec::new))
+                to_data(agents_reply(false, merge::agents_of(&boards, m), merge::worktrees_of(&boards, m), merge::terminal_choices_of(&boards, m), Vec::new, merge::custom_agents_of(&boards, m).unwrap_or_default()))
             }
             None => {
-                let saved = state.store.lock().unwrap().config.new_session_terminal;
-                to_data(agents_reply(true, None, false, Some(maya_core::terminal_choice::local(saved)), maya_core::agents::current))
+                let (saved, custom) = {
+                    let store = state.store.lock().unwrap();
+                    (store.config.new_session_terminal, store.config.custom_agents.clone())
+                };
+                to_data(agents_reply(true, None, false, Some(maya_core::terminal_choice::local(saved)), maya_core::agents::current, custom))
             }
         },
         Request::Command(kind) => match target_of(&kind) {
@@ -707,11 +714,12 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
             },
             Target::Machine => match machine {
                 Some(m) => {
-                    if let Some(agent) = agent_of(&kind) {
+                    if let (Some(agent), false) = (agent_of(&kind), matches!(kind, CommandKind::Start { .. })) {
                         check_remote_agent(agent, &merge::agents_of(&crate::remote_boards(&state), m), m)?;
                     }
                     if let CommandKind::Start { options, .. } = &kind {
                         let boards = crate::remote_boards(&state);
+                        check_remote_start(options, &merge::agents_of(&boards, m), &merge::custom_agents_of(&boards, m), m)?;
                         check_remote_worktree(options, merge::worktrees_of(&boards, m), m)?;
                         check_remote_terminal(options.terminal, &merge::terminal_choices_of(&boards, m), merge::is_connected(&boards, m), m)?;
                     }
@@ -796,7 +804,7 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
 
 /// What an assistant offers the main to ask of it.
 fn caps_list() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into()]
+    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into()]
 }
 
 #[cfg(test)]
@@ -808,6 +816,7 @@ mod tests {
     fn an_assistant_offers_to_be_asked() {
         assert!(caps_list().contains(&CAP_ASK_BRAIN.to_string()));
         assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
+        assert!(caps_list().contains(&CAP_CUSTOM_AGENTS.to_string()), "it starts its custom agents");
     }
 
     use crate::model::{AwaitKind, Awaiting, Choice, Harness, Question, State};

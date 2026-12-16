@@ -69,6 +69,8 @@ pub(crate) struct BrainState {
     /// Bumped on every start and shutdown: a replaced driver's events are ignored.
     generation: u64,
     agent: Harness,
+    /// The custom agent (its id) her session runs on; None for the built-in one.
+    custom: Option<String>,
     model: Option<String>,
     default_1m: bool,
     cwd: PathBuf,
@@ -140,6 +142,7 @@ impl BrainState {
             active: false,
             generation: 0,
             agent: Harness::ClaudeCode,
+            custom: None,
             model: None,
             default_1m: false,
             cwd: dir,
@@ -268,11 +271,11 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
         let mut b = state.brain.lock().unwrap();
         (b.generation, catch_up.or_else(|| b.catch_up.take()))
     };
-    let (runs, agent, model, claude_dir, projects) = {
+    let (runs, agent, custom, model, claude_dir, projects) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
         let c = &store.config;
-        (brain_route::runs_brain(c), c.brain(), c.brain_model().map(String::from), store.claude_dir().to_path_buf(), c.projects_dir_path())
+        (brain_route::runs_brain(c), c.brain(), c.brain_custom().cloned(), c.brain_model().map(String::from), store.claude_dir().to_path_buf(), c.projects_dir_path())
     };
     if !runs {
         sleep(app, &brain_dir(&claude_dir));
@@ -280,8 +283,9 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
     }
     // Awake on this machine: no dormant card, even if her agent is missing.
     app.state::<AppState>().brain.lock().unwrap().dormant = None;
-    let binary = match launch::find_binary(agent) {
-        Ok(b) => b,
+    // `BrainPick::program`, looked up apart from the store lock (lock rule).
+    let program = match maya_core::program::program_for(agent, custom.as_ref()) {
+        Ok(p) => p,
         Err(e) => {
             log::line("brain", format!("her session cannot start: {e}"));
             keep_catch_up(app, catch_up);
@@ -292,7 +296,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
     let record_path = dir.join("record.json");
     let start = match forced_fresh {
         Some(why) => Start::Fresh { reason: Some(why.to_string()) },
-        None => record::decide(record::load(&record_path).as_ref(), agent, model.as_deref()),
+        None => record::decide(record::load(&record_path).as_ref(), agent, custom.as_ref(), model.as_deref()),
     };
     let (resume, reason) = match start {
         Start::Resume(id) => (Some(id), None),
@@ -305,7 +309,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
     let background = background_subagents(agent);
     let mut writable: Vec<PathBuf> = projects.into_iter().collect();
     writable.extend(launch::scratch_dir("x").parent().map(Path::to_path_buf));
-    let l = Launch { agent, binary, model: model.clone(), cwd: dir.clone(), system_prompt: prompt::system_prompt(background), resume: resume.clone(), writable };
+    let l = Launch { agent, program, model: model.clone(), cwd: dir.clone(), system_prompt: prompt::system_prompt(background), resume: resume.clone(), writable };
     let default_1m = std::fs::read_to_string(claude_dir.join("settings.json")).map(|t| maya_core::context::default_is_1m(&t)).unwrap_or(false);
     // Her old session stays hidden until the next Ready names the new one.
     if let Some(id) = &resume {
@@ -361,6 +365,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
         b.dormant = None;
         b.catch_up = catch_up;
         b.agent = agent;
+        b.custom = custom.map(|c| c.id);
         b.model = model;
         b.default_1m = default_1m;
         b.cwd = dir;
@@ -501,7 +506,7 @@ fn stalled_now(b: &BrainState) -> Option<&'static str> {
 
 /// Saves her record to resume `session_id`; running again, the dormant mark goes.
 fn save_record(b: &BrainState, session_id: String) {
-    let r = Record { agent: b.agent, model: b.model.clone(), session_id, dormant_since: None };
+    let r = Record { agent: b.agent, model: b.model.clone(), session_id, dormant_since: None, custom: b.custom.clone() };
     if let Err(err) = record::save(&b.record_path, &r) {
         log::line("brain", format!("could not save her record: {err}"));
     }

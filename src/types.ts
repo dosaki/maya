@@ -26,6 +26,20 @@ export type Pick = { kind: "option"; index: number } | { kind: "options"; indexe
 /** The agent runner behind a session; "other" is one this build does not know. */
 export type Harness = "claude-code" | "codex" | "antigravity" | "grok" | "kiro" | "opencode" | "other";
 
+/** A shell command that starts an agent of `kind`, kept per machine. */
+export interface CustomAgent {
+  id: string;
+  command: string;
+  kind: Harness;
+  configDir?: string;
+}
+
+/** What `save_custom_agent` returns: the agent, and a note when its sessions will not show on the board. */
+export interface SavedCustomAgent {
+  agent: CustomAgent;
+  note?: string;
+}
+
 export type GitProvider = "github" | "gitlab";
 
 export interface PullRequest {

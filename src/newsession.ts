@@ -4,11 +4,12 @@ import { pending } from "./pending";
 import { openStarted } from "./nativeopen";
 import { composerKey, sendShortcut } from "./keys";
 import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, type MachineInfo } from "./machines";
-import { harnessLabel } from "./harness";
-import { brainAgent, defaultAgent } from "./brain";
+import { brainChoice, defaultAgent } from "./brain";
 import { renderTerminalPick } from "./terminalpick";
+import { agentOptions, agentValue, fillAgentSelect, parseAgentValue } from "./agent-picker";
+import { openCustomAgentForm } from "./custom-agent-form";
 import { sendable, sessionLabel } from "./session-fit";
-import type { Card, Harness, NewSessionTerminal, TerminalChoices } from "./types";
+import type { Card, CustomAgent, Harness, NewSessionTerminal, TerminalChoices } from "./types";
 
 /** Choices for a new session; "" means "use the agent's default". */
 export interface SessionOptions {
@@ -39,7 +40,7 @@ export interface AgentInfo {
 }
 
 /** What Start sends: the agent, the name ("" for none), whether to use a new worktree and its options. */
-export type StartChoices = SessionOptions & { agent: Harness; name: string; worktree: boolean; terminal?: NewSessionTerminal };
+export type StartChoices = SessionOptions & { agent: Harness; name: string; worktree: boolean; terminal?: NewSessionTerminal; /** The id of the custom agent to start, when the pick is one. */ custom?: string };
 
 /** Claude Code as Maya always knows it, before or without a listing. */
 export const CLAUDE_AGENT: AgentInfo = {
@@ -153,6 +154,12 @@ export interface NewSessionModel {
   /** The chosen machine's agents, Claude Code first. */
   agents: AgentInfo[];
   agent: Harness;
+  /** The picked custom agent's id, from `customAgents`; absent for a built-in agent. */
+  custom?: string;
+  /** The chosen machine's custom agents, as its listing gave them; none from an older Maya. */
+  customAgents?: CustomAgent[];
+  /** "Custom…" is offered: only on this machine, never on the phone. */
+  allowNew?: boolean;
   /** The machine's Maya takes names (an older one does not). */
   names: boolean;
   /** The machine can start a session in a new worktree (an older one cannot). */
@@ -185,7 +192,10 @@ export interface NewSessionHandlers {
   onClose(): void;
   onOpenSettings(): void;
   onMachine(machine: string): void;
-  onAgent(agent: Harness): void;
+  /** An agent was picked: a built-in one, or custom agent `custom` of kind `agent`. */
+  onAgent(agent: Harness, custom?: string): void;
+  /** "Custom…" was picked: the select is back on the previous agent while the form is open. */
+  onNewCustom?(): void;
   /** The model changed: Codex's efforts depend on it. */
   onModel(model: string): void;
   /** Send to changed: a session's id, or null for new. */
@@ -312,23 +322,34 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
     return root;
   }
 
-  const agent = m.agents.find((a) => a.harness === m.agent) ?? m.agents[0] ?? CLAUDE_AGENT;
-  // One agent is no choice: the field shows only when the machine has more.
+  const customAgents = m.customAgents ?? [];
+  const customPick = m.custom ? customAgents.find((c) => c.id === m.custom) : undefined;
+  const agent = agentInfoFor(m.agents, m.agent, !!customPick);
+  const options = agentOptions(m.agents, customAgents, !!m.allowNew);
+  // One agent is no choice: the field shows only when there is more, Custom… counting.
   let agentLabel: HTMLLabelElement | null = null;
-  if (m.agents.length > 1) {
+  if (options.length > 1) {
     agentLabel = el("label", "newsession__field");
     agentLabel.append(el("span", "newsession__label", "Agent"));
     const agentSelect = el("select", "newsession__select");
     agentSelect.name = "agent";
-    for (const a of m.agents) {
-      const o = document.createElement("option");
-      o.value = a.harness;
-      o.textContent = harnessLabel(a.harness);
-      agentSelect.append(o);
-    }
-    agentSelect.value = agent.harness;
-    agentSelect.addEventListener("change", () => h.onAgent(agentSelect.value as Harness));
+    const shown = agentValue(agent.harness, customPick?.id);
+    fillAgentSelect(agentSelect, options, shown);
+    agentSelect.addEventListener("change", () => {
+      const v = agentSelect.options[agentSelect.selectedIndex]?.value ?? shown;
+      const choice = parseAgentValue(v, customAgents);
+      if (choice === "new") {
+        // The pick stays what it was until a saved agent replaces it.
+        fillAgentSelect(agentSelect, options, shown);
+        h.onNewCustom?.();
+        return;
+      }
+      if (choice.custom) h.onAgent(choice.agent, choice.custom);
+      else h.onAgent(choice.agent);
+    });
     agentLabel.append(agentSelect);
+    // Ruling: the backend keeps a config folder only when its sessions will not show.
+    if (customPick?.configDir) agentLabel.append(el("p", "newsession__hint newsession__board-note", `Sessions started with ${customPick.command} won't show on the board yet.`));
   }
 
   const remoteMachine = m.machine !== "";
@@ -443,6 +464,7 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   const terminalSelect = terminalLabelEl?.querySelector("select") ?? null;
   const readChoices = (): StartChoices => {
     const o: StartChoices = { agent: agent.harness, name: nameInput?.value.trim() ?? "", model: "", effort: "", mode: "", worktree: worktreeBox?.checked ?? false };
+    if (customPick) o.custom = customPick.id;
     for (const [name, sel] of optionSelects) o[name] = sel.value;
     if (terminalSelect) o.terminal = terminalSelect.value as NewSessionTerminal;
     return o;
@@ -488,6 +510,18 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
 
   root.append(backdrop, panel);
   return root;
+}
+
+/**
+ * The agent whose options the form shows: the listed `harness`, else Claude
+ * Code. A custom agent whose kind this machine does not list has no options
+ * to offer but is still that kind.
+ */
+function agentInfoFor(agents: AgentInfo[], harness: Harness, custom: boolean): AgentInfo {
+  const listed = agents.find((a) => a.harness === harness);
+  if (listed) return listed;
+  if (!custom) return agents[0] ?? CLAUDE_AGENT;
+  return harness === "claude-code" ? CLAUDE_AGENT : { harness, models: [], efforts: [], modes: [] };
 }
 
 /** Maya's check runs and still decides: once the user has changed Send to, nothing waits for it. */
@@ -649,6 +683,9 @@ function repaint(): void {
   // A repaint replaces every field; the one being used must keep the focus
   // (and the caret), or a late reply sends the next keystrokes to the Prompt.
   const active = document.activeElement;
+  // A field in the Custom agent form over this one keeps the focus. (The
+  // button that opened this form, also outside it, does not: the Prompt takes it.)
+  const outside = active instanceof HTMLElement && !host.contains(active) && active.closest(".customagent") !== null;
   const focused = active instanceof HTMLElement && host.contains(active) ? active.getAttribute("name") : null;
   const caret = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? [active.selectionStart, active.selectionEnd] : null;
   host.replaceChildren(
@@ -677,18 +714,21 @@ function repaint(): void {
         document.querySelector<HTMLElement>("[data-tab=settings]")?.click();
       },
       onMachine: (machine) => void chooseMachine(machine),
-      onAgent: (agent) => {
+      onAgent: (agent, custom) => {
         if (!current) return;
         capture();
         current.model.agent = agent;
+        current.model.custom = custom;
         current.model.options = optionsFor(agent);
         // Not paint(): the selects on screen belong to the old agent.
         repaint();
       },
+      onNewCustom: () => void addCustomAgent(),
       onModel: () => paint(),
     }),
   );
   pending.apply(host);
+  if (outside) return;
   const again = focused ? host.querySelector<HTMLElement>(`[name="${focused}"]`) : null;
   if (!again) {
     host.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")?.focus();
@@ -738,10 +778,10 @@ async function loadDirs(machine: string): Promise<void> {
  * answer (locally the first one waits seconds for the agents' model lists),
  * and a failure leaves it offering Claude Code alone.
  */
-async function loadAgents(machine: string): Promise<void> {
+async function loadAgents(machine: string, pick?: { agent: Harness; custom: string }): Promise<void> {
   const me = current;
   if (!me) return;
-  type Reply = { agents: AgentInfo[]; names: boolean; worktrees?: boolean; terminals?: TerminalChoices };
+  type Reply = { agents: AgentInfo[]; names: boolean; worktrees?: boolean; terminals?: TerminalChoices; custom?: CustomAgent[] };
   let reply: Reply;
   try {
     reply = await invoke<Reply>("list_agents", { machine });
@@ -757,12 +797,35 @@ async function loadAgents(machine: string): Promise<void> {
   // A pick this machine has stays; one it lacks gives way to its default.
   const picked = me.model.terminal;
   me.model.terminal = reply.terminals ? (picked && reply.terminals.choices.includes(picked) ? picked : reply.terminals.default) : null;
-  const wanted = defaultAgent(me.model.agents, await brainAgent());
+  // Custom agents only as the machine's own listing names them: an older Maya sends none.
+  me.model.customAgents = reply.custom ?? [];
+  // Only this machine makes one, and only once its Maya says it knows them.
+  me.model.allowNew = machine === "" && hasLocalMachine() && reply.custom !== undefined;
+  const listed = (p: { custom?: string } | null | undefined) => !!p?.custom && me.model.customAgents!.some((c) => c.id === p.custom);
+  // A custom brain is this machine's own: another machine's ids name its own agents.
+  const brain = pick ? null : await brainChoice();
+  const custom = pick && listed(pick) ? pick : machine === "" && brain && listed(brain) ? brain : null;
+  const wanted = custom ? custom.agent : defaultAgent(me.model.agents, brain?.agent ?? "claude-code");
   if (current !== me || me.model.machine !== machine) return;
   me.model.agent = wanted;
+  me.model.custom = custom?.custom;
   me.model.options = optionsFor(wanted);
   me.model.agentsLoaded = true;
   repaint();
+}
+
+/**
+ * "Custom…": the form opens over this one and is always seen through. A
+ * saved agent is picked once the machine lists it again; a cancel leaves the
+ * pick as it was.
+ */
+async function addCustomAgent(): Promise<void> {
+  const me = current;
+  if (!me) return;
+  capture();
+  const saved = await openCustomAgentForm();
+  if (!saved || current !== me) return;
+  await loadAgents(me.model.machine, { agent: saved.agent.kind, custom: saved.agent.id });
 }
 
 async function chooseMachine(machine: string): Promise<void> {
@@ -780,6 +843,9 @@ async function chooseMachine(machine: string): Promise<void> {
   // Claude Code only until the machine says what else it has; `loadAgents` brings back the last agent.
   m.agents = [CLAUDE_AGENT];
   m.agent = "claude-code";
+  m.custom = undefined;
+  m.customAgents = [];
+  m.allowNew = false;
   m.names = machine === "";
   m.worktrees = machine === "";
   m.agentsLoaded = false;

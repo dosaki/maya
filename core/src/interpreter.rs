@@ -573,9 +573,10 @@ impl std::fmt::Display for RunError {
     }
 }
 
-/// Runs `cmd` and returns its stdout, killing it once `timeout` passes.
-/// Stdout is read on its own thread so a large reply cannot stall the child.
-pub fn output_within(program: &str, mut cmd: Command, timeout: Duration) -> Result<String, RunError> {
+/// Runs `cmd`, made by `started`'s `command`, and returns its stdout,
+/// killing it once `timeout` passes. Stdout is read on its own thread so a
+/// large reply cannot stall the child.
+pub fn output_within(program: &str, started: &crate::program::Program, mut cmd: Command, timeout: Duration) -> Result<String, RunError> {
     let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| RunError::Failed(format!("could not run {program}: {e}")))?;
     let mut stdout = child.stdout.take().ok_or_else(|| RunError::Failed("no stdout".into()))?;
     let reader = std::thread::spawn(move || {
@@ -586,16 +587,18 @@ pub fn output_within(program: &str, mut cmd: Command, timeout: Duration) -> Resu
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                // What the rc files left running would hold the pipe open.
+                started.end_leftovers(&child);
+                break;
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::program::kill_tree(&mut child);
                 return Err(RunError::TimedOut);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::program::kill_tree(&mut child);
                 return Err(RunError::Failed(e.to_string()));
             }
         }
@@ -603,19 +606,19 @@ pub fn output_within(program: &str, mut cmd: Command, timeout: Duration) -> Resu
     reader.join().map_err(|_| RunError::Failed(format!("could not read {program}'s output")))
 }
 
-/// Runs the interpreter on `agent` at `binary`. `cwd` is a neutral directory
+/// Runs the interpreter on `agent`, started as `program`. `cwd` is a neutral directory
 /// (Maya's data dir), so no project's instructions or settings load.
-pub fn run(agent: crate::model::Harness, binary: &Path, model: Option<&str>, command: &str, cards: &[Card], prs: &[ReviewPr], now_ms: u64, history: &[(String, String)], cwd: &Path, timeout: Duration) -> Result<Reply, RunError> {
+pub fn run(agent: crate::model::Harness, program: &crate::program::Program, model: Option<&str>, command: &str, cards: &[Card], prs: &[ReviewPr], now_ms: u64, history: &[(String, String)], cwd: &Path, timeout: Duration) -> Result<Reply, RunError> {
     std::fs::create_dir_all(cwd).map_err(|e| RunError::Failed(format!("could not create {}: {e}", cwd.display())))?;
     let summary = board_summary(cards, now_ms);
     let pr_lines = pr_summary(prs);
     let prompt = user_prompt(command, &summary, &pr_lines, history);
-    let program = crate::launch::binary_name(agent);
-    crate::log::line("interpreter", format!("asking {program} {}: {command}\nboard:\n{summary}\npull requests:\n{}\nrecent exchanges: {}", model.unwrap_or("(default model)"), if pr_lines.is_empty() { "none" } else { pr_lines.as_str() }, history.len()));
-    let mut cmd = crate::command(binary);
+    let name = crate::launch::binary_name(agent);
+    crate::log::line("interpreter", format!("asking {name} {}: {command}\nboard:\n{summary}\npull requests:\n{}\nrecent exchanges: {}", model.unwrap_or("(default model)"), if pr_lines.is_empty() { "none" } else { pr_lines.as_str() }, history.len()));
+    let mut cmd = program.command();
     cmd.args(crate::launch::oneshot_args(agent, model, Some(&system_prompt()), &prompt)).current_dir(cwd).env_clear().envs(crate::launch::clean_env(std::env::vars()));
     let started = std::time::Instant::now();
-    let out = output_within(program, cmd, timeout).inspect_err(|e| crate::log::line("interpreter", format!("failed after {:.1}s: {e}", started.elapsed().as_secs_f32())))?;
+    let out = output_within(name, program, cmd, timeout).map(|o| program.after_start(&o).to_string()).inspect_err(|e| crate::log::line("interpreter", format!("failed after {:.1}s: {e}", started.elapsed().as_secs_f32())))?;
     let ms = started.elapsed().as_millis();
     let reply = parse_reply(agent, &out).map_err(RunError::Failed);
     match &reply {
@@ -1025,15 +1028,30 @@ mod tests {
 
     #[test]
     fn a_run_past_its_deadline_is_killed_and_reported() {
+        let bin = crate::program::Program::Binary("sh".into());
         let started = std::time::Instant::now();
         let mut slow = Command::new("sleep");
         slow.arg("5");
-        assert_eq!(output_within("sh", slow, Duration::from_millis(200)), Err(RunError::TimedOut));
+        assert_eq!(output_within("sh", &bin, slow, Duration::from_millis(200)), Err(RunError::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(2), "the child was killed, not waited for");
         let mut quick = Command::new("echo");
         quick.arg("hi");
-        assert_eq!(output_within("sh", quick, Duration::from_secs(5)).unwrap(), "hi\n");
-        assert!(matches!(output_within("sh", Command::new("/no/such/binary"), Duration::from_secs(1)), Err(RunError::Failed(_))));
+        assert_eq!(output_within("sh", &bin, quick, Duration::from_secs(5)).unwrap(), "hi\n");
+        assert!(matches!(output_within("sh", &bin, Command::new("/no/such/binary"), Duration::from_secs(1)), Err(RunError::Failed(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_run_does_not_wait_for_a_job_the_rc_left_running() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".bashrc"), "echo noise\nsleep 20 &\n").unwrap();
+        let program = crate::program::Program::Shell { shell: "/bin/bash".into(), command: "printf x; :".into() };
+        let mut cmd = program.command();
+        cmd.env("HOME", home.path());
+        let started = std::time::Instant::now();
+        let out = output_within("x", &program, cmd, Duration::from_secs(15)).unwrap();
+        assert_eq!(program.after_start(&out), "x");
+        assert!(started.elapsed() < Duration::from_secs(8), "waited for the rc's job: {:?}", started.elapsed());
     }
 
     #[test]

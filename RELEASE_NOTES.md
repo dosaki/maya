@@ -1,3 +1,15 @@
+# 0.72.0
+
+## New
+
+- Wherever you pick an agent (New session, Settings, first run), you can now add your own: type the shell command you use, such as an alias like `claude-max`, and say what kind of agent it is. Maya starts it through your shell, so your aliases work.
+- Settings has a Custom agents list, where you can add an agent or delete one.
+- Maya's brain can run on one of your own agents too. Her voice-started sessions, reviews and work-item starts follow it, and New session opens on it.
+- You can start a custom agent on another machine that lists it. If Maya on that machine is older and does not know custom agents, it refuses instead of starting the wrong agent.
+- On Windows, custom agents need Git Bash. On a Mac or Linux they need a shell such as zsh or bash: with fish, Nushell or another shell that is not POSIX, Maya says so instead of saving an agent that cannot start.
+- First run offers Custom… even when Maya finds none of the agents it knows by name.
+- Sessions started with a Claude agent that uses its own config folder don't show on the board yet; Maya tells you when you pick one.
+
 # 0.71.0
 
 ## New

@@ -114,7 +114,7 @@ use config::Config;
 use listener::VoiceState;
 use maya_core::agents;
 use maya_core::config::GitProvider;
-use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_start, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
 use model::{Card, Harness};
 use net::merge;
 use net::protocol::CommandKind;
@@ -333,15 +333,18 @@ impl Notify for TauriNetNotify {
 
     fn main_caps(&self) -> Vec<String> {
         // Voice needs Maya's agent on this machine to interpret.
-        let brain = self.app.state::<AppState>().store.lock().unwrap().config.brain();
+        let pick = self.app.state::<AppState>().store.lock().unwrap().config.brain_pick();
+        let voice = pick.program().is_ok();
         // A main always runs a brain, so it always has Chat to give.
         let mut caps = vec![net::protocol::CAP_CHAT.to_string()];
-        if launch::find_binary(brain).is_ok() {
+        if voice {
             caps.push(net::protocol::CAP_VOICE.to_string());
         }
         caps.push(net::protocol::CAP_PICK_TERMINAL.to_string());
         // My Work: action items and deployment answers from any member.
         caps.push(net::protocol::CAP_WORK.to_string());
+        // A custom agent's start: on this machine, or relayed to one that can.
+        caps.push(net::protocol::CAP_CUSTOM_AGENTS.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -605,6 +608,51 @@ fn log_lines() -> Vec<log::Line> {
 #[tauri::command]
 fn log_clear() {
     log::clear();
+}
+
+/// A saved custom agent, with a note when its sessions will not show on the board.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SavedCustomAgent {
+    agent: maya_core::custom_agent::CustomAgent,
+    note: Option<String>,
+}
+
+/// Checks the command in the user's shell, finds the config folder a Claude
+/// Code alias sets, and saves the agent. The shell work runs outside any lock.
+#[tauri::command(async)]
+fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<SavedCustomAgent, String> {
+    use maya_core::custom_agent as ca;
+    let command = command.trim().to_string();
+    let shell = maya_core::program::custom_shell()?;
+    ca::check_command(&shell, &command, ca::SHELL_TIMEOUT)?;
+    let claude = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
+    let found = if kind == Harness::ClaudeCode { ca::probe_config_dir(&shell, &command, ca::SHELL_TIMEOUT) } else { None };
+    let note = ca::board_note(&command, found.as_deref(), &claude);
+    // A folder that is the Claude dir itself needs no note, and is not kept.
+    let config_dir = if note.is_some() { found } else { None };
+    let mut saved = None;
+    let mut failed = None;
+    update_config(&app, |c| match ca::add(c, &command, kind, config_dir, now_ms()) {
+        Ok(a) => saved = Some(a),
+        Err(e) => failed = Some(e),
+    })?;
+    match (saved, failed) {
+        (Some(agent), _) => Ok(SavedCustomAgent { agent, note }),
+        (None, e) => Err(e.unwrap_or_else(|| "Could not save the agent.".to_string())),
+    }
+}
+
+/// Deletes a custom agent, unless Maya's brain runs on it.
+#[tauri::command(async)]
+fn delete_custom_agent(app: AppHandle, id: String) -> Result<(), String> {
+    let mut failed = None;
+    update_config(&app, |c| {
+        if let Err(e) = maya_core::custom_agent::remove(c, &id) {
+            failed = Some(e);
+        }
+    })?;
+    failed.map_or(Ok(()), Err)
 }
 
 /// Where this launch's log file is.
@@ -1805,16 +1853,17 @@ fn judged(judge: impl FnOnce() -> Result<maya_core::asks::Verdict, maya_core::in
 /// Judges the finished messages the store queued, outside the store lock,
 /// and repaints once their verdicts are in.
 pub(crate) fn poll_asks(app: &AppHandle) {
-    let (due, brain, model, cwd) = {
+    let (due, pick, model, cwd) = {
         let state = app.state::<AppState>();
         let mut store = state.store.lock().unwrap();
-        (store.take_due_asks(), store.config.brain(), judge_model(&store.config), store.claude_dir().join("maya"))
+        (store.take_due_asks(), store.config.brain_pick(), judge_model(&store.config), store.claude_dir().join("maya"))
     };
     if due.is_empty() {
         return;
     }
     let _ = std::fs::create_dir_all(&cwd);
-    let binary = launch::find_binary(brain).inspect_err(|e| log::line("asks", format!("cannot judge finished messages: {e}")));
+    let brain = pick.agent;
+    let binary = pick.program().inspect_err(|e| log::line("asks", format!("cannot judge finished messages: {e}")));
     let answers: Vec<_> = due
         .into_iter()
         .map(|(key, text)| {
@@ -1973,7 +2022,8 @@ fn list_agents(state: TauriState<AppState>, machine: Option<String>) -> AgentsRe
     let name = machine.as_deref().unwrap_or_default();
     let remote = if local { None } else { merge::agents_of(&boards, name) };
     let terminals = if local { Some(maya_core::terminal_choice::local(saved_new_session_terminal())) } else { merge::terminal_choices_of(&boards, name) };
-    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current)
+    let custom = if local { state.store.lock().unwrap().config.custom_agents.clone() } else { merge::custom_agents_of(&boards, name).unwrap_or_default() };
+    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current, custom)
 }
 
 /// A session just started, and the Native terminal it runs in when it runs
@@ -1995,7 +2045,7 @@ fn start_session(app: AppHandle, state: TauriState<AppState>, dir: Option<String
         options.validate_shape()?;
         let machine = machine.unwrap();
         let boards = remote_boards(&state);
-        check_remote_agent(options.agent, &merge::agents_of(&boards, &machine), &machine)?;
+        check_remote_start(&options, &merge::agents_of(&boards, &machine), &merge::custom_agents_of(&boards, &machine), &machine)?;
         check_remote_worktree(&options, merge::worktrees_of(&boards, &machine), &machine)?;
         check_remote_terminal(options.terminal, &merge::terminal_choices_of(&boards, &machine), merge::is_connected(&boards, &machine), &machine)?;
         return route_data(&app, &machine, start_kind_for(dir, prompt, options)).map(|result| Started { result, native_term: None });
@@ -2276,6 +2326,7 @@ fn set_config(app: AppHandle, state: TauriState<AppState>, config: Config) -> Re
     let mut config = config.for_this_platform();
     config.normalize_git();
     config.normalize_work_items();
+    config.normalize_custom_agents(now_ms());
     // The main notifies and listens for an assistant.
     if config.network.role == config::NetworkRole::Assistant {
         config.listen = false;
@@ -2411,6 +2462,8 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            save_custom_agent,
+            delete_custom_agent,
             native_app::native_attach,
             native_app::native_attach_term,
             native_app::native_input,
@@ -2955,14 +3008,14 @@ mod route_tests {
 
     #[test]
     fn an_older_remote_offers_claude_and_no_name() {
-        let r = agents_reply(false, None, false, None, || panic!("not local"));
+        let r = agents_reply(false, None, false, None, || panic!("not local"), vec![]);
         assert_eq!(r.agents, vec![maya_core::agents::claude()]);
         assert!(!r.names);
-        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"));
+        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"), vec![]);
         assert_eq!(r.agents.len(), 2);
         assert!(r.names);
-        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()]).names);
-        assert!(agents_reply(false, None, true, None, || panic!("not local")).worktrees);
+        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()], vec![]).names);
+        assert!(agents_reply(false, None, true, None, || panic!("not local"), vec![]).worktrees);
     }
 
     #[test]

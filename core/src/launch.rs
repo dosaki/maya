@@ -159,6 +159,10 @@ pub struct LaunchOptions {
     /// Where to open this session's terminal; None uses the Settings choice.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub terminal: Option<crate::config::NewSessionTerminal>,
+    /// The custom agent (its id) that starts the session, of kind `agent`;
+    /// None starts `agent`'s own binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
 }
 
 fn chosen(v: &Option<String>) -> Option<&str> {
@@ -645,16 +649,17 @@ pub fn agent_binary(name: &str) -> Option<PathBuf> {
 
 /// Runs the headless folder picker on `agent`; None on NONE, no match,
 /// timeout or any error.
-pub fn classify(agent: Harness, binary: &Path, model: Option<&str>, root: &Path, user_prompt: &str, dirs: &[String], cwd: &Path, timeout: Duration) -> Option<String> {
+pub fn classify(agent: Harness, program: &crate::program::Program, model: Option<&str>, root: &Path, user_prompt: &str, dirs: &[String], cwd: &Path, timeout: Duration) -> Option<String> {
     let _ = root; // the folders are in the prompt; the run itself happens in `cwd` (Maya's data folder)
-    let text = oneshot_text(agent, binary, model, &classifier_prompt(user_prompt, dirs), cwd, timeout)?;
+    let text = oneshot_text(agent, program, model, &classifier_prompt(user_prompt, dirs), cwd, timeout)?;
     pick_dir(&text, dirs)
 }
 
 /// One non-interactive turn of `agent` on `prompt`, run in `cwd`: its reply
 /// text; None on a failed start, a timeout, a failing exit or an unreadable reply.
-pub fn oneshot_text(agent: Harness, binary: &Path, model: Option<&str>, prompt: &str, cwd: &Path, timeout: Duration) -> Option<String> {
-    let mut child = crate::command(binary)
+pub fn oneshot_text(agent: Harness, program: &crate::program::Program, model: Option<&str>, prompt: &str, cwd: &Path, timeout: Duration) -> Option<String> {
+    let mut child = program
+        .command()
         .args(oneshot_args(agent, model, None, prompt))
         .current_dir(cwd)
         .env_clear()
@@ -667,11 +672,14 @@ pub fn oneshot_text(agent: Harness, binary: &Path, model: Option<&str>, prompt: 
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                // What the rc files left running would hold the pipe open.
+                program.end_leftovers(&child);
+                break;
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
             _ => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::program::kill_tree(&mut child);
                 return None;
             }
         }
@@ -680,7 +688,7 @@ pub fn oneshot_text(agent: Harness, binary: &Path, model: Option<&str>, prompt: 
     if !out.status.success() {
         return None;
     }
-    final_text(agent, &String::from_utf8_lossy(&out.stdout)).ok()
+    final_text(agent, program.after_start(&String::from_utf8_lossy(&out.stdout))).ok()
 }
 
 /// Prompt files older than this are removed whenever a new one is written.
@@ -747,7 +755,8 @@ pub fn applescript_run(cmd: &str) -> String {
 /// argument that is never read as an option: after `--`, or for
 /// Antigravity, whose Go flag parser has no `--`, as `--prompt-interactive="$p"`.
 /// `session_id` is Grok's `--session-id`, so Maya knows the new session's id.
-pub fn session_command(target: &Path, prompt_file: &Path, opts: &LaunchOptions, session_id: Option<&str>) -> String {
+/// `program` starts the agent: its binary by name, or a custom agent's command.
+pub fn session_command(target: &Path, prompt_file: &Path, opts: &LaunchOptions, session_id: Option<&str>, program: &crate::program::Program) -> String {
     let file = shell_single_quote(&prompt_file.to_string_lossy());
     let mut args = opts.flags();
     if opts.agent == Harness::ClaudeCode {
@@ -759,16 +768,12 @@ pub fn session_command(target: &Path, prompt_file: &Path, opts: &LaunchOptions, 
         args.push_str(&format!(" --session-id {}", shell_single_quote(id)));
     }
     let prompt = if opts.agent == Harness::Antigravity { " --prompt-interactive=\"$p\"" } else { " -- \"$p\"" };
-    // Kiro's interactive chat is a subcommand of its binary.
-    let program = match opts.agent {
-        Harness::Kiro => "kiro-cli chat",
-        agent => binary_name(agent),
-    };
+    let program = program.shell_line(opts.agent);
     format!("cd {} && p=\"$(cat {file})\" && rm -f {file} && {program}{args}{prompt}", shell_single_quote(&target.to_string_lossy()))
 }
 
 pub fn applescript_launch(target: &Path, prompt_file: &Path, opts: &LaunchOptions) -> String {
-    applescript_run(&session_command(target, prompt_file, opts, None))
+    applescript_run(&session_command(target, prompt_file, opts, None, &crate::program::Program::Binary(PathBuf::from(binary_name(opts.agent)))))
 }
 
 /// A random version-4 UUID, for Grok's `--session-id`.
@@ -826,6 +831,17 @@ mod tests {
     fn a_launch_without_worktree_decodes_as_off() {
         assert!(!serde_json::from_str::<LaunchOptions>(r#"{"agent":"claude-code"}"#).unwrap().worktree);
         assert!(serde_json::from_str::<LaunchOptions>(r#"{"agent":"claude-code","worktree":true}"#).unwrap().worktree);
+    }
+
+    #[test]
+    fn a_built_in_launch_serializes_without_a_custom_key() {
+        // An older Maya reads a built-in Start exactly as before.
+        let built_in = serde_json::to_string(&LaunchOptions { agent: Harness::Codex, ..Default::default() }).unwrap();
+        assert!(!built_in.contains("custom"), "{built_in}");
+        let custom = LaunchOptions { custom: Some("agent-1".into()), ..Default::default() };
+        let text = serde_json::to_string(&custom).unwrap();
+        assert!(text.contains(r#""custom":"agent-1""#), "{text}");
+        assert_eq!(serde_json::from_str::<LaunchOptions>(&text).unwrap(), custom);
     }
 
     #[cfg(unix)]
@@ -1128,9 +1144,35 @@ mod tests {
         assert!(n(&"x".repeat(61)).validate_shape().unwrap_err().contains("too long"));
     }
 
+    /// A built-in agent's program, as a terminal finds it by name.
+    fn bin(agent: Harness) -> crate::program::Program {
+        crate::program::Program::Binary(PathBuf::from(binary_name(agent)))
+    }
+
+    #[test]
+    fn a_built_in_session_line_is_unchanged() {
+        let o = LaunchOptions { agent: Harness::ClaudeCode, model: Some("sonnet".into()), ..Default::default() };
+        assert_eq!(session_command(Path::new("/r/a"), Path::new("/p/1.txt"), &o, None, &bin(Harness::ClaudeCode)), r#"cd '/r/a' && p="$(cat '/p/1.txt')" && rm -f '/p/1.txt' && claude --model sonnet -- "$p""#);
+        let kiro = opts(Harness::Kiro);
+        assert_eq!(session_command(Path::new("/r/a"), Path::new("/p/1.txt"), &kiro, None, &bin(Harness::Kiro)), r#"cd '/r/a' && p="$(cat '/p/1.txt')" && rm -f '/p/1.txt' && kiro-cli chat -- "$p""#);
+    }
+
+    #[test]
+    fn a_custom_agents_session_line_runs_through_the_shell() {
+        let o = LaunchOptions { agent: Harness::ClaudeCode, model: Some("sonnet".into()), ..Default::default() };
+        let program = crate::program::Program::Shell { shell: PathBuf::from("/bin/zsh"), command: "claude-max".into() };
+        let s = session_command(Path::new("/r/a"), Path::new("/p/1.txt"), &o, None, &program);
+        assert!(s.contains(r#"'/bin/zsh' -ic 'claude-max "$@"' maya-agent --model sonnet -- "$p""#), "{s}");
+        assert!(s.starts_with(r#"cd '/r/a' && p="$(cat '/p/1.txt')" && rm -f '/p/1.txt' && "#), "{s}");
+        // Kiro's chat subcommand follows the wrapper, as an argument to the command.
+        let kiro = crate::program::Program::Shell { shell: PathBuf::from("/bin/zsh"), command: "kiro-work".into() };
+        let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &opts(Harness::Kiro), None, &kiro);
+        assert!(s.ends_with(r#"&& '/bin/zsh' -ic 'kiro-work "$@"' maya-agent chat -- "$p""#), "{s}");
+    }
+
     #[test]
     fn each_agent_runs_its_binary_with_the_prompt() {
-        let line = |o: &LaunchOptions, id| session_command(Path::new("/r/a"), Path::new("/p/1.txt"), o, id);
+        let line = |o: &LaunchOptions, id| session_command(Path::new("/r/a"), Path::new("/p/1.txt"), o, id, &bin(o.agent));
         assert!(line(&opts(Harness::ClaudeCode), None).ends_with("&& claude -- \"$p\""));
         assert!(line(&opts(Harness::Codex), None).ends_with("&& codex -- \"$p\""));
         assert!(line(&opts(Harness::Antigravity), None).ends_with("&& agy --prompt-interactive=\"$p\""));
@@ -1145,7 +1187,7 @@ mod tests {
         // The prompt is never in the line itself: it is read from the file into
         // $p, and given after `--`, or as `--flag="$p"` for Go's flag parser.
         for agent in [Harness::ClaudeCode, Harness::Codex, Harness::Antigravity, Harness::Grok, Harness::Kiro] {
-            let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &opts(agent), None);
+            let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &opts(agent), None, &bin(agent));
             assert!(s.ends_with(" -- \"$p\"") || s.ends_with("--prompt-interactive=\"$p\""), "{s}");
         }
     }
@@ -1153,11 +1195,11 @@ mod tests {
     #[test]
     fn a_claude_name_is_single_quoted() {
         let o = LaunchOptions { name: Some("it's \"$(rm -rf ~)\"".into()), ..Default::default() };
-        let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &o, None);
+        let s = session_command(Path::new("/r"), Path::new("/p/1.txt"), &o, None, &bin(o.agent));
         assert!(s.ends_with(r#"&& claude -n 'it'\''s "$(rm -rf ~)"' -- "$p""#), "{s}");
         // The other agents take no name flag: Maya renames them later.
         let codex = LaunchOptions { agent: Harness::Codex, name: Some("x".into()), ..Default::default() };
-        assert!(!session_command(Path::new("/r"), Path::new("/p/1.txt"), &codex, None).contains(" -n "));
+        assert!(!session_command(Path::new("/r"), Path::new("/p/1.txt"), &codex, None, &bin(Harness::Codex)).contains(" -n "));
     }
 
     #[test]
@@ -1201,12 +1243,12 @@ mod tests {
     fn classify_uses_the_reply_and_ignores_none() {
         let t = tempfile::tempdir().unwrap();
         let bin = fake_binary(t.path(), r#"echo '{"type":"result","result":"b"}'"#);
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("b"));
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("b"));
         let bin = fake_binary(t.path(), r#"echo '{"type":"result","result":"NONE"}'"#);
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)), None);
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)), None);
         // Another agent's envelope is read the same way.
         let bin = fake_binary(t.path(), r#"echo '{"text":"sonarqube","stopReason":"end_turn"}'"#);
-        assert_eq!(classify(Harness::Grok, &bin, Some("grok-4.7"), t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("sonarqube"));
+        assert_eq!(classify(Harness::Grok, &crate::program::Program::Binary(bin.clone()), Some("grok-4.7"), t.path(), "p", &dirs(), t.path(), Duration::from_secs(5)).as_deref(), Some("sonarqube"));
     }
 
     #[cfg(unix)]
@@ -1218,7 +1260,7 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let bin = fake_binary(t.path(), r#"echo "{\"type\":\"result\",\"result\":\"$(basename "$(pwd)")\"}""#);
         let dirs = vec!["maya-data".to_string(), "other".to_string()];
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs, &data, Duration::from_secs(5)).as_deref(), Some("maya-data"));
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs, &data, Duration::from_secs(5)).as_deref(), Some("maya-data"));
     }
 
     #[cfg(unix)]
@@ -1227,8 +1269,65 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let bin = fake_binary(t.path(), "sleep 5; echo b");
         let start = Instant::now();
-        assert_eq!(classify(Harness::ClaudeCode, &bin, None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(1)), None);
+        assert_eq!(classify(Harness::ClaudeCode, &crate::program::Program::Binary(bin.clone()), None, t.path(), "p", &dirs(), t.path(), Duration::from_secs(1)), None);
         assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    /// A shell whose start-up prints `noise`, as an interactive shell's rc file may; no env change, so tests can run in parallel.
+    #[cfg(unix)]
+    fn with_noisy_home<T>(f: impl FnOnce(&Path) -> T) -> T {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(h.path().join("rc"), "echo noise\n").unwrap();
+        f(h.path())
+    }
+
+    #[cfg(unix)]
+    fn shell_program(script: &Path) -> crate::program::Program {
+        let dir = script.parent().unwrap();
+        let shell = dir.join("noisy-shell");
+        crate::test_script::write(&shell, &format!("#!/bin/sh\nexec /bin/bash --rcfile '{}' \"$@\"\n", dir.join("rc").display()));
+        crate::program::Program::Shell { shell, command: script.to_string_lossy().into_owned() }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oneshot_text_reads_a_shell_programs_reply_after_the_marker() {
+        with_noisy_home(|home| {
+            let bin = fake_binary(home, r#"echo '{"type":"result","result":"hello"}'"#);
+            let got = oneshot_text(Harness::ClaudeCode, &shell_program(&bin), None, "p", home, Duration::from_secs(10));
+            assert_eq!(got.as_deref(), Some("hello"));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oneshot_text_does_not_wait_for_a_job_the_rc_left_running() {
+        let h = tempfile::tempdir().unwrap();
+        std::fs::write(h.path().join("rc"), "echo noise\nsleep 20 &\n").unwrap();
+        let bin = fake_binary(h.path(), r#"echo '{"type":"result","result":"hello"}'"#);
+        let start = Instant::now();
+        let got = oneshot_text(Harness::ClaudeCode, &shell_program(&bin), None, "p", h.path(), Duration::from_secs(15));
+        assert_eq!(got.as_deref(), Some("hello"));
+        assert!(start.elapsed() < Duration::from_secs(8), "waited for the rc's job: {:?}", start.elapsed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oneshot_text_times_out_a_shell_program_and_its_agent() {
+        with_noisy_home(|home| {
+            let pidfile = home.join("pid");
+            let bin = fake_binary(home, &format!("echo $$ > '{}'\nsleep 30", pidfile.display()));
+            let start = Instant::now();
+            assert_eq!(oneshot_text(Harness::ClaudeCode, &shell_program(&bin), None, "p", home, Duration::from_secs(4)), None);
+            assert!(start.elapsed() < Duration::from_secs(8), "ended at the timeout, not at the agent's 30 s");
+            let pid: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+            let gone = (0..20).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: signal 0 only checks that the process exists.
+                unsafe { libc::kill(pid, 0) != 0 }
+            });
+            assert!(gone, "the agent outlived the timeout");
+        });
     }
 
     #[test]

@@ -271,7 +271,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn launch() -> Launch {
-        Launch { agent: Harness::Antigravity, binary: "agy".into(), model: None, cwd: "/tmp/maya-brain".into(), system_prompt: "You are Maya.".into(), resume: None, writable: vec![] }
+        Launch { agent: Harness::Antigravity, program: crate::program::Program::Binary("agy".into()), model: None, cwd: "/tmp/maya-brain".into(), system_prompt: "You are Maya.".into(), resume: None, writable: vec![] }
     }
 
     fn json_of(line: &str) -> Value {
@@ -520,7 +520,7 @@ mod tests {
         let bin = dir.join("agy");
         crate::test_script::write(&bin, &format!("#!/bin/sh\n{}", script.replace("$DIR", &dir.to_string_lossy())));
         let mut l = launch();
-        l.binary = bin;
+        l.program = crate::program::Program::Binary(bin);
         l.cwd = dir.join("work");
         (dir, l)
     }

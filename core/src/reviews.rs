@@ -601,11 +601,12 @@ pub fn render_prompt(template: &str, pr: &ReviewPr, checked_out: bool) -> String
 /// first (made under `clones_root`), with the user's own git credentials,
 /// then the agent in `dir` on the prompt file, as a new session named
 /// `session` (`-n` for Claude Code; the others get the name typed later, as
-/// `actions::start_session` does). With no steps (an old full clone) it is
-/// the agent alone.
-pub fn shell_command(agent: Harness, dir: &Path, clones_root: &Path, steps: &[Vec<String>], session: &str, prompt_file: &Path, grok_id: Option<&str>) -> String {
+/// `actions::start_session` does), started by `program`. With no steps (an
+/// old full clone) it is the agent alone.
+#[allow(clippy::too_many_arguments)]
+pub fn shell_command(agent: Harness, program: &crate::program::Program, dir: &Path, clones_root: &Path, steps: &[Vec<String>], session: &str, prompt_file: &Path, grok_id: Option<&str>) -> String {
     let opts = LaunchOptions { agent, name: Some(session.to_string()), ..Default::default() };
-    let start = crate::launch::session_command(dir, prompt_file, &opts, grok_id);
+    let start = crate::launch::session_command(dir, prompt_file, &opts, grok_id, program);
     if steps.is_empty() {
         return start;
     }
@@ -1004,7 +1005,7 @@ mod tests {
 
     /// `shell_command` for a review of `target`, as `actions::start_review` builds it.
     fn review_shell(agent: Harness, target: &ReviewTarget, clone_url: &str, session: &str, prompt_file: &Path, grok_id: Option<&str>) -> String {
-        shell_command(agent, &target.dir, target.clone_dir.parent().unwrap(), &git_steps(target, clone_url), session, prompt_file, grok_id)
+        shell_command(agent, &crate::program::terminal_program(agent, None).unwrap(), &target.dir, target.clone_dir.parent().unwrap(), &git_steps(target, clone_url), session, prompt_file, grok_id)
     }
 
     fn target(clone: bool, worktree_exists: bool, legacy: bool) -> ReviewTarget {

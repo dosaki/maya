@@ -307,15 +307,15 @@ pub(crate) fn execute_action(app: &AppHandle, action: &serde_json::Value) -> Res
         }
         "start" if action["scratch"].as_bool() == Some(true) => {
             let prompt = action["prompt"].as_str().unwrap_or("").to_string();
-            let brain = state.store.lock().unwrap().config.brain();
-            maya_core::actions::start_scratch(&crate::local(&state), prompt, launch::LaunchOptions { agent: brain, ..Default::default() })?;
+            let options = voice_start_options(&state.store.lock().unwrap().config, true);
+            maya_core::actions::start_scratch(&crate::local(&state), prompt, options)?;
             Ok("Started.".into())
         }
         "start" => {
             let dir = action["dir"].as_str().unwrap_or("").to_string();
             let prompt = action["prompt"].as_str().unwrap_or("").to_string();
-            let brain = state.store.lock().unwrap().config.brain();
-            start_session(app.clone(), state.clone(), Some(dir), prompt, launch::LaunchOptions { agent: brain, ..Default::default() }, machine)?;
+            let options = voice_start_options(&state.store.lock().unwrap().config, crate::is_local(&machine));
+            start_session(app.clone(), state.clone(), Some(dir), prompt, options, machine)?;
             Ok("Started.".into())
         }
         "review" => {
@@ -421,13 +421,14 @@ pub(crate) fn exchanges<'a>(turns: impl IntoIterator<Item = (&'a str, &'a str)>)
 /// Asks Maya's agent what `cmd` means. Speaks nothing and stores nothing:
 /// the desktop listener and a phone's request both act on the outcome.
 pub(crate) fn interpret_text(app: &AppHandle, cmd: &str, history: &[(String, String)]) -> Interpreted {
-    let (brain, model, maya_dir) = {
+    let (pick, model, maya_dir) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
-        (store.config.brain(), store.config.brain_model().map(String::from), store.claude_dir().join("maya"))
+        (store.config.brain_pick(), store.config.brain_model().map(String::from), store.claude_dir().join("maya"))
     };
+    let (brain, program) = (pick.agent, pick.program());
     let ctx = voice_context(app);
-    let Ok(binary) = launch::find_binary(brain) else {
+    let Ok(binary) = program else {
         return Interpreted::Say(format!("I can't find the {} command.", launch::binary_name(brain)));
     };
     match interpreter::run(brain, &binary, model.as_deref(), cmd, &ctx.cards, &ctx.prs, now_ms(), history, &maya_dir, interpreter::TIMEOUT) {
@@ -1397,8 +1398,29 @@ pub(crate) fn spoken_for(action: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// A voice start's options: Maya's agent, through her custom agent when
+/// she has one and the session starts on this machine. A custom agent's id
+/// belongs to this machine, so another machine starts its built-in agent.
+fn voice_start_options(config: &maya_core::config::Config, local: bool) -> launch::LaunchOptions {
+    let custom = config.brain_custom().filter(|_| local).map(|c| c.id.clone());
+    launch::LaunchOptions { agent: config.brain(), custom, ..Default::default() }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_voice_start_follows_a_custom_brain_only_on_this_machine() {
+        let codex = maya_core::custom_agent::CustomAgent { id: "agent-1".into(), command: "codex-work".into(), kind: maya_core::model::Harness::Codex, config_dir: None };
+        let mut config = maya_core::config::Config { agent: Some(maya_core::model::Harness::Codex), custom_agents: vec![codex], ..Default::default() };
+        assert_eq!(super::voice_start_options(&config, true).custom, None, "no custom brain picked");
+        config.agent_custom = Some("agent-1".into());
+        let here = super::voice_start_options(&config, true);
+        assert_eq!((here.agent, here.custom.as_deref()), (maya_core::model::Harness::Codex, Some("agent-1")));
+        // Ids belong to each machine: another one starts its built-in agent.
+        let there = super::voice_start_options(&config, false);
+        assert_eq!((there.agent, there.custom), (maya_core::model::Harness::Codex, None));
+    }
+
     #[test]
     fn a_long_reply_is_spoken_in_pieces_and_shown_whole() {
         let para = "This sentence is about forty characters. ".repeat(8);

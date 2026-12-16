@@ -37,6 +37,10 @@ pub struct RemoteBoard {
     pub commands: Option<Vec<crate::commands::AgentCommands>>,
     pub received_at: u64,
     pub connected: bool,
+    /// The custom agents a new session there can start, as its last board
+    /// said: it announced `CAP_CUSTOM_AGENTS`; `None` for an older Maya,
+    /// which would start the built-in agent instead.
+    pub custom_agents: Option<Vec<crate::custom_agent::CustomAgent>>,
 }
 
 /// Whether the assistant shown as `machine` is connected now.
@@ -54,6 +58,12 @@ pub fn terminal_choices_of(remotes: &[RemoteBoard], machine: &str) -> Option<cra
 /// it last sent them; `None` when its Maya is too old to send them.
 pub fn commands_of(remotes: &[RemoteBoard], machine: &str) -> Option<Vec<crate::commands::AgentCommands>> {
     remotes.iter().find(|b| b.machine == machine).and_then(|b| b.commands.clone())
+}
+
+/// The custom agents of the assistant shown as `machine`, as its board last
+/// listed them; `None` when its Maya is too old to start one.
+pub fn custom_agents_of(remotes: &[RemoteBoard], machine: &str) -> Option<Vec<crate::custom_agent::CustomAgent>> {
+    remotes.iter().find(|b| b.machine == machine).and_then(|b| b.custom_agents.clone())
 }
 
 /// Local cards first, then each machine's cards with `machine` set and
@@ -172,7 +182,7 @@ mod tests {
     }
 
     fn board(machine: &str, hostname: &str, ids: &[&str], received_at: u64, connected: bool) -> RemoteBoard {
-        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected }
+        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None }
     }
 
     #[test]
@@ -189,6 +199,15 @@ mod tests {
         assert_eq!(json["machinePlatform"], "macos");
         assert!(serde_json::to_value(&m[0]).unwrap().get("machinePlatform").is_none(), "a local card carries none");
         assert!(!m[1].stale);
+    }
+
+    #[test]
+    fn custom_agents_of_reads_the_machines_board() {
+        let max = crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind: Harness::ClaudeCode, config_dir: None };
+        let boards = vec![board("old", "h", &[], 0, true), RemoteBoard { custom_agents: Some(vec![max.clone()]), ..board("new", "h", &[], 0, true) }];
+        assert_eq!(custom_agents_of(&boards, "old"), None);
+        assert_eq!(custom_agents_of(&boards, "new"), Some(vec![max]));
+        assert_eq!(custom_agents_of(&boards, "nope"), None);
     }
 
     #[test]

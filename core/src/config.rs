@@ -1,3 +1,4 @@
+use crate::custom_agent::{CustomAgent, KINDS};
 use crate::model::Harness;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -203,6 +204,13 @@ pub struct Config {
     /// That agent's model id; "" means the agent's own default.
     #[serde(default)]
     pub agent_model: String,
+    /// The agents this machine runs through a shell command of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_agents: Vec<CustomAgent>,
+    /// The custom agent that powers Maya, when `agent` is its kind; None
+    /// runs the built-in agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_custom: Option<String>,
     /// The prompt a review session starts with; "" means the built-in one
     /// (`reviews::DEFAULT_REVIEW_PROMPT`).
     #[serde(default)]
@@ -636,20 +644,25 @@ pub fn validate_work_items(w: &WorkItemsConfig) -> Result<(), String> {
 /// the clock, never below a kept one, so a new tool never takes the id of a
 /// removed tool whose started items are still on file.
 fn assign_tool_ids(tools: &mut [CustomTool], now_ms: u64) {
-    let valid = |id: &str| id.strip_prefix("custom-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    assign_ids(tools.iter_mut().map(|t| &mut t.id).collect(), "custom-", now_ms);
+}
+
+/// `assign_tool_ids`' numbering for any list of ids with a prefix.
+fn assign_ids(mut ids: Vec<&mut String>, prefix: &str, now_ms: u64) {
+    let valid = |id: &str| id.strip_prefix(prefix).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
     let mut used: Vec<String> = Vec::new();
-    for t in tools.iter_mut() {
-        if valid(&t.id) && !used.contains(&t.id) {
-            used.push(t.id.clone());
+    for id in ids.iter_mut() {
+        if valid(id) && !used.contains(id) {
+            used.push(id.to_string());
         } else {
-            t.id.clear();
+            id.clear();
         }
     }
-    let kept = used.iter().filter_map(|id| id["custom-".len()..].parse::<u64>().ok()).max().unwrap_or(0);
+    let kept = used.iter().filter_map(|id| id[prefix.len()..].parse::<u64>().ok()).max().unwrap_or(0);
     let mut n = kept.max(now_ms.saturating_sub(1));
-    for t in tools.iter_mut().filter(|t| t.id.is_empty()) {
+    for id in ids.iter_mut().filter(|id| id.is_empty()) {
         n += 1;
-        t.id = format!("custom-{n}");
+        **id = format!("{prefix}{n}");
     }
 }
 
@@ -798,6 +811,8 @@ impl Default for Config {
             microphone: None,
             agent: None,
             agent_model: String::new(),
+            custom_agents: Vec::new(),
+            agent_custom: None,
             review_prompt: String::new(),
             action_prompt: String::new(),
             interpreter_model: None,
@@ -816,6 +831,23 @@ impl Default for Config {
             network: NetworkConfig::default(),
             work_items: WorkItemsConfig::default(),
         }
+    }
+}
+
+/// The brain's agent and the custom agent it runs through, if any: what
+/// `Config::brain_pick` takes from the config.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrainPick {
+    pub agent: Harness,
+    pub custom: Option<CustomAgent>,
+}
+
+impl BrainPick {
+    /// How Maya's own one-off runs start the brain: its custom agent's
+    /// command, else the brain's binary, which may ask the login shell.
+    /// Never call it under the store lock.
+    pub fn program(&self) -> Result<crate::program::Program, String> {
+        crate::program::program_for(self.agent, self.custom.as_ref())
     }
 }
 
@@ -849,6 +881,38 @@ impl Config {
     /// The agent that powers Maya; Claude Code until one is chosen.
     pub fn brain(&self) -> Harness {
         self.agent.unwrap_or(Harness::ClaudeCode)
+    }
+
+    /// The custom agent that powers Maya: the one `agent_custom` names, only
+    /// while it is of the brain's kind.
+    pub fn brain_custom(&self) -> Option<&CustomAgent> {
+        self.agent_custom.as_deref().and_then(|id| self.custom_agent(id)).filter(|a| a.kind == self.brain())
+    }
+
+    /// What starts the brain, cheap to take under the store lock; its
+    /// `program` may ask the login shell, so it is looked up after the lock.
+    pub fn brain_pick(&self) -> BrainPick {
+        BrainPick { agent: self.brain(), custom: self.brain_custom().cloned() }
+    }
+
+    pub fn custom_agent(&self, id: &str) -> Option<&CustomAgent> {
+        self.custom_agents.iter().find(|a| a.id == id)
+    }
+
+    /// Trims the custom agents as typed: drops a blank command or a kind a
+    /// custom agent cannot be, numbers the rest like `assign_tool_ids` with
+    /// the `agent-` prefix, and clears `agent_custom` when its agent is gone
+    /// or is not of the brain's kind (as Settings shows it).
+    pub fn normalize_custom_agents(&mut self, now_ms: u64) {
+        for a in &mut self.custom_agents {
+            a.command = a.command.trim().to_string();
+            a.config_dir = a.config_dir.take().map(|d| d.trim().to_string()).filter(|d| !d.is_empty());
+        }
+        self.custom_agents.retain(|a| !a.command.is_empty() && KINDS.contains(&a.kind));
+        assign_ids(self.custom_agents.iter_mut().map(|a| &mut a.id).collect(), "agent-", now_ms);
+        if self.agent_custom.is_some() && self.brain_custom().is_none() {
+            self.agent_custom = None;
+        }
     }
 
     /// Maya's agent's model, or None for the agent's own default.
@@ -1103,6 +1167,104 @@ mod tests {
         assert_eq!(ids(&["custom-1", ""], 1000), ["custom-1", "custom-1000"]);
         assert_eq!(ids(&["", "custom-7"], 5), ["custom-8", "custom-7"], "never below a kept id");
         assert_eq!(ids(&["custom-", "custom-x"], 1000), ["custom-1000", "custom-1001"]);
+    }
+
+    fn agent(id: &str, command: &str, kind: Harness) -> CustomAgent {
+        CustomAgent { id: id.into(), command: command.into(), kind, config_dir: None }
+    }
+
+    #[test]
+    fn custom_agents_default_to_none_and_round_trip_in_camel_case() {
+        let older: Config = serde_json::from_str(r#"{"completedTimeoutMinutes":5}"#).unwrap();
+        assert!(older.custom_agents.is_empty() && older.agent_custom.is_none());
+        let text = r#"{"customAgents":[{"id":"agent-1","command":"claude-max","kind":"claude-code","configDir":"/h/.claude-max"}],"agentCustom":"agent-1"}"#;
+        let c: Config = serde_json::from_str(&format!(r#"{{"completedTimeoutMinutes":5,{}"#, &text[1..])).unwrap();
+        assert_eq!(c.custom_agents, vec![CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind: Harness::ClaudeCode, config_dir: Some("/h/.claude-max".into()) }]);
+        assert_eq!(c.agent_custom.as_deref(), Some("agent-1"));
+        let out = serde_json::to_string(&c).unwrap();
+        assert!(out.contains(r#""customAgents":[{"id":"agent-1","command":"claude-max","kind":"claude-code","configDir":"/h/.claude-max"}]"#) && out.contains(r#""agentCustom":"agent-1""#), "{out}");
+        let none = serde_json::to_string(&Config::default()).unwrap();
+        assert!(!none.contains("customAgents") && !none.contains("agentCustom"), "{none}");
+    }
+
+    #[test]
+    fn normalize_custom_agents_trims_drops_and_numbers() {
+        let mut c = Config::default();
+        c.custom_agents = vec![
+            agent("", " claude-max ", Harness::ClaudeCode),
+            agent("", "", Harness::Codex),
+            agent("", "oc", Harness::OpenCode),
+            agent("agent-7", "grok-w", Harness::Grok),
+            agent("agent-7", "x", Harness::Kiro),
+        ];
+        c.normalize_custom_agents(100);
+        let got: Vec<(&str, &str)> = c.custom_agents.iter().map(|a| (a.id.as_str(), a.command.as_str())).collect();
+        assert_eq!(got, [("agent-100", "claude-max"), ("agent-7", "grok-w"), ("agent-101", "x")]);
+    }
+
+    #[test]
+    fn a_new_custom_agent_never_takes_an_id_used_before() {
+        let ids = |given: &[&str], now: u64| {
+            let mut c = Config::default();
+            c.custom_agents = given.iter().map(|id| agent(id, "a", Harness::Codex)).collect();
+            c.normalize_custom_agents(now);
+            c.custom_agents.into_iter().map(|a| a.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&["", "agent-2", "agent-2", "Bad Id!"], 1000), ["agent-1000", "agent-2", "agent-1001", "agent-1002"]);
+        assert_eq!(ids(&["agent-1", ""], 1000), ["agent-1", "agent-1000"]);
+        assert_eq!(ids(&["", "agent-7"], 5), ["agent-8", "agent-7"], "never below a kept id");
+        assert_eq!(ids(&["custom-3", ""], 1000), ["agent-1000", "agent-1001"], "a tool's prefix is not an agent's");
+    }
+
+    #[test]
+    fn agent_custom_is_cleared_when_its_agent_is_gone() {
+        let mut c = Config::default();
+        c.custom_agents = vec![agent("agent-1", "claude-max", Harness::ClaudeCode)];
+        c.agent_custom = Some("agent-1".into());
+        c.normalize_custom_agents(100);
+        assert_eq!(c.agent_custom.as_deref(), Some("agent-1"));
+        c.custom_agents.clear();
+        c.normalize_custom_agents(100);
+        assert_eq!(c.agent_custom, None);
+    }
+
+    #[test]
+    fn agent_custom_is_cleared_when_its_kind_is_not_the_brains() {
+        let mut c = Config { custom_agents: vec![agent("agent-1", "cx", Harness::Codex)], agent_custom: Some("agent-1".into()), agent: Some(Harness::Codex), ..Default::default() };
+        c.normalize_custom_agents(100);
+        assert_eq!(c.agent_custom.as_deref(), Some("agent-1"));
+        c.agent = Some(Harness::ClaudeCode);
+        c.normalize_custom_agents(100);
+        assert_eq!(c.agent_custom, None);
+    }
+
+    #[test]
+    fn brain_pick_takes_the_brain_and_its_custom_agent_without_a_lookup() {
+        let mut c = Config { custom_agents: vec![agent("agent-1", "claude-max", Harness::ClaudeCode)], agent_custom: Some("agent-1".into()), ..Default::default() };
+        let pick = c.brain_pick();
+        assert_eq!((pick.agent, pick.custom.as_ref().map(|a| a.command.as_str())), (Harness::ClaudeCode, Some("claude-max")));
+        #[cfg(unix)]
+        assert!(matches!(pick.program(), Ok(crate::program::Program::Shell { command, .. }) if command == "claude-max"));
+        c.agent_custom = None;
+        assert_eq!(c.brain_pick().custom, None);
+    }
+
+    #[test]
+    fn brain_custom_needs_the_same_kind() {
+        let mut c = Config::default();
+        c.custom_agents = vec![agent("agent-1", "cx", Harness::Codex)];
+        c.agent_custom = Some("agent-1".into());
+        c.agent = Some(Harness::ClaudeCode);
+        assert!(c.brain_custom().is_none());
+        c.agent = Some(Harness::Codex);
+        assert_eq!(c.brain_custom().map(|a| a.id.as_str()), Some("agent-1"));
+        assert_eq!(c.custom_agent("agent-1").map(|a| a.command.as_str()), Some("cx"));
+        assert!(c.custom_agent("agent-2").is_none());
+    }
+
+    #[test]
+    fn label_names_command_and_kind() {
+        assert_eq!(agent("agent-1", "claude-max", Harness::ClaudeCode).label(), "claude-max · Claude Code");
     }
 
     #[test]

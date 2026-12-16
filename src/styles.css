@@ -416,6 +416,7 @@ body { margin: 0; background: var(--bg); }
 .card__btn--primary { background: var(--gold); border-color: var(--gold); color: var(--on-gold); font-weight: 600; }
 .card__btn--primary:hover { background: var(--gold-bright); border-color: var(--gold-bright); }
 .modal { position: fixed; inset: 0; z-index: 30; display: flex; align-items: center; justify-content: center; }
+.customagent { z-index: 35; }
 .modal--anchored { display: block; }
 .modal--anchored .modal__panel { position: absolute; }
 .modal--edge .modal__panel { border-color: var(--gold-deep); }

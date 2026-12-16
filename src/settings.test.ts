@@ -112,7 +112,7 @@ describe("renderSettings", () => {
     const el = renderSettings({ ...voiceBase, agents, agent: "grok", agentModel: "grok-4.7" }, h);
     expect(el.querySelector(".settings__section .settings__title")?.textContent).toBe("General");
     const agent = el.querySelector<HTMLSelectElement>("select[name=agent]")!;
-    expect([...agent.options].map((o) => o.textContent)).toEqual(["Claude Code", "Grok Build"]);
+    expect([...agent.options].map((o) => o.textContent)).toEqual(["Claude Code", "Grok Build", "Custom…"]);
     expect(agent.value).toBe("grok");
     const model = el.querySelector<HTMLSelectElement>("select[name=agentModel]")!;
     expect([...model.options].map((o) => o.value)).toEqual(["", "grok-4.7"]);
@@ -130,7 +130,7 @@ describe("renderSettings", () => {
   it("keeps a chosen agent that is not installed selected, with only the Default model", () => {
     const el = renderSettings({ ...voiceBase, agents, agent: "codex", agentModel: "gpt-5" }, handlers());
     const agent = el.querySelector<HTMLSelectElement>("select[name=agent]")!;
-    expect([...agent.options].map((o) => o.textContent)).toEqual(["Claude Code", "Grok Build", "Codex (not installed)"]);
+    expect([...agent.options].map((o) => o.textContent)).toEqual(["Claude Code", "Grok Build", "Codex (not installed)", "Custom…"]);
     expect(agent.value).toBe("codex");
     const model = el.querySelector<HTMLSelectElement>("select[name=agentModel]")!;
     expect([...model.options].map((o) => o.value)).toEqual([""]);
@@ -152,7 +152,7 @@ describe("renderSettings", () => {
     expect(el.querySelector<HTMLSelectElement>("select[name=agentModel]")!.value).toBe("");
     const early = renderSettings({ ...voiceBase, agents: [], agent: null }, handlers());
     expect(el.querySelector("select[name=interpreterModel]")).toBeNull();
-    expect([...early.querySelector<HTMLSelectElement>("select[name=agent]")!.options].map((o) => o.value)).toEqual(["claude-code"]);
+    expect([...early.querySelector<HTMLSelectElement>("select[name=agent]")!.options].map((o) => o.value)).toEqual(["claude-code", "new-custom"]);
   });
 
   it("offers the review prompt with the built-in one as placeholder", () => {
@@ -1474,9 +1474,9 @@ describe("nextNetworkRole", () => {
 describe("General, Keyboard, Notifications and Debug in the card design", () => {
   const titles = (el: HTMLElement, key: string) => [...el.querySelectorAll(`.settings__section--${key} .settings__group-title`)].map((t) => t.textContent);
 
-  it("groups General as Agent, Appearance and Updates, with the agent hint as the Agent row's help", () => {
+  it("groups General as Agent, Custom agents, Appearance and Updates, with the agent hint as the Agent row's help", () => {
     const el = renderSettings({ ...voiceBase, version: "0.18.0", updatesOn: true, updateStatus: "Up to date." }, { ...handlers(), onCheckUpdates: vi.fn() });
-    expect(titles(el, "general")).toEqual(["Agent", "Appearance", "Updates"]);
+    expect(titles(el, "general")).toEqual(["Agent", "Custom agents", "Appearance", "Updates"]);
     const agentRow = el.querySelector("select[name=agent]")!.closest(".settings__row")!;
     expect(agentRow.querySelector(".settings__help")?.textContent).toContain("voice commands");
     const version = el.querySelector(".settings__version")!;

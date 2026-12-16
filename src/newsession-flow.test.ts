@@ -963,3 +963,294 @@ describe("New session buttons while they wait", () => {
 });
 
 afterEach(() => resetPendingForTests());
+
+describe("New session custom agents", () => {
+  const codex = { harness: "codex", models: [{ id: "gpt-5.5", label: "GPT-5.5", efforts: ["low"] }], efforts: ["low"], modes: ["read-only"] };
+  const max = { id: "c1", command: "claude-max", kind: "claude-code", configDir: "/Users/me/.claude-max" };
+  const work = { id: "c2", command: "codex-work", kind: "codex" };
+  const agentSelect = () => document.querySelector<HTMLSelectElement>("select[name=agent]");
+  const labels = () => [...agentSelect()!.options].map((o) => o.textContent);
+  const picked = () => {
+    const s = agentSelect()!;
+    return s.options[s.selectedIndex]?.value;
+  };
+  const pick = async (value: string) => {
+    const s = agentSelect()!;
+    s.value = value;
+    s.dispatchEvent(new Event("change"));
+    await flush();
+  };
+
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="modal-host"></div><div id="toast" class="toast" hidden></div>';
+    invoke.mockReset();
+  });
+  afterEach(() => {
+    closeNewSession();
+    document.querySelector<HTMLButtonElement>(".customagent button[data-action=cancel]")?.click();
+  });
+
+  it("the agent select lists custom agents and Custom… on this machine", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true, custom: [max] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    expect(labels()).toEqual(["Claude Code", "claude-max · Claude Code", "Custom…"]);
+    expect(picked()).toBe("claude-code");
+  });
+
+  it("shows Custom… alone beside Claude Code, since it is a choice", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true, custom: [] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    expect(labels()).toEqual(["Claude Code", "Custom…"]);
+  });
+
+  it("the phone's form offers no Custom…", async () => {
+    setLocalMachine(false);
+    try {
+      invoke.mockImplementation((cmd: string, args?: { machine?: string }) => {
+        if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "laptop", platform: "macos", connected: true }, { name: "mini", hostname: "mini", platform: "linux", connected: true }]);
+        if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+        // The laptop's Maya lists its custom agents; the mini's is older and sends none.
+        if (cmd === "list_agents") return Promise.resolve(args?.machine === "laptop" ? { agents: [CLAUDE_AGENT], names: true, custom: [max] } : { agents: [CLAUDE_AGENT], names: true });
+        if (cmd === "get_config") return Promise.resolve({});
+        return Promise.reject(new Error("unexpected " + cmd));
+      });
+      await openNewSession();
+      await flush();
+      await flush();
+      expect(labels()).toEqual(["Claude Code", "claude-max · Claude Code"]);
+      const machine = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
+      machine.value = "mini";
+      machine.dispatchEvent(new Event("change"));
+      await flush();
+      await flush();
+      // Claude Code alone is no choice.
+      expect(agentSelect()).toBeNull();
+    } finally {
+      setLocalMachine(true);
+    }
+  });
+
+  it("offers no Custom… for another machine", async () => {
+    invoke.mockImplementation((cmd: string, args?: { machine?: string }) => {
+      if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "laptop", platform: "macos", connected: true }]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve(args?.machine === "laptop" ? { agents: [CLAUDE_AGENT], names: true, custom: [work] } : { agents: [CLAUDE_AGENT], names: true, custom: [max] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    const machine = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
+    machine.value = "laptop";
+    machine.dispatchEvent(new Event("change"));
+    await flush();
+    await flush();
+    expect(labels()).toEqual(["Claude Code", "codex-work · Codex"]);
+  });
+
+  it("a custom pick sends its id and kind", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT, codex], names: true, custom: [work] });
+      if (cmd === "start_session") return new Promise(() => {});
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    await pick("custom:c2");
+    expect(picked()).toBe("custom:c2");
+    // The options follow the agent's kind: Codex's models.
+    const model = document.querySelector<HTMLSelectElement>("select[name=model]")!;
+    expect([...model.options].map((o) => o.value)).toEqual(["", "gpt-5.5"]);
+    document.querySelector<HTMLSelectElement>("select[name=dir]")!.value = "a";
+    const ta = document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!;
+    ta.value = "fix ci";
+    ta.dispatchEvent(new Event("input"));
+    document.querySelector<HTMLButtonElement>("button[data-action=start]")!.click();
+    expect(invoke).toHaveBeenCalledWith("start_session", { dir: "a", prompt: "fix ci", options: expect.objectContaining({ agent: "codex", custom: "c2" }), machine: "" });
+  });
+
+  it("a built-in pick sends no custom id", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT, codex], names: true, custom: [work] });
+      if (cmd === "start_session") return new Promise(() => {});
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    await pick("custom:c2");
+    await pick("codex");
+    document.querySelector<HTMLSelectElement>("select[name=dir]")!.value = "a";
+    const ta = document.querySelector<HTMLTextAreaElement>("textarea[name=prompt]")!;
+    ta.value = "fix ci";
+    ta.dispatchEvent(new Event("input"));
+    document.querySelector<HTMLButtonElement>("button[data-action=start]")!.click();
+    const call = invoke.mock.calls.find(([cmd]) => cmd === "start_session")!;
+    expect((call[1] as { options: Record<string, unknown> }).options.agent).toBe("codex");
+    expect("custom" in (call[1] as { options: Record<string, unknown> }).options).toBe(false);
+  });
+
+  it("the board note shows for a custom Claude agent with its own config folder", async () => {
+    const plain = { id: "c3", command: "claude-work", kind: "claude-code" };
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true, custom: [max, plain] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    const note = () => document.querySelector(".newsession__board-note")?.textContent ?? null;
+    expect(note()).toBeNull();
+    await pick("custom:c1");
+    expect(note()).toBe("Sessions started with claude-max won't show on the board yet.");
+    await pick("custom:c3");
+    expect(note()).toBeNull();
+  });
+
+  it("cancelling the Custom form goes back to the previous agent", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT, codex], names: true, custom: [] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    await pick("codex");
+    await pick("new-custom");
+    expect(document.querySelector(".customagent")).not.toBeNull();
+    // The New session form stays as it was under the Custom form.
+    expect(picked()).toBe("codex");
+    // Escape closes the Custom form only.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flush();
+    expect(document.querySelector(".customagent")).toBeNull();
+    expect(document.querySelector("select[name=agent]")).not.toBeNull();
+    expect(picked()).toBe("codex");
+    expect(invoke).not.toHaveBeenCalledWith("save_custom_agent", expect.anything());
+  });
+
+  it("opens on Maya's custom agent when this machine lists it", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT, codex], names: true, custom: [max, work] });
+      if (cmd === "get_config") return Promise.resolve({ agent: "claude-code", agentCustom: "c1" });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    expect(picked()).toBe("custom:c1");
+    expect(document.querySelector(".newsession__board-note")?.textContent).toBe("Sessions started with claude-max won't show on the board yet.");
+  });
+
+  it("opens on the brain's kind when this machine does not list its custom agent", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT, codex], names: true, custom: [max] });
+      if (cmd === "get_config") return Promise.resolve({ agent: "codex", agentCustom: "gone" });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    expect(picked()).toBe("codex");
+  });
+
+  it("opens on the brain's kind on another machine, even one listing the same id", async () => {
+    invoke.mockImplementation((cmd: string, args?: { machine?: string }) => {
+      if (cmd === "list_machines") return Promise.resolve([{ name: "laptop", hostname: "laptop", platform: "macos", connected: true }]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      // The laptop's c2 is its own agent, not this machine's brain.
+      if (cmd === "list_agents") return Promise.resolve(args?.machine === "laptop" ? { agents: [CLAUDE_AGENT, codex], names: true, custom: [work] } : { agents: [CLAUDE_AGENT, codex], names: true, custom: [work] });
+      if (cmd === "get_config") return Promise.resolve({ agent: "codex", agentCustom: "c2" });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    expect(picked()).toBe("custom:c2");
+    const machine = document.querySelector<HTMLSelectElement>("select[name=machine]")!;
+    machine.value = "laptop";
+    machine.dispatchEvent(new Event("change"));
+    await flush();
+    await flush();
+    expect(picked()).toBe("codex");
+  });
+
+  it("a late repaint leaves the focus in the Custom form", async () => {
+    let dirs: (v: string[]) => void = () => {};
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return new Promise((r) => { dirs = r; });
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true, custom: [] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    void openNewSession();
+    await flush();
+    await pick("new-custom");
+    const command = document.querySelector<HTMLInputElement>(".customagent input[name=command]")!;
+    expect(document.activeElement).toBe(command);
+    dirs(["a"]);
+    await flush();
+    await flush();
+    expect(document.querySelector("select[name=dir] option[value=a]")).not.toBeNull();
+    expect(document.activeElement).toBe(command);
+  });
+
+  it("still puts the focus in the Prompt when opened from a button", async () => {
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true, custom: [] });
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    const plus = document.createElement("button");
+    document.body.append(plus);
+    plus.focus();
+    await openNewSession();
+    await flush();
+    expect(document.activeElement).toBe(document.querySelector("textarea[name=prompt]"));
+    plus.remove();
+  });
+
+  it("saving the Custom form lists the agents again and picks the new one", async () => {
+    let custom: unknown[] = [];
+    invoke.mockImplementation((cmd: string) => {
+      if (cmd === "list_machines") return Promise.resolve([]);
+      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
+      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT, codex], names: true, custom });
+      if (cmd === "save_custom_agent") {
+        custom = [work];
+        return Promise.resolve({ agent: work });
+      }
+      return Promise.reject(new Error("unexpected " + cmd));
+    });
+    await openNewSession();
+    await flush();
+    await pick("new-custom");
+    const input = document.querySelector<HTMLInputElement>(".customagent input[name=command]")!;
+    input.value = "codex-work";
+    document.querySelector<HTMLButtonElement>(".customagent button[data-action=save]")!.click();
+    await flush();
+    await flush();
+    await flush();
+    expect(document.querySelector(".customagent")).toBeNull();
+    expect(labels()).toEqual(["Claude Code", "Codex", "codex-work · Codex", "Custom…"]);
+    expect(picked()).toBe("custom:c2");
+  });
+});

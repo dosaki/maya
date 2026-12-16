@@ -913,15 +913,16 @@ pub(crate) fn pick_session(app: AppHandle, task: String, candidates: Vec<Candida
         return None;
     }
     let state = app.state::<AppState>();
-    let (brain, model, maya_dir) = {
+    let (pick, model, maya_dir) = {
         let store = state.store.lock().unwrap();
         let c = &store.config;
-        (c.brain(), c.brain_model().map(String::from), store.claude_dir().join("maya"))
+        (c.brain_pick(), c.brain_model().map(String::from), store.claude_dir().join("maya"))
     };
+    let (brain, program) = (pick.agent, pick.program());
     // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
-    let answer = launch::find_binary(brain)
+    let answer = program
         .ok()
-        .and_then(|binary| launch::oneshot_text(brain, &binary, model.as_deref(), &session_pick::pick_prompt(&task, &candidates), &maya_dir, launch::CLASSIFIER_TIMEOUT))
+        .and_then(|program| launch::oneshot_text(brain, &program, model.as_deref(), &session_pick::pick_prompt(&task, &candidates), &maya_dir, launch::CLASSIFIER_TIMEOUT))
         .and_then(|reply| session_pick::parse_pick(&reply, &candidates));
     if answer.is_none() {
         log::line("app", "my work: Maya picked no running session for a to-do");
