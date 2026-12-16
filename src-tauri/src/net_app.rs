@@ -12,7 +12,7 @@ use crate::net::promote;
 use crate::net::merge;
 use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
-use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_custom, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
 use crate::net::AssistantLink;
 use crate::config::{self, NetworkRole};
@@ -714,12 +714,12 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
             },
             Target::Machine => match machine {
                 Some(m) => {
-                    if let Some(agent) = agent_of(&kind) {
+                    if let (Some(agent), false) = (agent_of(&kind), matches!(kind, CommandKind::Start { .. })) {
                         check_remote_agent(agent, &merge::agents_of(&crate::remote_boards(&state), m), m)?;
                     }
                     if let CommandKind::Start { options, .. } = &kind {
                         let boards = crate::remote_boards(&state);
-                        check_remote_custom(options.custom.as_deref(), &merge::custom_agents_of(&boards, m), m)?;
+                        check_remote_start(options, &merge::agents_of(&boards, m), &merge::custom_agents_of(&boards, m), m)?;
                         check_remote_worktree(options, merge::worktrees_of(&boards, m), m)?;
                         check_remote_terminal(options.terminal, &merge::terminal_choices_of(&boards, m), merge::is_connected(&boards, m), m)?;
                     }

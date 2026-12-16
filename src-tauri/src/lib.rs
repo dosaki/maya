@@ -114,7 +114,7 @@ use config::Config;
 use listener::VoiceState;
 use maya_core::agents;
 use maya_core::config::GitProvider;
-use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_custom, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_start, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
 use model::{Card, Harness};
 use net::merge;
 use net::protocol::CommandKind;
@@ -1998,8 +1998,7 @@ fn start_session(app: AppHandle, state: TauriState<AppState>, dir: Option<String
         options.validate_shape()?;
         let machine = machine.unwrap();
         let boards = remote_boards(&state);
-        check_remote_agent(options.agent, &merge::agents_of(&boards, &machine), &machine)?;
-        check_remote_custom(options.custom.as_deref(), &merge::custom_agents_of(&boards, &machine), &machine)?;
+        check_remote_start(&options, &merge::agents_of(&boards, &machine), &merge::custom_agents_of(&boards, &machine), &machine)?;
         check_remote_worktree(&options, merge::worktrees_of(&boards, &machine), &machine)?;
         check_remote_terminal(options.terminal, &merge::terminal_choices_of(&boards, &machine), merge::is_connected(&boards, &machine), &machine)?;
         return route_data(&app, &machine, start_kind_for(dir, prompt, options)).map(|result| Started { result, native_term: None });

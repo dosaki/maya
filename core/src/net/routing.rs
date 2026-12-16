@@ -93,6 +93,16 @@ pub fn agents_reply(local: bool, remote: Option<Vec<AgentInfo>>, remote_worktree
     }
 }
 
+/// Whether `machine` can start what `options` ask for: a custom agent it
+/// lists (whose kind's own binary it need not have: the remote checks the
+/// kind itself), else a built-in agent it has installed.
+pub fn check_remote_start(options: &LaunchOptions, remote_agents: &Option<Vec<AgentInfo>>, remote_custom: &Option<Vec<CustomAgent>>, machine: &str) -> Result<(), String> {
+    match options.custom.as_deref() {
+        Some(id) => check_remote_custom(Some(id), remote_custom, machine),
+        None => check_remote_agent(options.agent, remote_agents, machine),
+    }
+}
+
 /// An older Maya drops the custom agent and starts the built-in one: refuse instead.
 pub fn check_remote_custom(custom: Option<&str>, remote: &Option<Vec<CustomAgent>>, machine: &str) -> Result<(), String> {
     let Some(id) = custom else { return Ok(()) };
@@ -351,6 +361,19 @@ mod tests {
         assert_eq!(check_remote_custom(Some("agent-9"), &Some(vec![max()]), "laptop").unwrap_err(), "That custom agent is not on laptop.");
         assert_eq!(check_remote_custom(Some("agent-1"), &Some(vec![]), "laptop").unwrap_err(), "That custom agent is not on laptop.");
         assert!(check_remote_custom(Some("agent-1"), &Some(vec![max()]), "laptop").is_ok());
+    }
+
+    #[test]
+    fn check_remote_start_trusts_a_custom_agent_over_the_built_in_list() {
+        let custom = |id: Option<&str>, agent| LaunchOptions { agent, custom: id.map(String::from), ..Default::default() };
+        let grok_only = Some(vec![agent(Harness::Grok)]);
+        let codex_max = crate::custom_agent::CustomAgent { kind: Harness::Codex, ..max() };
+        // Codex is not installed there, but its custom agent's command starts it.
+        assert!(check_remote_start(&custom(Some("agent-1"), Harness::Codex), &grok_only, &Some(vec![codex_max]), "laptop").is_ok());
+        assert_eq!(check_remote_start(&custom(None, Harness::Codex), &grok_only, &Some(vec![]), "laptop").unwrap_err(), "That agent is not installed on laptop.");
+        assert_eq!(check_remote_start(&custom(None, Harness::Codex), &None, &None, "laptop").unwrap_err(), "laptop runs an older Maya that can only start Claude Code.");
+        assert_eq!(check_remote_start(&custom(Some("agent-1"), Harness::ClaudeCode), &None, &None, "laptop").unwrap_err(), "laptop runs an older Maya that cannot start custom agents.");
+        assert_eq!(check_remote_start(&custom(Some("agent-9"), Harness::ClaudeCode), &grok_only, &Some(vec![max()]), "laptop").unwrap_err(), "That custom agent is not on laptop.");
     }
 
     #[test]

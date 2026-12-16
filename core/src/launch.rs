@@ -829,6 +829,17 @@ mod tests {
         assert!(serde_json::from_str::<LaunchOptions>(r#"{"agent":"claude-code","worktree":true}"#).unwrap().worktree);
     }
 
+    #[test]
+    fn a_built_in_launch_serializes_without_a_custom_key() {
+        // An older Maya reads a built-in Start exactly as before.
+        let built_in = serde_json::to_string(&LaunchOptions { agent: Harness::Codex, ..Default::default() }).unwrap();
+        assert!(!built_in.contains("custom"), "{built_in}");
+        let custom = LaunchOptions { custom: Some("agent-1".into()), ..Default::default() };
+        let text = serde_json::to_string(&custom).unwrap();
+        assert!(text.contains(r#""custom":"agent-1""#), "{text}");
+        assert_eq!(serde_json::from_str::<LaunchOptions>(&text).unwrap(), custom);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_scratch_folder_is_a_maya_folder_under_tmp() {
