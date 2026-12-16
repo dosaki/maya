@@ -45,6 +45,29 @@ describe("custom agent form", () => {
     expect(result).toBeNull();
   });
 
+  it("cannot be closed while a save is in flight, and resolves with its result", async () => {
+    const saved = { agent: { id: "agent-1", command: "claude-max", kind: "claude-code" } };
+    let answer!: (v: unknown) => void;
+    invoke.mockReturnValue(new Promise((r) => (answer = r)));
+    let result: unknown = "pending";
+    void openCustomAgentForm().then((r) => (result = r));
+    q<HTMLInputElement>("input[name=command]").value = "claude-max";
+    q<HTMLButtonElement>("button[data-action=save]").click();
+    await flush();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    q<HTMLElement>(".modal__backdrop").click();
+    q<HTMLButtonElement>(".modal__close").click();
+    q<HTMLButtonElement>("button[data-action=cancel]").click();
+    await flush();
+    expect(result).toBe("pending");
+    expect(document.querySelector(".customagent")).not.toBeNull();
+    answer(saved);
+    await flush();
+    await flush();
+    expect(result).toEqual(saved);
+    expect(document.querySelector(".customagent")).toBeNull();
+  });
+
   it("Cancel resolves null", async () => {
     const done = openCustomAgentForm();
     q<HTMLButtonElement>("button[data-action=cancel]").click();

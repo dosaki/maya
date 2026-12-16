@@ -55,12 +55,19 @@ export function renderFirstRun(m: FirstRunModel, h: FirstRunHandlers): HTMLEleme
   head.append(titles);
   panel.append(head);
   const body = el("div", "modal__setup");
+  const chosenCustom = m.custom ? (m.customAgents ?? []).find((c) => c.id === m.custom) : undefined;
+  // With no agent installed, Continue saves Claude Code unless a custom agent is picked.
+  const goLabel = (custom: boolean) => (m.agents?.length === 0 && !custom ? "Continue with Claude Code" : "Continue");
+  let go: HTMLButtonElement | undefined;
   if (m.agents === null) {
     body.append(el("p", "", "Looking for agents on this machine…"));
-  } else if (m.agents.length === 0) {
-    body.append(el("p", "", "None of the agents Maya can use is installed: Claude Code, Codex, Antigravity, Grok Build, Kiro CLI or OpenCode. Install one, then pick it in Settings."));
   } else {
-    body.append(el("p", "", "It interprets your voice commands, picks folders for 'Let Maya choose', and is the default for new and resumed sessions and reviews. You can change it in Settings."));
+    if (m.agents.length === 0) {
+      body.append(el("p", "", "None of the agents Maya can use is installed: Claude Code, Codex, Antigravity, Grok Build, Kiro CLI or OpenCode. Install one, then pick it in Settings."));
+    } else {
+      body.append(el("p", "", "It interprets your voice commands, picks folders for 'Let Maya choose', and is the default for new and resumed sessions and reviews. You can change it in Settings."));
+    }
+    // A command of your own (Custom…) is offered even when no agent is found by name.
     const list = el("div", "resume__list");
     const radioRow = (value: string, checked: boolean, label: string, icon: string | undefined, onClick: () => void) => {
       const row = el("label", "firstrun__row");
@@ -82,14 +89,17 @@ export function renderFirstRun(m: FirstRunModel, h: FirstRunHandlers): HTMLEleme
       row.append(el("span", "", label));
       list.append(row);
     };
-    const chosenCustom = m.custom ? (m.customAgents ?? []).find((c) => c.id === m.custom) : undefined;
     for (const a of m.agents) radioRow(a.harness, !chosenCustom && a.harness === m.chosen, harnessLabel(a.harness), HARNESS_ICON[a.harness], () => h.onChoose(a.harness));
-    for (const c of m.customAgents ?? []) radioRow(agentValue(c.kind, c.id), c === chosenCustom, customLabel(c), HARNESS_ICON[c.kind], () => h.onChoose(c.kind, c.id));
+    for (const c of m.customAgents ?? [])
+      radioRow(agentValue(c.kind, c.id), c === chosenCustom, customLabel(c), HARNESS_ICON[c.kind], () => {
+        h.onChoose(c.kind, c.id);
+        if (go) go.textContent = goLabel(true);
+      });
     radioRow(NEW_CUSTOM, false, "Custom…", undefined, () => h.onCustom?.());
     body.append(list);
   }
   if (m.agents !== null) {
-    const go = el("button", "card__btn card__btn--primary", m.agents.length === 0 ? "Continue with Claude Code" : "Continue");
+    go = el("button", "card__btn card__btn--primary", goLabel(Boolean(chosenCustom)));
     go.type = "button";
     go.dataset.action = "continue";
     go.disabled = m.saving;

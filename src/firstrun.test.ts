@@ -33,6 +33,23 @@ describe("renderFirstRun", () => {
     expect(el.querySelector("button[data-action=continue]")?.textContent).toBe("Continue with Claude Code");
     expect(renderFirstRun({ agents: null, chosen: "claude-code", saving: false, error: null }, handlers()).textContent).toContain("Looking for agents");
   });
+
+  it("offers Custom… and this machine's custom agents when nothing is installed", () => {
+    const h = handlers();
+    const mine = { id: "c9", command: "claude-max", kind: "claude-code" as const };
+    const el = renderFirstRun({ agents: [], chosen: "claude-code", customAgents: [mine], saving: false, error: null }, h);
+    const radios = el.querySelectorAll<HTMLInputElement>("input[name=agent]");
+    expect([...radios].map((r) => r.value)).toEqual(["custom:c9", "new-custom"]);
+    el.querySelector<HTMLInputElement>("input[value=new-custom]")!.click();
+    expect(h.onCustom).toHaveBeenCalled();
+    expect(el.querySelector("button[data-action=continue]")?.textContent).toBe("Continue with Claude Code");
+    radios[0].click();
+    expect(h.onChoose).toHaveBeenCalledWith("claude-code", "c9");
+    expect(el.querySelector("button[data-action=continue]")?.textContent).toBe("Continue");
+    const picked = renderFirstRun({ agents: [], chosen: "claude-code", custom: "c9", customAgents: [mine], saving: false, error: null }, h);
+    expect(picked.querySelector<HTMLInputElement>("input[value='custom:c9']")!.checked).toBe(true);
+    expect(picked.querySelector("button[data-action=continue]")?.textContent).toBe("Continue");
+  });
 });
 
 describe("maybeShowFirstRun", () => {

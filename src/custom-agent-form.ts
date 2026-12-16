@@ -73,11 +73,16 @@ export function openCustomAgentForm(): Promise<SavedCustomAgent | null> {
     root.append(backdrop, panel);
 
     const opener = document.activeElement;
+    // While a save is in flight the form stays open, so its result is not lost.
+    let saving = false;
     const finish = (result: SavedCustomAgent | null) => {
       document.removeEventListener("keydown", onKey, true);
       root.remove();
       if (opener instanceof HTMLElement && document.contains(opener)) opener.focus();
       resolve(result);
+    };
+    const dismiss = () => {
+      if (!saving) finish(null);
     };
     // In the capture phase, so Escape reaches this form before the New session
     // form or viewer under it, and stops there.
@@ -85,7 +90,7 @@ export function openCustomAgentForm(): Promise<SavedCustomAgent | null> {
       if (e.key !== "Escape") return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      finish(null);
+      dismiss();
     };
     const submit = async () => {
       const text = command.value.trim();
@@ -96,18 +101,21 @@ export function openCustomAgentForm(): Promise<SavedCustomAgent | null> {
         return;
       }
       error.hidden = true;
+      saving = true;
       try {
         const saved = await pending.run("custom-agent-save", () => invoke<SavedCustomAgent>("save_custom_agent", { command: text, kind: kind.value as Harness }));
+        saving = false;
         if (saved) finish(saved);
       } catch (e) {
+        saving = false;
         error.textContent = e instanceof Error ? e.message : String(e);
         error.hidden = false;
       }
     };
 
-    backdrop.addEventListener("click", () => finish(null));
-    close.addEventListener("click", () => finish(null));
-    cancel.addEventListener("click", () => finish(null));
+    backdrop.addEventListener("click", dismiss);
+    close.addEventListener("click", dismiss);
+    cancel.addEventListener("click", dismiss);
     save.addEventListener("click", () => void submit());
     command.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
