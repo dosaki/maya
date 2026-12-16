@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { VoiceStatus } from "./voice";
 import { builtinVoiceName, isLinux, isWindows, recognizerOptions, secretStore, thisComputerLower } from "./platform";
-import type { CardSize, ColorTheme, CoralItems, CoralStatus, CustomTool, ForgeItems, GitProvider, Harness, ItemRule, NewSessionTerminal, ViewerTheme, WorkItemsConfig } from "./types";
+import type { CardSize, ColorTheme, CoralItems, CoralStatus, CustomAgent, CustomTool, ForgeItems, GitProvider, Harness, ItemRule, NewSessionTerminal, ViewerTheme, WorkItemsConfig } from "./types";
 import { setViewerTheme } from "./modal";
 import { CARD_SIZES, COLOR_THEMES, applyCardSize, applyColorTheme, applyReleaseNotesArt, asCardSize, asColorTheme } from "./theme";
 import { KEY_ACTIONS, addCombo, asKeyBindings, comboLabel, comboOf, defaultKeys, removeCombo, setKeyBindings, type KeyBindings } from "./keys";
@@ -501,6 +501,8 @@ interface ConfigJson {
   microphone?: string | null;
   agent?: Harness | null;
   agentModel?: string;
+  customAgents?: CustomAgent[];
+  agentCustom?: string;
   reviewPrompt?: string;
   actionPrompt?: string;
   recognizer: Recognizer;

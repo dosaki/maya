@@ -2276,6 +2276,7 @@ fn set_config(app: AppHandle, state: TauriState<AppState>, config: Config) -> Re
     let mut config = config.for_this_platform();
     config.normalize_git();
     config.normalize_work_items();
+    config.normalize_custom_agents(now_ms());
     // The main notifies and listens for an assistant.
     if config.network.role == config::NetworkRole::Assistant {
         config.listen = false;

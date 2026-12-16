@@ -12,6 +12,7 @@ pub mod collect;
 pub mod commands;
 pub mod config;
 pub mod context;
+pub mod custom_agent;
 pub mod deployments;
 pub mod diff;
 pub mod events;
