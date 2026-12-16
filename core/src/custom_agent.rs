@@ -174,7 +174,8 @@ pub fn own_config_dir(found: Option<String>, claude_dir: &Path) -> Option<String
 
 /// The config folders the board reads besides `claude_dir`: those of the
 /// Claude Code agents, in their order, absolute, each once. Paths are
-/// compared by component.
+/// compared by component, and the paths returned are normalised by
+/// component, so later code compares folders by component, not by string.
 pub fn config_dirs(agents: &[CustomAgent], claude_dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for dir in agents.iter().filter(|a| a.kind == Harness::ClaudeCode).filter_map(|a| a.config_dir.as_deref()).map(Path::new) {
@@ -204,15 +205,18 @@ mod dir_tests {
 
     #[test]
     fn config_dirs_are_absolute_distinct_and_not_the_claude_dir() {
+        // A real absolute root, so the paths are absolute on every platform.
+        let root = tempfile::tempdir().unwrap();
+        let h = |name: &str| root.path().join(name).to_string_lossy().into_owned();
         let agents = [
-            agent("claude-max", Harness::ClaudeCode, "/h/.claude-max"),
-            agent("claude-max2", Harness::ClaudeCode, "/h/.claude-max/"),
-            agent("claude-home", Harness::ClaudeCode, "/h/.claude"),
+            agent("claude-max", Harness::ClaudeCode, &h(".claude-max")),
+            agent("claude-max2", Harness::ClaudeCode, &format!("{}/", h(".claude-max"))),
+            agent("claude-home", Harness::ClaudeCode, &h(".claude")),
             agent("claude-rel", Harness::ClaudeCode, "rel/dir"),
-            agent("codex-x", Harness::Codex, "/h/.codex-x"),
-            agent("claude-personal", Harness::ClaudeCode, "/h/.claude-personal"),
+            agent("codex-x", Harness::Codex, &h(".codex-x")),
+            agent("claude-personal", Harness::ClaudeCode, &h(".claude-personal")),
         ];
-        assert_eq!(config_dirs(&agents, Path::new("/h/.claude")), [PathBuf::from("/h/.claude-max"), PathBuf::from("/h/.claude-personal")]);
+        assert_eq!(config_dirs(&agents, &root.path().join(".claude")), [root.path().join(".claude-max"), root.path().join(".claude-personal")]);
     }
 
     #[test]

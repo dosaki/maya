@@ -183,7 +183,8 @@ pub struct Card {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_size: Option<u64>,
     /// The config folder of the custom Claude agent the session runs on;
-    /// `None` for `~/.claude`.
+    /// `None` for `~/.claude`. The path is normalised by component (no trailing
+    /// slash), so compare folders by component, not by string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_dir: Option<String>,
 }
