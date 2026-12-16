@@ -632,7 +632,6 @@ fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<S
     let found = if kind == Harness::ClaudeCode { ca::probe_config_dir(&shell, &command, ca::SHELL_TIMEOUT) } else { None };
     // The Claude dir itself is not kept: the board reads it anyway.
     let config_dir = ca::own_config_dir(found, &claude);
-    let note = None;
     let mut saved = None;
     let mut failed = None;
     update_config(&app, |c| match ca::add(c, &command, kind, config_dir, now_ms()) {
@@ -640,7 +639,18 @@ fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<S
         Err(e) => failed = Some(e),
     })?;
     match (saved, failed) {
-        (Some(agent), _) => Ok(SavedCustomAgent { agent, note }),
+        (Some(agent), _) => {
+            // A folder of its own gets Maya's hooks when they are on in ~/.claude.
+            let note = agent.config_dir.as_deref().and_then(|dir| {
+                if !matches!(hook_install::status(&claude), Ok(true)) {
+                    return None;
+                }
+                hook_install::install_in_folder(std::path::Path::new(dir))
+                    .err()
+                    .map(|e| format!("Maya could not add her hooks to {dir}: {e}"))
+            });
+            Ok(SavedCustomAgent { agent, note })
+        }
         (None, e) => Err(e.unwrap_or_else(|| "Could not save the agent.".to_string())),
     }
 }
@@ -2153,24 +2163,42 @@ fn remove_codex_hook() -> Result<bool, String> {
     maya_core::codex_hooks::remove_from(&maya_core::codex_hooks::dir())
 }
 
+/// `~/.claude` and every custom agent's config folder, read under the lock
+/// and returned so the file work runs outside it.
+fn hook_dirs(state: &AppState) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+    let store = state.store.lock().unwrap();
+    (store.claude_dir().to_path_buf(), store.config_dirs())
+}
+
 #[tauri::command(async)]
 fn hook_status(state: TauriState<AppState>) -> Result<bool, String> {
-    let dir = state.store.lock().unwrap().claude_dir().to_path_buf();
-    hook_install::status(&dir)
+    let (dir, folders) = hook_dirs(&state);
+    for d in std::iter::once(&dir).chain(folders.iter()) {
+        if !hook_install::status(d)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[tauri::command(async)]
 fn install_hook(state: TauriState<AppState>) -> Result<bool, String> {
-    let dir = state.store.lock().unwrap().claude_dir().to_path_buf();
+    let (dir, folders) = hook_dirs(&state);
     hook_install::install_to(&dir)?;
-    hook_install::status(&dir)
+    for f in &folders {
+        hook_install::install_in_folder(f)?;
+    }
+    hook_status(state)
 }
 
 #[tauri::command(async)]
 fn remove_hook(state: TauriState<AppState>) -> Result<bool, String> {
-    let dir = state.store.lock().unwrap().claude_dir().to_path_buf();
+    let (dir, folders) = hook_dirs(&state);
     hook_install::remove_from(&dir)?;
-    hook_install::status(&dir)
+    for f in folders.iter().filter(|f| f.join("settings.json").exists()) {
+        hook_install::remove_from(f)?;
+    }
+    hook_status(state)
 }
 
 #[tauri::command(async)]
