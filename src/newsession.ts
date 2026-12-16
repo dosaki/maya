@@ -8,7 +8,7 @@ import { harnessLabel } from "./harness";
 import { brainAgent, defaultAgent } from "./brain";
 import { renderTerminalPick } from "./terminalpick";
 import { sendable, sessionLabel } from "./session-fit";
-import type { Card, Harness, NewSessionTerminal, TerminalChoices } from "./types";
+import type { Card, CustomAgent, Harness, NewSessionTerminal, TerminalChoices } from "./types";
 
 /** Choices for a new session; "" means "use the agent's default". */
 export interface SessionOptions {
@@ -39,7 +39,7 @@ export interface AgentInfo {
 }
 
 /** What Start sends: the agent, the name ("" for none), whether to use a new worktree and its options. */
-export type StartChoices = SessionOptions & { agent: Harness; name: string; worktree: boolean; terminal?: NewSessionTerminal };
+export type StartChoices = SessionOptions & { agent: Harness; name: string; worktree: boolean; terminal?: NewSessionTerminal; /** The id of the custom agent to start, when the pick is one. */ custom?: string };
 
 /** Claude Code as Maya always knows it, before or without a listing. */
 export const CLAUDE_AGENT: AgentInfo = {
@@ -741,7 +741,7 @@ async function loadDirs(machine: string): Promise<void> {
 async function loadAgents(machine: string): Promise<void> {
   const me = current;
   if (!me) return;
-  type Reply = { agents: AgentInfo[]; names: boolean; worktrees?: boolean; terminals?: TerminalChoices };
+  type Reply = { agents: AgentInfo[]; names: boolean; worktrees?: boolean; terminals?: TerminalChoices; custom?: CustomAgent[] };
   let reply: Reply;
   try {
     reply = await invoke<Reply>("list_agents", { machine });

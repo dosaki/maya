@@ -1,0 +1,66 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resetPendingForTests } from "./pending";
+
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+
+import { openCustomAgentForm } from "./custom-agent-form";
+
+const flush = () => new Promise((r) => setTimeout(r, 0));
+const q = <T extends Element>(s: string) => document.querySelector<T>(s)!;
+
+describe("custom agent form", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    invoke.mockReset();
+    resetPendingForTests();
+  });
+
+  it("saves the trimmed command and kind", async () => {
+    const saved = { agent: { id: "agent-1", command: "claude-max", kind: "claude-code" } };
+    invoke.mockResolvedValue(saved);
+    const done = openCustomAgentForm();
+    const input = q<HTMLInputElement>("input[name=command]");
+    expect(input.placeholder).toBe("claude-max");
+    input.value = "  claude-max  ";
+    q<HTMLButtonElement>("button[data-action=save]").click();
+    expect(await done).toEqual(saved);
+    expect(invoke).toHaveBeenCalledWith("save_custom_agent", { command: "claude-max", kind: "claude-code" });
+    expect(document.querySelector(".customagent")).toBeNull();
+  });
+
+  it("shows the backend's error and stays open", async () => {
+    invoke.mockRejectedValue("claude-nope is not a command in your shell on this machine.");
+    let result: unknown = "pending";
+    void openCustomAgentForm().then((r) => (result = r));
+    q<HTMLInputElement>("input[name=command]").value = "claude-nope";
+    q<HTMLButtonElement>("button[data-action=save]").click();
+    await flush();
+    expect(q(".customagent__error").textContent).toBe("claude-nope is not a command in your shell on this machine.");
+    expect(result).toBe("pending");
+    q<HTMLButtonElement>("button[data-action=cancel]").click();
+    await flush();
+    expect(result).toBeNull();
+  });
+
+  it("Cancel resolves null", async () => {
+    const done = openCustomAgentForm();
+    q<HTMLButtonElement>("button[data-action=cancel]").click();
+    expect(await done).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(document.querySelector(".customagent")).toBeNull();
+  });
+
+  it("offers no OpenCode kind", () => {
+    void openCustomAgentForm();
+    const kinds = [...q<HTMLSelectElement>("select[name=kind]").options].map((o) => o.value);
+    expect(kinds).toEqual(["claude-code", "codex", "grok", "kiro", "antigravity"]);
+    expect(document.body.textContent).not.toMatch(/OpenCode/);
+  });
+
+  it("does not save an empty command", () => {
+    void openCustomAgentForm();
+    q<HTMLButtonElement>("button[data-action=save]").click();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+});

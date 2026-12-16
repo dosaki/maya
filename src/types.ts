@@ -34,6 +34,12 @@ export interface CustomAgent {
   configDir?: string;
 }
 
+/** What `save_custom_agent` returns: the agent, and a note when its sessions will not show on the board. */
+export interface SavedCustomAgent {
+  agent: CustomAgent;
+  note?: string;
+}
+
 export type GitProvider = "github" | "gitlab";
 
 export interface PullRequest {
