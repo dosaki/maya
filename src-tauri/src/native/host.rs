@@ -1005,9 +1005,18 @@ mod tests {
         let (seen, sink) = collector();
         let at = host.attach(term, SCROLLBACK, sink).unwrap();
         assert_eq!((at.term, at.rows, at.cols), (term, DEFAULT_ROWS, DEFAULT_COLS));
-        let got = within_2s(|| has(&at.snapshot, "ready") || has(&seen.lock().unwrap().bytes, "ready"));
+        // A login shell reads the user's profile first, which a busy CI
+        // runner has taken over 2 s to do.
+        let started = Instant::now();
+        let got = within(Duration::from_secs(10), || has(&at.snapshot, "ready") || has(&seen.lock().unwrap().bytes, "ready"));
         host.kill_all();
-        assert!(got, "neither the snapshot nor the stream showed the output");
+        assert!(
+            got,
+            "neither the snapshot nor the stream showed the output within {:?}; snapshot {:?}, stream {:?}",
+            started.elapsed(),
+            String::from_utf8_lossy(&at.snapshot),
+            String::from_utf8_lossy(&seen.lock().unwrap().bytes),
+        );
     }
 
     #[test]
@@ -1195,8 +1204,11 @@ mod tests {
     #[test]
     fn a_program_that_lets_go_of_its_terminal_is_hung_up_once_the_terminal_ends() {
         let host = NativeHost::new(BATCH);
-        sh(&host, "exec </dev/null >/dev/null 2>&1; sleep 30; :");
+        // It lets go only once told to: a terminal it let go of at once
+        // could end before its pid is read.
+        let term = sh(&host, "read l; exec </dev/null >/dev/null 2>&1; sleep 30; :");
         let root = host.root_pids()[0];
+        host.write(term, b"go\n").unwrap();
         let gone = within_2s(|| !alive(root));
         if !gone {
             // SAFETY: the test's own shell, still running.
