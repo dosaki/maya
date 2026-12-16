@@ -5,10 +5,10 @@ import { pending } from "./pending";
 import { openStarted } from "./nativeopen";
 import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, type MachineInfo } from "./machines";
 import { CLAUDE_AGENT, type AgentInfo } from "./newsession";
-import { harnessLabel } from "./harness";
+import { agentOptions, agentValue, fillAgentSelect, parseAgentValue } from "./agent-picker";
 import { brainAgent, defaultAgent } from "./brain";
 import { renderTerminalPick } from "./terminalpick";
-import type { Harness, NewSessionTerminal, TerminalChoices } from "./types";
+import type { CustomAgent, Harness, NewSessionTerminal, TerminalChoices } from "./types";
 
 export interface ResumableSession {
   id: string;
@@ -35,6 +35,10 @@ export interface ResumeModel {
   /** The chosen machine's agents, Claude Code first. */
   agents: AgentInfo[];
   agent: Harness;
+  /** The chosen custom agent's id, when the pick is one; `agent` is then its kind. */
+  custom?: string;
+  /** The machine's custom agents; empty unless it can resume with them. */
+  customAgents: CustomAgent[];
   /** Set once `loadAgents` has settled the real agent; a remembered directory waits for it before fetching sessions. */
   agentReady: boolean;
   /** Where the machine can open a session; null when its Maya is too old to say, and then no pick is offered. */
@@ -51,7 +55,7 @@ export interface ResumeHandlers {
   onClose(): void;
   onOpenSettings(): void;
   onMachine(machine: string): void;
-  onAgent(agent: Harness): void;
+  onAgent(agent: Harness, custom?: string): void;
 }
 
 const DIR_KEY = "maya.resume.dir";
@@ -134,19 +138,22 @@ export function renderResume(m: ResumeModel, h: ResumeHandlers, nowMs: number = 
     form.append(machineLabel);
   }
 
-  if (m.agents.length > 1) {
+  const customAgents = m.customAgents ?? [];
+  const options = agentOptions(m.agents, customAgents, false);
+  if (options.length > 1) {
     const agentLabel = el("label", "newsession__field");
     agentLabel.append(el("span", "newsession__label", "Agent"));
     const agentSelect = el("select", "newsession__select");
     agentSelect.name = "agent";
-    for (const a of m.agents) {
-      const o = document.createElement("option");
-      o.value = a.harness;
-      o.textContent = harnessLabel(a.harness);
-      agentSelect.append(o);
-    }
-    agentSelect.value = m.agents.some((a) => a.harness === m.agent) ? m.agent : m.agents[0].harness;
-    agentSelect.addEventListener("change", () => h.onAgent(agentSelect.value as Harness));
+    const known = m.custom && customAgents.some((c) => c.id === m.custom);
+    const shown = agentValue(m.agents.some((a) => a.harness === m.agent) ? m.agent : m.agents[0].harness, known ? m.custom : undefined);
+    fillAgentSelect(agentSelect, options, shown);
+    agentSelect.addEventListener("change", () => {
+      const choice = parseAgentValue(agentSelect.options[agentSelect.selectedIndex]?.value ?? shown, customAgents);
+      if (choice === "new") return;
+      if (choice.custom) h.onAgent(choice.agent, choice.custom);
+      else h.onAgent(choice.agent);
+    });
     agentLabel.append(agentSelect);
     form.append(agentLabel);
   }
@@ -251,7 +258,7 @@ function paint(): void {
         document.querySelector<HTMLElement>("[data-tab=settings]")?.click();
       },
       onMachine: (machine) => void chooseMachine(machine),
-      onAgent: (agent) => void chooseAgent(agent),
+      onAgent: (agent, custom) => void chooseAgent(agent, custom),
     }),
   );
   pending.apply(host);
@@ -286,9 +293,12 @@ async function loadAgents(machine: string, prefer?: Harness): Promise<void> {
   if (!me) return;
   let agents: AgentInfo[];
   let terminals: TerminalChoices | null = null;
+  let customAgents: CustomAgent[] = [];
   try {
-    const reply = await invoke<{ agents: AgentInfo[]; names: boolean; terminals?: TerminalChoices }>("list_agents", { machine });
+    const reply = await invoke<{ agents: AgentInfo[]; names: boolean; terminals?: TerminalChoices; custom?: CustomAgent[]; customResume?: boolean }>("list_agents", { machine });
     terminals = reply.terminals ?? null;
+    // Only a machine that says it resumes with them offers them.
+    customAgents = reply.customResume === true ? (reply.custom ?? []) : [];
     // An older Maya over there resumes Claude Code only.
     agents = reply.names && reply.agents.length > 0 ? reply.agents : [CLAUDE_AGENT];
   } catch {
@@ -298,6 +308,8 @@ async function loadAgents(machine: string, prefer?: Harness): Promise<void> {
   if (current !== me || me.model.machine !== machine) return;
   me.model.agents = agents;
   me.model.agent = prefer && agents.some((a) => a.harness === prefer) ? prefer : defaultAgent(agents, brain);
+  me.model.customAgents = customAgents;
+  me.model.custom = undefined;
   me.model.agentReady = true;
   // A pick this machine has stays; one it lacks gives way to its default.
   const picked = me.model.terminal;
@@ -307,9 +319,10 @@ async function loadAgents(machine: string, prefer?: Harness): Promise<void> {
   if (me.model.dir) await loadSessions(me.model.dir);
 }
 
-async function chooseAgent(agent: Harness): Promise<void> {
+async function chooseAgent(agent: Harness, custom?: string): Promise<void> {
   if (!current) return;
   current.model.agent = agent;
+  current.model.custom = custom;
   current.model.sessions = [];
   paint();
   if (current.model.dir) await loadSessions(current.model.dir);
@@ -325,6 +338,8 @@ async function chooseMachine(machine: string): Promise<void> {
   current.model.sessions = [];
   current.model.agents = [CLAUDE_AGENT];
   current.model.agent = "claude-code";
+  current.model.custom = undefined;
+  current.model.customAgents = [];
   current.model.agentReady = false;
   current.model.terminals = null;
   current.model.terminal = null;
@@ -344,6 +359,7 @@ async function loadSessions(dir: string): Promise<void> {
   const me = current;
   const machine = me.model.machine;
   const agent = me.model.agent;
+  const custom = me.model.custom;
   me.model.dir = dir;
   me.model.loading = true;
   me.model.status = null;
@@ -357,12 +373,12 @@ async function loadSessions(dir: string): Promise<void> {
   paint();
   if (!me.model.agentReady) return;
   try {
-    const sessions = await invoke<ResumableSession[]>("list_resumable_sessions", { dir, machine, agent });
+    const sessions = await invoke<ResumableSession[]>("list_resumable_sessions", { dir, machine, agent, ...(custom ? { custom } : {}) });
     // A late answer for another folder, machine or agent (the same folder name can exist on both) is dropped.
-    if (current !== me || me.model.dir !== dir || me.model.machine !== machine || me.model.agent !== agent) return;
+    if (current !== me || me.model.dir !== dir || me.model.machine !== machine || me.model.agent !== agent || me.model.custom !== custom) return;
     me.model.sessions = sessions;
   } catch (e) {
-    if (current !== me || me.model.dir !== dir || me.model.machine !== machine || me.model.agent !== agent) return;
+    if (current !== me || me.model.dir !== dir || me.model.machine !== machine || me.model.agent !== agent || me.model.custom !== custom) return;
     me.model.sessions = [];
     me.model.status = { ok: false, text: String(e) };
   }
@@ -375,9 +391,10 @@ async function resume(dir: string, sessionId: string): Promise<void> {
   const me = current;
   const machine = me.model.machine;
   const agent = me.model.agent;
+  const custom = me.model.custom;
   const terminal = me.model.terminals ? me.model.terminal : null;
   try {
-    const out = await pending.run(`resume:${sessionId}`, () => invoke<number | null>("resume_session", { dir, sessionId, machine, agent, ...(terminal ? { terminal } : {}) }).then((t) => ({ term: t })));
+    const out = await pending.run(`resume:${sessionId}`, () => invoke<number | null>("resume_session", { dir, sessionId, machine, agent, ...(custom ? { custom } : {}), ...(terminal ? { terminal } : {}) }).then((t) => ({ term: t })));
     if (!out) return;
     const { term } = out;
     if (current === me) closeResume();
@@ -412,6 +429,7 @@ function begin(): Promise<MachineInfo[]> {
       machine: "",
       agents: [CLAUDE_AGENT],
       agent: "claude-code",
+      customAgents: [],
       agentReady: false,
       terminals: null,
       terminal: null,

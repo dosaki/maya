@@ -31,6 +31,23 @@ describe("custom agent form", () => {
     expect(document.querySelector(".customagent")).toBeNull();
   });
 
+  it("shows the note of a save that could not add Maya's hooks, and none when there is no note", async () => {
+    document.body.insertAdjacentHTML("beforeend", '<div id="toast" hidden></div>');
+    const agent = { id: "agent-1", command: "claude-max", kind: "claude-code" };
+    const run = async (note: string | null) => {
+      invoke.mockResolvedValue({ agent, note });
+      const done = openCustomAgentForm();
+      q<HTMLInputElement>("input[name=command]").value = "claude-max";
+      q<HTMLButtonElement>("button[data-action=save]").click();
+      await done;
+    };
+    await run(null);
+    expect(q<HTMLElement>("#toast").hidden).toBe(true);
+    await run("Maya could not add her hooks to /x: denied");
+    expect(q<HTMLElement>("#toast").hidden).toBe(false);
+    expect(q("#toast").textContent).toBe("Maya could not add her hooks to /x: denied");
+  });
+
   it("shows the backend's error and stays open", async () => {
     invoke.mockRejectedValue("claude-nope is not a command in your shell on this machine.");
     let result: unknown = "pending";

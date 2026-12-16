@@ -2458,9 +2458,6 @@ export function customAgentList(model: Pick<SettingsModel, "customAgents" | "cus
       help.className = "settings__error settings__customagent-error";
       help.setAttribute("role", "alert");
       help.textContent = error;
-    } else if (c.configDir) {
-      help = document.createElement("span");
-      help.textContent = `Sessions started with ${c.command} won't show on the board yet.`;
     }
     const r = row({ label: customLabel(c), help, control: del });
     r.classList.add("settings__customagent");

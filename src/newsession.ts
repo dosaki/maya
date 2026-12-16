@@ -348,8 +348,6 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
       else h.onAgent(choice.agent);
     });
     agentLabel.append(agentSelect);
-    // Ruling: the backend keeps a config folder only when its sessions will not show.
-    if (customPick?.configDir) agentLabel.append(el("p", "newsession__hint newsession__board-note", `Sessions started with ${customPick.command} won't show on the board yet.`));
   }
 
   const remoteMachine = m.machine !== "";
