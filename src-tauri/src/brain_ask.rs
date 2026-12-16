@@ -14,15 +14,16 @@ use tauri::{AppHandle, Manager};
 /// goes to Chat.
 pub(crate) fn answer(app: &AppHandle, question: &str) -> Result<Option<Value>, String> {
     let state = app.state::<AppState>();
-    let (role, claude_dir, brain, model, program) = {
+    let (role, claude_dir, pick, model) = {
         let store = state.store.lock().unwrap();
         let c = &store.config;
-        let settings = (c.network.role, store.claude_dir().to_path_buf(), c.brain(), c.brain_model().map(String::from), c.brain_program());
+        let settings = (c.network.role, store.claude_dir().to_path_buf(), c.brain_pick(), c.brain_model().map(String::from));
         settings
     };
     if role == NetworkRole::Main {
         return Err("Only an assistant answers a brain question.".into());
     }
+    let (brain, program) = (pick.agent, pick.program());
     let dir = brain_dir(&claude_dir);
     let notes = gather(&dir, &memory_dir(&claude_dir, &dir), notes_cap());
     if program.is_err() && !notes.trim().is_empty() {

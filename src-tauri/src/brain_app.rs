@@ -283,7 +283,7 @@ fn start_run(app: &AppHandle, forced_fresh: Option<&str>, catch_up: Option<Strin
     }
     // Awake on this machine: no dormant card, even if her agent is missing.
     app.state::<AppState>().brain.lock().unwrap().dormant = None;
-    // `Config::brain_program`, looked up apart from the store lock (lock rule).
+    // `BrainPick::program`, looked up apart from the store lock (lock rule).
     let program = match maya_core::program::program_for(agent, custom.as_ref()) {
         Ok(p) => p,
         Err(e) => {

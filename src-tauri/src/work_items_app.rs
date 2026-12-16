@@ -398,19 +398,20 @@ fn known_repos(app: &AppHandle) -> (WorkItemsConfig, Vec<ItemRepo>) {
 /// `known` (from `known_repos`).
 fn pick_repo(app: &AppHandle, item: &WorkItem, items: &[WorkItem], first: &[ItemRepo], cfg: &WorkItemsConfig, known: &[ItemRepo]) -> RepoPick {
     let state = app.state::<AppState>();
-    let (brain, model, program, maya_dir) = {
+    let (brain_pick, model, maya_dir) = {
         let store = state.store.lock().unwrap();
         let c = &store.config;
-        (c.brain(), c.brain_model().map(String::from), c.brain_program(), store.claude_dir().join("maya"))
+        (c.brain_pick(), c.brain_model().map(String::from), store.claude_dir().join("maya"))
     };
     let options = pick::candidates(cfg, items, known, first);
     let answer = if options.is_empty() {
         None
     } else {
         // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
-        program
+        brain_pick
+            .program()
             .ok()
-            .and_then(|program| launch::oneshot_text(brain, &program, model.as_deref(), &pick::pick_prompt(item, &options), &maya_dir, launch::CLASSIFIER_TIMEOUT))
+            .and_then(|program| launch::oneshot_text(brain_pick.agent, &program, model.as_deref(), &pick::pick_prompt(item, &options), &maya_dir, launch::CLASSIFIER_TIMEOUT))
             .and_then(|reply| pick::parse_pick(&reply, &options))
     };
     let (picked, why) = match answer {

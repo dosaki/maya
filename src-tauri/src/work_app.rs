@@ -913,11 +913,12 @@ pub(crate) fn pick_session(app: AppHandle, task: String, candidates: Vec<Candida
         return None;
     }
     let state = app.state::<AppState>();
-    let (brain, model, program, maya_dir) = {
+    let (pick, model, maya_dir) = {
         let store = state.store.lock().unwrap();
         let c = &store.config;
-        (c.brain(), c.brain_model().map(String::from), c.brain_program(), store.claude_dir().join("maya"))
+        (c.brain_pick(), c.brain_model().map(String::from), store.claude_dir().join("maya"))
     };
+    let (brain, program) = (pick.agent, pick.program());
     // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
     let answer = program
         .ok()

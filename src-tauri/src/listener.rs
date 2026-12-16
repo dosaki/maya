@@ -421,11 +421,12 @@ pub(crate) fn exchanges<'a>(turns: impl IntoIterator<Item = (&'a str, &'a str)>)
 /// Asks Maya's agent what `cmd` means. Speaks nothing and stores nothing:
 /// the desktop listener and a phone's request both act on the outcome.
 pub(crate) fn interpret_text(app: &AppHandle, cmd: &str, history: &[(String, String)]) -> Interpreted {
-    let (brain, model, program, maya_dir) = {
+    let (pick, model, maya_dir) = {
         let state = app.state::<AppState>();
         let store = state.store.lock().unwrap();
-        (store.config.brain(), store.config.brain_model().map(String::from), store.config.brain_program(), store.claude_dir().join("maya"))
+        (store.config.brain_pick(), store.config.brain_model().map(String::from), store.claude_dir().join("maya"))
     };
+    let (brain, program) = (pick.agent, pick.program());
     let ctx = voice_context(app);
     let Ok(binary) = program else {
         return Interpreted::Say(format!("I can't find the {} command.", launch::binary_name(brain)));

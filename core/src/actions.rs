@@ -756,11 +756,11 @@ pub fn start_session(l: &Local, dir: Option<String>, prompt: String, options: la
     let picked = match dir {
         Some(_) => None,
         None => {
-            let (brain, model, program) = {
+            let (pick, model) = {
                 let store = l.store.lock().unwrap();
-                (store.config.brain(), store.config.brain_model().map(String::from), store.config.brain_program())
+                (store.config.brain_pick(), store.config.brain_model().map(String::from))
             };
-            let program = program?;
+            let (brain, program) = (pick.agent, pick.program()?);
             // The one-shot runs in Maya's data folder, where no project's settings load and no board reads.
             launch::classify(brain, &program, model.as_deref(), &root, &prompt, &dirs, &maya_dir, launch::CLASSIFIER_TIMEOUT)
         }

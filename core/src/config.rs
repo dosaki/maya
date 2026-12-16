@@ -834,6 +834,23 @@ impl Default for Config {
     }
 }
 
+/// The brain's agent and the custom agent it runs through, if any: what
+/// `Config::brain_pick` takes from the config.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BrainPick {
+    pub agent: Harness,
+    pub custom: Option<CustomAgent>,
+}
+
+impl BrainPick {
+    /// How Maya's own one-off runs start the brain: its custom agent's
+    /// command, else the brain's binary, which may ask the login shell.
+    /// Never call it under the store lock.
+    pub fn program(&self) -> Result<crate::program::Program, String> {
+        crate::program::program_for(self.agent, self.custom.as_ref())
+    }
+}
+
 impl Config {
     /// The word Maya answers to: the typed one, or "Maya" when it is blank.
     pub fn listen_word(&self) -> String {
@@ -872,10 +889,10 @@ impl Config {
         self.agent_custom.as_deref().and_then(|id| self.custom_agent(id)).filter(|a| a.kind == self.brain())
     }
 
-    /// How Maya's own one-off runs start the brain: its custom agent's
-    /// command, else the brain's binary.
-    pub fn brain_program(&self) -> Result<crate::program::Program, String> {
-        crate::program::program_for(self.brain(), self.brain_custom())
+    /// What starts the brain, cheap to take under the store lock; its
+    /// `program` may ask the login shell, so it is looked up after the lock.
+    pub fn brain_pick(&self) -> BrainPick {
+        BrainPick { agent: self.brain(), custom: self.brain_custom().cloned() }
     }
 
     pub fn custom_agent(&self, id: &str) -> Option<&CustomAgent> {
@@ -884,7 +901,8 @@ impl Config {
 
     /// Trims the custom agents as typed: drops a blank command or a kind a
     /// custom agent cannot be, numbers the rest like `assign_tool_ids` with
-    /// the `agent-` prefix, and clears `agent_custom` when its agent is gone.
+    /// the `agent-` prefix, and clears `agent_custom` when its agent is gone
+    /// or is not of the brain's kind (as Settings shows it).
     pub fn normalize_custom_agents(&mut self, now_ms: u64) {
         for a in &mut self.custom_agents {
             a.command = a.command.trim().to_string();
@@ -892,7 +910,7 @@ impl Config {
         }
         self.custom_agents.retain(|a| !a.command.is_empty() && KINDS.contains(&a.kind));
         assign_ids(self.custom_agents.iter_mut().map(|a| &mut a.id).collect(), "agent-", now_ms);
-        if self.agent_custom.as_deref().is_some_and(|id| self.custom_agent(id).is_none()) {
+        if self.agent_custom.is_some() && self.brain_custom().is_none() {
             self.agent_custom = None;
         }
     }
@@ -1208,6 +1226,27 @@ mod tests {
         c.custom_agents.clear();
         c.normalize_custom_agents(100);
         assert_eq!(c.agent_custom, None);
+    }
+
+    #[test]
+    fn agent_custom_is_cleared_when_its_kind_is_not_the_brains() {
+        let mut c = Config { custom_agents: vec![agent("agent-1", "cx", Harness::Codex)], agent_custom: Some("agent-1".into()), agent: Some(Harness::Codex), ..Default::default() };
+        c.normalize_custom_agents(100);
+        assert_eq!(c.agent_custom.as_deref(), Some("agent-1"));
+        c.agent = Some(Harness::ClaudeCode);
+        c.normalize_custom_agents(100);
+        assert_eq!(c.agent_custom, None);
+    }
+
+    #[test]
+    fn brain_pick_takes_the_brain_and_its_custom_agent_without_a_lookup() {
+        let mut c = Config { custom_agents: vec![agent("agent-1", "claude-max", Harness::ClaudeCode)], agent_custom: Some("agent-1".into()), ..Default::default() };
+        let pick = c.brain_pick();
+        assert_eq!((pick.agent, pick.custom.as_ref().map(|a| a.command.as_str())), (Harness::ClaudeCode, Some("claude-max")));
+        #[cfg(unix)]
+        assert!(matches!(pick.program(), Ok(crate::program::Program::Shell { command, .. }) if command == "claude-max"));
+        c.agent_custom = None;
+        assert_eq!(c.brain_pick().custom, None);
     }
 
     #[test]
