@@ -11,6 +11,12 @@ use std::process::{Child, Command};
 /// told from the agent's own output.
 pub const START: &str = "MAYA-AGENT-START";
 
+/// True for what an interactive shell prints with no terminal: the job
+/// control warnings, and the `exit` it echoes as it leaves.
+pub fn is_shell_noise(line: &str) -> bool {
+    line.contains("no job control in this shell") || line.contains("cannot set terminal process group") || line.trim() == "exit"
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Program {
     Binary(PathBuf),

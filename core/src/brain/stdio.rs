@@ -66,11 +66,16 @@ pub trait Protocol: Send + 'static {
     }
 }
 
-/// The last `STDERR_TAIL_BYTES` of her stderr.
+/// The last `STDERR_TAIL_BYTES` of her stderr. A shell program's tail
+/// leaves out the warnings an interactive shell prints with no terminal.
 #[derive(Clone, Default)]
-struct Tail(Arc<Mutex<Vec<u8>>>);
+struct Tail(Arc<Mutex<Vec<u8>>>, bool);
 
 impl Tail {
+    fn new(shell: bool) -> Self {
+        Tail(Arc::default(), shell)
+    }
+
     fn push(&self, bytes: &[u8]) {
         let mut t = self.0.lock().unwrap();
         t.extend_from_slice(bytes);
@@ -82,7 +87,7 @@ impl Tail {
     fn reason(&self, why: String) -> String {
         let t = self.0.lock().unwrap();
         let text = String::from_utf8_lossy(&t);
-        let said: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let said: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !(self.1 && crate::program::is_shell_noise(l))).collect();
         if said.is_empty() {
             why
         } else {
@@ -209,7 +214,7 @@ fn attach<P: Protocol>(shared: &Arc<Mutex<Shared<P>>>, child: &mut Child, progra
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().ok_or("no stdout")?;
     let stderr = child.stderr.take();
-    let tail = Tail::default();
+    let tail = Tail::new(matches!(program, Program::Shell { .. }));
     let (stderr_done, stderr_ended) = std::sync::mpsc::channel::<()>();
     if let Some(mut err) = stderr {
         let tail = tail.clone();
@@ -465,6 +470,19 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::model::Harness;
+
+    #[test]
+    fn a_shell_programs_job_control_warnings_are_not_her_last_words() {
+        let noise = b"bash: cannot set terminal process group (-1): Inappropriate ioctl for device\nbash: no job control in this shell\n";
+        let shell = Tail::new(true);
+        shell.push(noise);
+        assert_eq!(shell.reason("ended".into()), "ended", "the shell's own warnings are not a reason");
+        shell.push(b"Error: Not logged in\n");
+        assert_eq!(shell.reason("ended".into()), "ended (stderr: Error: Not logged in)");
+        let binary = Tail::new(false);
+        binary.push(noise);
+        assert!(binary.reason("ended".into()).contains("no job control"), "a binary's stderr is kept as it is");
+    }
 
     #[test]
     fn the_stderr_tail_keeps_the_last_bytes_on_one_line() {
