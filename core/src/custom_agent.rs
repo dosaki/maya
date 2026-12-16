@@ -121,7 +121,7 @@ fn probe_config_dir_with(shell: &Path, command: &str, timeout: Duration, envs: &
     crate::program::kill_tree(&mut child);
     let out = out?;
     let line = out.lines().find_map(|l| l.strip_prefix(MARK))?;
-    Some(line.trim().to_string()).filter(|d| !d.is_empty())
+    Some(native_dir(line.trim())).filter(|d| !d.is_empty())
 }
 
 /// `shell -ic <script>`, stdin null, in its own session so it has no
@@ -178,12 +178,35 @@ pub fn own_config_dir(found: Option<String>, claude_dir: &Path) -> Option<String
 /// component, so later code compares folders by component, not by string.
 pub fn config_dirs(agents: &[CustomAgent], claude_dir: &Path) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for dir in agents.iter().filter(|a| a.kind == Harness::ClaudeCode).filter_map(|a| a.config_dir.as_deref()).map(Path::new) {
-        if dir.is_absolute() && !dir.components().eq(claude_dir.components()) && !out.iter().any(|d| d.components().eq(dir.components())) {
-            out.push(dir.components().collect());
+    for dir in agents.iter().filter_map(|a| usable_config_dir(a, claude_dir)) {
+        if !out.iter().any(|d| d.components().eq(dir.components())) {
+            out.push(dir);
         }
     }
     out
+}
+
+/// The config folder of a Claude Code agent that Maya can use: absolute and
+/// not `claude_dir` itself, compared by component, and normalised by
+/// component. `None` for any other agent or folder.
+pub fn usable_config_dir(agent: &CustomAgent, claude_dir: &Path) -> Option<PathBuf> {
+    let dir = Path::new(agent.config_dir.as_deref()?);
+    (agent.kind == Harness::ClaudeCode && dir.is_absolute() && !dir.components().eq(claude_dir.components())).then(|| dir.components().collect())
+}
+
+/// A folder the shell printed, as the machine spells it. Git Bash on Windows
+/// prints `/c/Users/x`; the rest of Maya needs `C:\Users\x`. Anything that
+/// is not `/<one letter>` followed by `/` or the end is left as it is.
+fn native_dir_for(probed: &str, windows: bool) -> String {
+    let b = probed.as_bytes();
+    if windows && b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+        return format!("{}:{}", (b[1] as char).to_ascii_uppercase(), probed[2..].replace('/', "\\"));
+    }
+    probed.to_string()
+}
+
+fn native_dir(probed: &str) -> String {
+    native_dir_for(probed, cfg!(windows))
 }
 
 /// Deletes a custom agent, unless Maya's brain runs on it.
@@ -217,6 +240,15 @@ mod dir_tests {
             agent("claude-personal", Harness::ClaudeCode, &h(".claude-personal")),
         ];
         assert_eq!(config_dirs(&agents, &root.path().join(".claude")), [root.path().join(".claude-max"), root.path().join(".claude-personal")]);
+    }
+
+    #[test]
+    fn a_git_bash_path_becomes_a_windows_one() {
+        assert_eq!(native_dir_for("/c/Users/x/.claude-max", true), r"C:\Users\x\.claude-max");
+        assert_eq!(native_dir_for("/d", true), "D:");
+        assert_eq!(native_dir_for("/home/x/.c", true), "/home/x/.c");
+        assert_eq!(native_dir_for(r"C:\a", true), r"C:\a");
+        assert_eq!(native_dir_for("/c/Users/x", false), "/c/Users/x");
     }
 
     #[test]

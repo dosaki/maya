@@ -692,12 +692,17 @@ fn same_folder(a: &str, b: &str) -> bool {
 
 /// The agent folders of a session run through `custom`: Claude Code's own
 /// files are read from the agent's config folder when the board uses one.
-fn dirs_for(store: &Store, custom: Option<&crate::custom_agent::CustomAgent>) -> resume::AgentDirs {
+fn dirs_for(store: &Store, custom: Option<&crate::custom_agent::CustomAgent>) -> Result<resume::AgentDirs, String> {
     let dirs = store.agent_dirs();
-    let folder = custom.filter(|c| c.kind == model::Harness::ClaudeCode).and_then(|c| c.config_dir.as_deref()).and_then(|raw| store.config_dirs().into_iter().find(|d| same_folder(&d.to_string_lossy(), raw)));
-    match folder {
-        Some(d) => dirs.with_claude(d),
-        None => dirs,
+    let Some(agent) = custom.filter(|c| c.kind == model::Harness::ClaudeCode) else { return Ok(dirs) };
+    let Some(raw) = agent.config_dir.as_deref() else { return Ok(dirs) };
+    // The claude dir itself is the plain case, not an unusable folder.
+    if same_folder(raw, &store.claude_dir().to_string_lossy()) {
+        return Ok(dirs);
+    }
+    match crate::custom_agent::usable_config_dir(agent, store.claude_dir()) {
+        Some(d) => Ok(dirs.with_claude(d)),
+        None => Err("Maya cannot read that custom agent's config folder.".to_string()),
     }
 }
 
@@ -707,7 +712,7 @@ pub fn list_resumable_sessions(l: &Local, agent: model::Harness, custom: Option<
     let (path, dirs, running, service) = {
         let store = l.store.lock().unwrap();
         let custom = custom_of(&store.config.custom_agents, agent, custom)?;
-        (project_path(&store, dir)?, dirs_for(&store, custom.as_ref()), store.live_session_ids(), store.opencode_service())
+        (project_path(&store, dir)?, dirs_for(&store, custom.as_ref())?, store.live_session_ids(), store.opencode_service())
     };
     if agent == model::Harness::OpenCode {
         // With the server down there is nothing to list, not an error.
@@ -886,7 +891,7 @@ pub fn resume_session(l: &Local, agent: model::Harness, custom: Option<&str>, di
     let (path, dirs, running, custom) = {
         let store = l.store.lock().unwrap();
         let custom = custom_of(&store.config.custom_agents, agent, custom)?;
-        (project_path(&store, dir)?, dirs_for(&store, custom.as_ref()), store.live_session_ids(), custom)
+        (project_path(&store, dir)?, dirs_for(&store, custom.as_ref())?, store.live_session_ids(), custom)
     };
     if running.iter().any(|id| id == session_id) {
         return Err("That session is already running.".into());
@@ -924,9 +929,9 @@ pub fn resume_remembered(l: &Local, entries: &[Remembered]) -> Vec<(Key, Result<
 fn resume_remembered_with(l: &Local, entries: &[Remembered], pause: &mut dyn FnMut(Duration)) -> Vec<(Key, Result<(), String>)> {
     let mut order: Vec<&Remembered> = entries.iter().collect();
     order.sort_by_key(|e| e.last_seen_ms);
-    let (dirs, running, agents, service, customs) = {
+    let (dirs, running, agents, service, customs, claude_dir) = {
         let store = l.store.lock().unwrap();
-        (store.agent_dirs(), store.live_session_ids(), store.agents_source(), store.opencode_service(), store.config.custom_agents.clone())
+        (store.agent_dirs(), store.live_session_ids(), store.agents_source(), store.opencode_service(), store.config.custom_agents.clone(), store.claude_dir().to_path_buf())
     };
     // Listing the agents can take seconds: only when one beyond Claude Code is asked for.
     let installed: Vec<model::Harness> = if order.iter().any(|e| e.agent != model::Harness::ClaudeCode) { agents().into_iter().map(|a| a.harness).collect() } else { vec![] };
@@ -936,7 +941,7 @@ fn resume_remembered_with(l: &Local, entries: &[Remembered], pause: &mut dyn FnM
         // A session of a custom Claude agent's config folder resumes with the
         // first agent that uses the folder, never with plain `claude`.
         let custom = match e.config_dir.as_deref() {
-            Some(d) => customs.iter().find(|a| a.kind == model::Harness::ClaudeCode && a.config_dir.as_deref().is_some_and(|c| same_folder(c, d))).map(Some).ok_or(NO_CUSTOM_AGENT),
+            Some(d) => customs.iter().find(|a| crate::custom_agent::usable_config_dir(a, &claude_dir).is_some_and(|c| same_folder(&c.to_string_lossy(), d))).map(Some).ok_or(NO_CUSTOM_AGENT),
             None => Ok(None),
         };
         let folder_dirs = match e.config_dir.as_deref() {
@@ -2999,6 +3004,18 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_agent_with_an_unusable_config_folder_is_refused() {
+        let (_dir, store) = store_with_projects(&["proj"]);
+        store.lock().unwrap().config.custom_agents.push(max_agent("agent-1", "claude-max", Path::new("rel/dir")));
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        let why = "Maya cannot read that custom agent's config folder.".to_string();
+        assert_eq!(list_resumable_sessions(&l, Harness::ClaudeCode, Some("agent-1"), "proj").unwrap_err(), why);
+        assert_eq!(resume_session(&l, Harness::ClaudeCode, Some("agent-1"), "proj", "m1"), Err(why));
+        assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn an_unknown_custom_agent_is_refused() {
         let (_dir, store) = store_with_projects(&["proj"]);
         let fake = FakeTerminal::default();
@@ -3022,9 +3039,9 @@ mod tests {
         let store = after_restart(&claude, vec![entry]);
         {
             let mut s = store.lock().unwrap();
-            // The second spells the same folder with a trailing slash.
-            s.config.custom_agents.push(max_agent("agent-1", "claude-max", &max));
-            s.config.custom_agents.push(max_agent("agent-2", "claude-max2", Path::new(&format!("{}/", max.display()))));
+            // The first (the one chosen) spells the folder with a trailing slash.
+            s.config.custom_agents.push(max_agent("agent-1", "claude-max", Path::new(&format!("{}/", max.display()))));
+            s.config.custom_agents.push(max_agent("agent-2", "claude-max2", &max));
         }
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
