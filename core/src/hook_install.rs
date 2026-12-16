@@ -390,9 +390,30 @@ pub fn status(claude_dir: &Path) -> Result<bool, String> {
     Ok(is_installed(&read_settings(claude_dir, "settings.json")?))
 }
 
+/// The custom folders that lack Maya's hooks while `claude_dir` has them:
+/// agents saved before hooks reached their folders. Empty when `claude_dir`
+/// has no hooks (the user never installed them), so nothing is added unasked.
+pub fn folders_missing_hooks(claude_dir: &Path, folders: &[PathBuf]) -> Vec<PathBuf> {
+    if status(claude_dir) != Ok(true) {
+        return Vec::new();
+    }
+    folders.iter().filter(|f| status(f) != Ok(true)).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_missing_hooks_wait_for_the_claude_dir_to_have_them() {
+        let t = tempfile::tempdir().unwrap();
+        let (claude, with, without) = (t.path().join(".claude"), t.path().join("with"), t.path().join("without"));
+        let folders = [with.clone(), without.clone()];
+        install_in_folder(&with).unwrap();
+        assert!(folders_missing_hooks(&claude, &folders).is_empty(), "no hooks in the claude dir: nothing to copy");
+        install_in_folder(&claude).unwrap();
+        assert_eq!(folders_missing_hooks(&claude, &folders), [without]);
+    }
 
     #[cfg(windows)]
     #[test]

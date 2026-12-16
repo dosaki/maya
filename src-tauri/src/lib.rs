@@ -641,13 +641,13 @@ fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<S
     match (saved, failed) {
         (Some(agent), _) => {
             // A folder of its own gets Maya's hooks when they are on in ~/.claude.
-            let note = agent.config_dir.as_deref().and_then(|dir| {
+            let note = ca::usable_config_dir(&agent, &claude).and_then(|dir| {
                 if !matches!(hook_install::status(&claude), Ok(true)) {
                     return None;
                 }
-                hook_install::install_in_folder(std::path::Path::new(dir))
+                hook_install::install_in_folder(&dir)
                     .err()
-                    .map(|e| format!("Maya could not add her hooks to {dir}: {e}"))
+                    .map(|e| format!("Maya could not add her hooks to {}: {e}", dir.display()))
             });
             Ok(SavedCustomAgent { agent, note })
         }
@@ -2173,12 +2173,11 @@ fn hook_dirs(state: &AppState) -> (std::path::PathBuf, Vec<std::path::PathBuf>) 
 #[tauri::command(async)]
 fn hook_status(state: TauriState<AppState>) -> Result<bool, String> {
     let (dir, folders) = hook_dirs(&state);
-    for d in std::iter::once(&dir).chain(folders.iter()) {
-        if !hook_install::status(d)? {
-            return Ok(false);
-        }
+    if !hook_install::status(&dir)? {
+        return Ok(false);
     }
-    Ok(true)
+    // A custom folder with an unreadable settings.json counts as not installed.
+    Ok(folders.iter().all(|f| hook_install::status(f) == Ok(true)))
 }
 
 #[tauri::command(async)]
@@ -2186,7 +2185,7 @@ fn install_hook(state: TauriState<AppState>) -> Result<bool, String> {
     let (dir, folders) = hook_dirs(&state);
     hook_install::install_to(&dir)?;
     for f in &folders {
-        hook_install::install_in_folder(f)?;
+        hook_install::install_in_folder(f).map_err(|e| format!("{}: {e}", f.display()))?;
     }
     hook_status(state)
 }
@@ -2196,7 +2195,7 @@ fn remove_hook(state: TauriState<AppState>) -> Result<bool, String> {
     let (dir, folders) = hook_dirs(&state);
     hook_install::remove_from(&dir)?;
     for f in folders.iter().filter(|f| f.join("settings.json").exists()) {
-        hook_install::remove_from(f)?;
+        hook_install::remove_from(f).map_err(|e| format!("{}: {e}", f.display()))?;
     }
     hook_status(state)
 }
@@ -2661,6 +2660,17 @@ pub fn run() {
                 quit_guard::guard_terminate(app.handle());
                 quit_guard::watch_power_off();
             }
+            // Agents saved before hooks reached their folders get them now,
+            // when ~/.claude has them. File work, so off the setup thread.
+            let hooks_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let (dir, folders) = hook_dirs(&hooks_handle.state::<AppState>());
+                for f in hook_install::folders_missing_hooks(&dir, &folders) {
+                    if let Err(e) = hook_install::install_in_folder(&f) {
+                        maya_core::log::line("hooks", format!("could not add Maya's hooks to {}: {e}", f.display()));
+                    }
+                }
+            });
             // Starts the agents' first listing, so the start form finds it ready.
             let _ = agents::snapshot();
             let handle = app.handle().clone();
