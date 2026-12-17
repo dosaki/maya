@@ -52,6 +52,22 @@ const view = (snap: Partial<WorkView["snapshot"]>): WorkView => ({
 const card = (sessionId: string, over: Partial<Card> = {}): Card =>
   ({ sessionId, pid: 1, name: "c", cwd: "/w", state: "idle", stateSince: 0, snippet: "", awaiting: null, hasInbox: false, harness: "claude-code", pr: null, context: null, ...over }) as Card;
 
+describe("due rows", () => {
+  it("puts due rows first, earliest due first", () => {
+    const v = view({ actions: [item("new", { createdAt: NOW - 1000 }), item("late", { due: NOW - 60_000 }), item("early", { due: NOW - 2 * H }), item("soon", { due: NOW + H })] });
+    const rows = buildTodo(v, [], NOW);
+    expect(rows.map((r) => r.key)).toEqual(["action:early", "action:late", "action:new", "action:soon"]);
+    expect(rows.map((r) => r.isDue)).toEqual([true, true, false, false]);
+    expect(rows[3].due).toBe(NOW + H);
+    expect(rows[2].due).toBeNull();
+  });
+
+  it("a done item is never due", () => {
+    const rows = buildTodo(view({ actions: [item("a", { due: NOW - H, closed: { how: "done", by: { kind: "you" }, at: NOW - 1000 } })] }), [], NOW);
+    expect(rows[0].isDue).toBe(false);
+  });
+});
+
 describe("buildTodo", () => {
   it("orders_open_newest_first_then_done", () => {
     const rows = buildTodo(

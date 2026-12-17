@@ -25,6 +25,10 @@ export interface TodoRow {
   /** An action item's detail; what a search also looks through. */
   detail?: string;
   actionId?: string;
+  /** When an action item comes due (epoch ms); null for none and for every other row. */
+  due: number | null;
+  /** Open and past its due time: sorts first and offers Snooze. */
+  isDue: boolean;
   pr?: ReviewPr;
   run?: DeploymentRun;
   session?: OpenTarget;
@@ -78,7 +82,7 @@ function actionRow(a: ActionItem, now: number): TodoRow | null {
   const line = [who(a.createdBy)];
   const h = a.link ? host(a.link) : null;
   if (h) line.push(h);
-  const row: TodoRow = { key: `action:${a.id}`, kind: "action", title: a.title, line, age: done ? done.at : a.createdAt, done, tickable: true, actionId: a.id };
+  const row: TodoRow = { key: `action:${a.id}`, kind: "action", title: a.title, line, age: done ? done.at : a.createdAt, done, tickable: true, actionId: a.id, due: a.due ?? null, isDue: !done && a.due != null && a.due <= now };
   if (a.link) row.link = a.link;
   if (a.detail?.trim()) row.detail = a.detail;
   if (a.source) row.source = a.source;
@@ -86,7 +90,7 @@ function actionRow(a: ActionItem, now: number): TodoRow | null {
 }
 
 function prRow(p: ReviewPr): TodoRow | null {
-  const base = { title: p.title, age: time(p.updatedAt), done: null, tickable: false, link: p.url, pr: p };
+  const base = { title: p.title, age: time(p.updatedAt), done: null, tickable: false, link: p.url, pr: p, due: null, isDue: false };
   if (p.reasons.includes("review") && p.myReview === null) {
     return { ...base, key: p.url, kind: "review", line: [from(`${p.repo} ${prRef(p)}`, p.author)], tickHint: TICK_HINT.review };
   }
@@ -106,6 +110,8 @@ function runRow(r: DeploymentRun): TodoRow {
     age: time(r.since),
     done: null,
     tickable: false,
+    due: null,
+    isDue: false,
     tickHint: TICK_HINT.deployment,
     link: r.url,
     run: r,
@@ -134,7 +140,7 @@ export function settled(view: WorkView, id: string, mark: "done" | "open" | "del
   return mark === "open" ? a.closed == null : a.closed?.how === "done";
 }
 
-/** The rows of the To do list: open ones newest first, then those done in the last day, most recently done first. */
+/** The rows of the To do list: open ones due first, then newest first, then those done in the last day, most recently done first. */
 export function buildTodo(view: WorkView, board: Card[], now: number): TodoRow[] {
   const s = view.snapshot;
   const open: TodoRow[] = [];
@@ -152,9 +158,10 @@ export function buildTodo(view: WorkView, board: Card[], now: number): TodoRow[]
   for (const d of s.recent) {
     if (openKeys.has(d.key)) continue; // it came back: the open row wins
     if (now - d.at >= DONE_SHOWN_MS) continue;
-    done.push({ key: d.key, kind: d.kind, title: d.title, line: [d.line], age: d.at, done: { at: d.at, why: d.why, auto: true }, tickable: false });
+    done.push({ key: d.key, kind: d.kind, title: d.title, line: [d.line], age: d.at, done: { at: d.at, why: d.why, auto: true }, tickable: false, due: null, isDue: false });
   }
-  open.sort((a, b) => b.age - a.age);
+  // Due rows first, the earliest due first; the rest newest first.
+  open.sort((a, b) => (a.isDue === b.isDue ? (a.isDue ? (a.due ?? 0) - (b.due ?? 0) : b.age - a.age) : a.isDue ? -1 : 1));
   done.sort((a, b) => (b.done?.at ?? 0) - (a.done?.at ?? 0));
   const rows = [...open, ...done];
   for (const r of rows) {

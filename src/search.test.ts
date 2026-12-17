@@ -102,7 +102,7 @@ describe("renderBoard empty text", () => {
 });
 
 describe("matchesTodo", () => {
-  const base: TodoRow = { key: "action:a", kind: "action", title: "Rotate the staging token", line: ["Codex in maya", "github.com"], age: 0, done: null, tickable: true, detail: "It leaks in CI logs", link: "https://github.com/acme/web/issues/12" };
+  const base: TodoRow = { key: "action:a", kind: "action", title: "Rotate the staging token", line: ["Codex in maya", "github.com"], age: 0, done: null, tickable: true, due: null, isDue: false, detail: "It leaks in CI logs", link: "https://github.com/acme/web/issues/12" };
 
   it("finds the title, who or where it is from, its detail, its link and its type", () => {
     for (const q of ["staging", "CODEX", "maya", "leaks", "issues/12", "action item", "rotate codex"]) expect(matchesTodo(base, q)).toBe(true);

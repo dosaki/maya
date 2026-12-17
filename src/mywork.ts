@@ -13,6 +13,7 @@ import { formatAge } from "./format";
 import { iconButton, iconElement } from "./icons";
 import { morph } from "./morph";
 import { addressPrompt, buildTodo, startPreset, taskText, TODO_TYPE, settled, withOverlay, type OpenTarget, type Overlay, type TodoRow } from "./mywork-model";
+import { dueLabel, fromInputValue, snoozeChoices, toInputValue } from "./due";
 import { pending, pendingName } from "./pending";
 import type { NewSessionPreset, SendTo } from "./newsession";
 import { matchesSearch, matchesTodo } from "./search";
@@ -532,6 +533,7 @@ function meta(r: TodoRow, now: number): HTMLElement {
       m.append(link);
     } else m.append(el("span", "", part));
   });
+  if (r.due != null && !r.done) m.append(el("span", `todo__due${r.isDue ? " todo__due--now" : ""}`, `due ${dueLabel(r.due, now)}`));
   if (r.done) {
     if (r.done.why) m.append(el("span", "", r.done.why));
     m.append(el("span", "todo__age", `done ${formatAge(r.done.at, now)} ago`));
@@ -551,6 +553,14 @@ function buttons(r: TodoRow, page: Page): HTMLElement {
   const open = () => add(action(iconButton("reply", "Open session", "todo__btn"), "todo-open") as HTMLButtonElement);
   const forge = (pr: ReviewPr) => add(waits(action(iconButton(pr.forge, `Open on ${FORGE_LABEL[pr.forge]}`, "todo__btn todo__btn--quiet"), "todo-forge"), r.key) as HTMLButtonElement);
   if (r.kind === "action") {
+    if (r.isDue) {
+      acts.append(el("span", "todo__snooze-label", "Snooze"));
+      for (const c of snoozeChoices(page.now)) {
+        const b = waits(textButton("card__btn card__btn--quiet todo__snooze", "todo-snooze", c.label), r.key);
+        b.dataset.snooze = c.key;
+        add(b);
+      }
+    }
     if (!r.done) add(action(iconButton("play", "Start a session for this", "todo__btn"), "todo-start") as HTMLButtonElement);
     if (r.session) open();
     add(action(iconButton("edit", "Edit", "todo__btn todo__btn--quiet"), "todo-edit") as HTMLButtonElement);
@@ -600,19 +610,25 @@ function editForm(item: ActionItem, key: string, busy: boolean): HTMLElement {
   link.value = item.link ?? "";
   link.placeholder = "Link (https://…)";
   link.setAttribute("aria-label", "Link");
+  const due = el("input", "todo__field todo-due-input");
+  due.type = "datetime-local";
+  due.name = "due";
+  due.value = item.due != null ? toInputValue(item.due) : "";
+  due.setAttribute("aria-label", "Due (empty for none)");
   const bar = el("div", "todo__bar");
   const del = waits(textButton("card__btn card__btn--quiet todo__delete", "todo-delete", "Delete"), key);
   const cancel = textButton("card__btn", "todo-cancel", "Cancel");
   const save = waits(textButton("card__btn card__btn--primary", "todo-save", "Save"), key);
   for (const b of [del, cancel, save]) b.disabled = busy;
   bar.append(del, el("span", "todo__spacer"), cancel, save);
-  form.append(title, detail, link, bar);
+  form.append(title, detail, link, due, bar);
   return form;
 }
 
 function renderRow(r: TodoRow, page: Page): HTMLElement {
   const row = el("div", `todo__row todo__row--${r.kind}${r.done ? " todo__row--done" : ""}`);
   row.dataset.row = r.key;
+  if (r.isDue) row.classList.add("is-due");
   const t = tick(r, page.now);
   if (t instanceof HTMLButtonElement) t.disabled = page.ui.busy.has(r.key);
   row.append(t);
@@ -735,7 +751,7 @@ async function addItem(root: HTMLElement, page: Page): Promise<void> {
 }
 
 async function saveEdit(root: HTMLElement, page: Page, r: TodoRow, form: Element): Promise<void> {
-  const args = { id: r.actionId, title: field(form, "title")?.trim() ?? "", detail: given(field(form, "detail")), link: given(field(form, "link")) };
+  const args = { id: r.actionId, title: field(form, "title")?.trim() ?? "", detail: given(field(form, "detail")), link: given(field(form, "link")), due: fromInputValue(field(form, "due") ?? "") };
   if (await run(root, page, r.key, `work-save:${r.key}`, "work_edit", args)) {
     page.ui.editing = null;
     paint(root, page);
@@ -785,6 +801,11 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
     case "todo-done":
       if (r.actionId) void run(root, page, r.key, waiting, "work_close", { id: r.actionId, how: "done" }, { overlay: [r.actionId, "done"] });
       return;
+    case "todo-snooze": {
+      const choice = snoozeChoices(page.now).find((c) => c.key === control.dataset.snooze);
+      if (r.actionId && choice) void run(root, page, r.key, waiting, "work_due", { id: r.actionId, due: choice.due });
+      return;
+    }
     case "todo-reopen":
       if (r.actionId) void run(root, page, r.key, waiting, "work_reopen", { id: r.actionId }, { overlay: [r.actionId, "open"] });
       return;
