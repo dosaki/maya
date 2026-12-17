@@ -12,7 +12,10 @@ use maya_core::notify;
 use maya_core::program::{self, Program};
 use maya_core::routine::inbox::{self, Note, NoteKind};
 use maya_core::routine::run::{self, McpServer, RunSpec};
-use maya_core::routine::view::{LiveRun, RoutineRow};
+use maya_core::net::protocol::{CommandKind, Request};
+use maya_core::net::routing::ROUTE_TIMEOUT;
+use maya_core::routine::view::{LiveRun, RoutineOp, RoutineRow};
+use serde_json::Value;
 use maya_core::routine::{self, schedule, Outcome, Question, Routine, RoutinesFile, RunRecord, State, Trigger};
 use maya_core::store::now_ms;
 use serde::Serialize;
@@ -861,36 +864,56 @@ pub(crate) fn routine_delete(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command(async)]
 pub(crate) fn routine_run_now(app: AppHandle, id: String) -> Result<(), String> {
-    start(&app, &id, Trigger::RunNow, false)
+    run_now(&app, &id)
+}
+
+fn run_now(app: &AppHandle, id: &str) -> Result<(), String> {
+    start(app, id, Trigger::RunNow, false)
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_set_enabled(app: AppHandle, id: String, enabled: bool) -> Result<Routine, String> {
-    let saved = app.state::<AppState>().routines.lock().unwrap().set_enabled(&id, enabled, now_ms())?;
-    emit(&app);
+    set_enabled(&app, &id, enabled)
+}
+
+fn set_enabled(app: &AppHandle, id: &str, enabled: bool) -> Result<Routine, String> {
+    let saved = app.state::<AppState>().routines.lock().unwrap().set_enabled(id, enabled, now_ms())?;
+    emit(app);
     Ok(saved)
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_stop(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<AppState>().routines.lock().unwrap().stop(&id)
+    stop(&app, &id)
+}
+
+fn stop(app: &AppHandle, id: &str) -> Result<(), String> {
+    app.state::<AppState>().routines.lock().unwrap().stop(id)
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_history(app: AppHandle, id: String) -> Vec<RunRecord> {
-    app.state::<AppState>().routines.lock().unwrap().history(&id)
+    history(&app, &id)
+}
+
+fn history(app: &AppHandle, id: &str) -> Vec<RunRecord> {
+    app.state::<AppState>().routines.lock().unwrap().history(id)
 }
 
 /// The last `LOG_TAIL` bytes of a run's log.
 #[tauri::command(async)]
 pub(crate) fn routine_log(app: AppHandle, id: String, run: String) -> Result<String, String> {
+    log_of(&app, &id, &run)
+}
+
+fn log_of(app: &AppHandle, id: &str, run: &str) -> Result<String, String> {
     let state = app.state::<AppState>();
     let path = {
         let s = state.routines.lock().unwrap();
-        if s.routine(&id).is_none() || !routine_id(&id) || !run_id(&run) {
+        if s.routine(id).is_none() || !routine_id(id) || !run_id(run) {
             return Err("That run is gone.".into());
         }
-        routine::log_path(&s.dir, &id, &run)
+        routine::log_path(&s.dir, id, run)
     };
     tail(&path, LOG_TAIL).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "That run left no log.".into() } else { format!("Could not read the log: {e}") })
 }
@@ -910,6 +933,10 @@ fn tail(path: &Path, max: u64) -> std::io::Result<String> {
 /// and the answer, and the question leaves Waiting for you.
 #[tauri::command(async)]
 pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Result<(), String> {
+    answer_question(&app, &id, &answer)
+}
+
+fn answer_question(app: &AppHandle, id: &str, answer: &str) -> Result<(), String> {
     let answer = answer.trim().to_string();
     if answer.is_empty() {
         return Err("Type an answer.".into());
@@ -920,17 +947,80 @@ pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Resu
         let q = s.waiting.iter().find(|q| q.id == id).ok_or("That question is gone.")?;
         s.routine(&q.routine).cloned().ok_or(GONE)?
     };
-    let (program, claude_dir) = program_here(&app, &r);
-    let begun = state.routines.lock().unwrap().answer(&id, &answer, &r, now_ms(), program)?;
-    launch(&app, begun, &claude_dir);
-    emit(&app);
+    let (program, claude_dir) = program_here(app, &r);
+    let begun = state.routines.lock().unwrap().answer(id, &answer, &r, now_ms(), program)?;
+    launch(app, begun, &claude_dir);
+    emit(app);
     Ok(())
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_dismiss(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<AppState>().routines.lock().unwrap().dismiss(&id)?;
-    emit(&app);
+    dismiss(&app, &id)
+}
+
+fn dismiss(app: &AppHandle, id: &str) -> Result<(), String> {
+    app.state::<AppState>().routines.lock().unwrap().dismiss(id)?;
+    emit(app);
+    Ok(())
+}
+
+fn json<T: Serialize>(v: T) -> Result<Option<Value>, String> {
+    serde_json::to_value(v).map(Some).map_err(|e| e.to_string())
+}
+
+/// Runs `op` on this machine, through the code the commands use. `History`
+/// gives the runs, `Log` the text, `SetEnabled` the saved routine.
+pub(crate) fn serve(app: &AppHandle, op: RoutineOp) -> Result<Option<Value>, String> {
+    match op {
+        RoutineOp::RunNow { id } => run_now(app, &id).map(|()| None),
+        RoutineOp::SetEnabled { id, enabled } => json(set_enabled(app, &id, enabled)?),
+        RoutineOp::Stop { id } => stop(app, &id).map(|()| None),
+        RoutineOp::Answer { id, answer } => answer_question(app, &id, &answer).map(|()| None),
+        RoutineOp::Dismiss { id } => dismiss(app, &id).map(|()| None),
+        RoutineOp::History { id } => json(history(app, &id)),
+        RoutineOp::Log { id, run } => json(log_of(app, &id, &run)?),
+    }
+}
+
+/// Runs `op` on the machine shown as `machine` (`None`: this one), on a main:
+/// here, or sent to the owner as a command.
+pub(crate) fn route(app: &AppHandle, machine: Option<&str>, op: RoutineOp) -> Result<Option<Value>, String> {
+    let Some(m) = machine else { return serve(app, op) };
+    let state = app.state::<AppState>();
+    let own = {
+        let name = state.store.lock().unwrap().config.network.name.clone();
+        maya_core::net::client::display_name(&name, &maya_core::net::local_hostname())
+    };
+    if m == own {
+        return serve(app, op);
+    }
+    route_check(&crate::remote_boards(&state), m)?;
+    crate::net_app::send_command(app, m, CommandKind::Routine { op }, ROUTE_TIMEOUT)
+}
+
+/// A request on a routine of `machine`, from the page: to the main when this
+/// Maya is an assistant, otherwise as `route` says.
+#[tauri::command(async)]
+pub(crate) fn routine_on(app: AppHandle, machine: String, op: RoutineOp) -> Result<Option<Value>, String> {
+    let state = app.state::<AppState>();
+    let role = state.store.lock().unwrap().config.network.role;
+    if role == maya_core::config::NetworkRole::Assistant {
+        let lane = state.lane.clone();
+        return lane.request(Some(machine), Request::Routine(op), ROUTE_TIMEOUT).map_err(|e| if e == maya_core::net::client::NOT_CONNECTED { "Maya is not connected to the main.".to_string() } else { e });
+    }
+    route(&app, Some(&machine), op)
+}
+
+/// Whether a request for the assistant shown as `machine` can go: it is
+/// connected and its Maya knows routines. Pure, so a test can pin it.
+pub(crate) fn route_check(remotes: &[maya_core::net::merge::RemoteBoard], machine: &str) -> Result<(), String> {
+    if !maya_core::net::merge::is_connected(remotes, machine) {
+        return Err(format!("{machine} is away."));
+    }
+    if !maya_core::net::merge::takes_routines(remotes, machine) {
+        return Err(format!("{machine}'s Maya is too old for routines."));
+    }
     Ok(())
 }
 
@@ -1448,5 +1538,28 @@ mod tests {
         s.file.state.clear();
         s.skip(&r.id, false, t0() + 20 * MIN);
         assert_eq!(s.file.state[&r.id], State { since: t0() + 20 * MIN, failures: 0 });
+    }
+
+    fn board(machine: &str, connected: bool, routines: Option<maya_core::routine::view::MachineRoutines>) -> maya_core::net::merge::RemoteBoard {
+        maya_core::net::merge::RemoteBoard { machine: machine.into(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, routines }
+    }
+
+    #[test]
+    fn a_request_for_an_away_machine_is_refused_at_once() {
+        let remotes = vec![board("laptop", false, Some(Default::default()))];
+        assert_eq!(route_check(&remotes, "laptop"), Err("laptop is away.".into()));
+        assert_eq!(route_check(&[], "laptop"), Err("laptop is away.".into()), "an unknown machine is away too");
+    }
+
+    #[test]
+    fn an_older_assistant_is_refused_without_sending() {
+        let remotes = vec![board("laptop", true, None)];
+        assert_eq!(route_check(&remotes, "laptop"), Err("laptop's Maya is too old for routines.".into()));
+    }
+
+    #[test]
+    fn a_connected_assistant_that_sends_routines_can_be_asked() {
+        let remotes = vec![board("laptop", true, Some(Default::default()))];
+        assert_eq!(route_check(&remotes, "laptop"), Ok(()));
     }
 }

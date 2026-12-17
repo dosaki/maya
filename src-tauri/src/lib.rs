@@ -351,6 +351,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_CUSTOM_AGENTS.to_string());
         // A custom agent's resume: on this machine, or relayed to one that can.
         caps.push(net::protocol::CAP_CUSTOM_RESUME.to_string());
+        // Routines: any member's request on a machine's routines, through this main.
+        caps.push(net::protocol::CAP_ROUTINES.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -2673,7 +2675,8 @@ pub fn run() {
             routines_app::routine_history,
             routines_app::routine_log,
             routines_app::routine_answer,
-            routines_app::routine_dismiss
+            routines_app::routine_dismiss,
+            routines_app::routine_on
         ])
         .setup(move |app| {
             let log_path = dir.join("maya").join("maya.log");
