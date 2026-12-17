@@ -26,6 +26,7 @@ use maya_core::store::now_ms;
 use maya_core::work::action::{self, unseen_agent_items, ActionItem, Added, CloseHow, CreatedBy, Op, OpKind, RecentDone, RecentKind, Source, WorkFile, DONE_SHOWN_MS, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD as TOO_OLD};
 use maya_core::work::inbox::{self, Claimed};
 use maya_core::work::store::{self, Loaded};
+use maya_core::work::reminder::{self, Fired};
 use maya_core::work::{origin, WorkSnapshot};
 use serde::Serialize;
 use serde_json::Value;
@@ -118,6 +119,9 @@ pub struct WorkService {
     /// this content keeps the author written in it, and only until it is
     /// delivered once; any other op found there is taken as an agent's.
     own_ops: HashMap<String, Op>,
+    /// The reminders already fired, by item, and the file that keeps them.
+    fired: Fired,
+    fired_path: PathBuf,
 }
 
 impl WorkService {
@@ -127,7 +131,8 @@ impl WorkService {
         let path = store::path(claude_dir);
         let loaded = store::load(&path);
         let outbox = inbox::outbox_dir(claude_dir);
-        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new(), link_down: false, own_ops: HashMap::new() };
+        let fired_path = reminder::path(claude_dir);
+        let mut w = WorkService { path, outbox, file: WorkFile::default(), unreadable: None, notice: None, last: None, from_main: None, main_work: false, main_too_old: false, may_mirror: false, seen: HashSet::new(), answers: HashMap::new(), link_down: false, own_ops: HashMap::new(), fired: Fired::load(&fired_path), fired_path };
         w.take(loaded, now);
         w
     }
@@ -601,6 +606,40 @@ fn announce(app: &AppHandle, fresh: &[ActionItem]) {
     }
 }
 
+/// The items on this Maya's copy of the list that have come due and not
+/// fired yet: a banner on every Maya, a spoken line on the main. The work
+/// lock is held only to pick them; the file is saved, then the banner and
+/// the speech run with no lock held.
+fn fire_reminders(app: &AppHandle, now: u64) {
+    let state = app.state::<AppState>();
+    let role = role_of(&state);
+    let (fire, fired, path) = {
+        let mut w = state.work.lock().unwrap();
+        let items = w.open_items(role);
+        let before = w.fired.clone();
+        let fire = reminder::to_fire(&items, &mut w.fired, now);
+        if w.fired == before {
+            return;
+        }
+        (fire, w.fired.clone(), w.fired_path.clone())
+    };
+    if let Err(e) = fired.save(&path) {
+        log::line("work", format!("could not save the reminders already fired: {e}"));
+    }
+    if fire.is_empty() {
+        return;
+    }
+    let lines = reminder::lines(&fire);
+    log::line("work", format!("reminder: {}", lines.body));
+    let a = crate::reminder_rules(app);
+    notify::banner(&lines.title, "", &lines.body, a.banner_sound, notify::BannerClick::MyWork);
+    if a.speak {
+        a.say(lines.spoken);
+    }
+    // The row moves up now, with no new snapshot.
+    refresh(app);
+}
+
 /// The action items still open, for Maya's brain.
 pub fn open_items(app: &AppHandle) -> Vec<ActionItem> {
     let state = app.state::<AppState>();
@@ -808,6 +847,7 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
     if !ready {
         return;
     }
+    fire_reminders(app, now);
     // Asked after the outbox is claimed: an op is known before it is written.
     // Each outbox op checked, and which of them were Maya's own as written.
     let checked = std::cell::RefCell::new(Vec::<(String, bool)>::new());
@@ -881,10 +921,16 @@ pub(crate) fn work_add(app: AppHandle, title: String, detail: Option<String>, li
 
 /// Saves the Edit form: every field as it stands, a blank one cleared.
 #[tauri::command(async)]
-pub(crate) fn work_edit(app: AppHandle, id: String, title: String, detail: Option<String>, link: Option<String>) -> Result<Option<ActionItem>, String> {
+pub(crate) fn work_edit(app: AppHandle, id: String, title: String, detail: Option<String>, link: Option<String>, due: Option<u64>) -> Result<Option<ActionItem>, String> {
     let (detail, link) = (given(detail), given(link));
     action::validate(&title, detail.as_deref(), link.as_deref())?;
-    submit(&app, by_you(OpKind::Edit { item: id, title: Some(title), detail: Some(detail), link: Some(link), due: None }))
+    submit(&app, by_you(OpKind::Edit { item: id, title: Some(title), detail: Some(detail), link: Some(link), due: Some(due) }))
+}
+
+/// Moves an item's due time (Snooze): an Edit with only `due` set.
+#[tauri::command(async)]
+pub(crate) fn work_due(app: AppHandle, id: String, due: u64) -> Result<Option<ActionItem>, String> {
+    submit(&app, by_you(OpKind::Edit { item: id, title: None, detail: None, link: None, due: Some(Some(due)) }))
 }
 
 /// Ticks an item off (`"done"`) or deletes it (`"deleted"`).

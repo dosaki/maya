@@ -2,6 +2,7 @@
 
 pub mod action;
 pub mod due;
+pub mod reminder;
 pub mod store;
 pub mod inbox;
 pub mod origin;
