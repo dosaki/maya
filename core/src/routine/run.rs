@@ -184,6 +184,9 @@ pub struct RunSpec {
     pub mcp: Option<McpServer>,
     pub log: PathBuf,
     pub limit: Duration,
+    /// `cwd` is the routine's own folder, made when missing; one the user
+    /// chose must be there.
+    pub own_cwd: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -259,8 +262,9 @@ fn end_group(child: &std::process::Child) {
 /// Runs the agent once, unattended, in `spec.cwd`: its output (stdout and
 /// stderr) goes to `spec.log`. At the time limit, or when `stop` is set, the
 /// agent and everything it started are killed; when it exits, what it left
-/// in its process group is. Creates the work folder, and the log's folder
-/// and the one above it (`<id>/logs/`, `<id>/`) private to the user.
+/// in its process group is. Creates the routine's own work folder (a
+/// folder the user chose must be there), and the log's folder and the one
+/// above it (`<id>/logs/`, `<id>/`) private to the user.
 pub fn run(spec: &RunSpec, stop: &AtomicBool) -> Finished {
     let failed = |e: String| Finished::ended(Outcome::Failed, Some(e));
     let a = match args(spec.agent, spec.model.as_deref(), &spec.name, &spec.prompt, spec.mcp.as_ref()) {
@@ -274,8 +278,12 @@ pub fn run(spec: &RunSpec, stop: &AtomicBool) -> Finished {
             }
         }
     }
-    if let Err(e) = std::fs::create_dir_all(&spec.cwd) {
-        return failed(format!("Could not create {}: {e}", spec.cwd.display()));
+    if spec.own_cwd {
+        if let Err(e) = std::fs::create_dir_all(&spec.cwd) {
+            return failed(format!("Could not create {}: {e}", spec.cwd.display()));
+        }
+    } else if !(spec.cwd.is_absolute() && spec.cwd.is_dir()) {
+        return failed(format!("The folder {} is not there.", spec.cwd.display()));
     }
     let (out, err) = match create_log(&spec.log).and_then(|f| Ok((f.try_clone()?, f))) {
         Ok(files) => files,
@@ -477,6 +485,7 @@ mod tests {
                 mcp: Some(McpServer { command: "/h/maya-hook".into(), env: vec![] }),
                 log: d.join("routine-1").join("logs").join("run-7.log"),
                 limit,
+                own_cwd: true,
             }
         }
 
@@ -503,6 +512,20 @@ mod tests {
             assert!(log.contains("routine-1\n"), "ran in its work folder: {log}");
             assert!(log.contains("prompt=You are running the routine\nline two\n"), "the prompt came on stdin: {log}");
             assert!(s.cwd.is_dir());
+        }
+
+        #[test]
+        fn a_chosen_folder_that_is_missing_fails_the_run() {
+            let d = tempfile::tempdir().unwrap();
+            let mut s = spec(d.path(), "#!/bin/sh\necho ran > \"$PIDFILE\"\n", Duration::from_secs(30));
+            s.own_cwd = false;
+            let f = run(&s, &AtomicBool::new(false));
+            assert_eq!(f, Finished::ended(Outcome::Failed, Some(format!("The folder {} is not there.", s.cwd.display()))));
+            assert!(!s.cwd.exists(), "a chosen folder is never made");
+            assert!(!d.path().join("pid").exists(), "the agent did not start");
+            std::fs::create_dir_all(&s.cwd).unwrap();
+            crate::test_script::write(&d.path().join("fake-claude"), "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"Ok.\"}'\n");
+            assert_eq!(run(&s, &AtomicBool::new(false)).outcome, Outcome::Done);
         }
 
         #[test]

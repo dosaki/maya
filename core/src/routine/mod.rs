@@ -189,10 +189,17 @@ pub fn dir(claude_dir: &Path) -> PathBuf {
     claude_dir.join("maya").join("routines")
 }
 
-/// Where a routine's runs work when the user chose no folder.
+/// The folder the user chose for the routine's runs, trimmed; None for
+/// the routine's own.
+pub fn chosen_folder(routine: &Routine) -> Option<&str> {
+    routine.folder.as_deref().map(str::trim).filter(|f| !f.is_empty())
+}
+
+/// Where a routine's runs work: the folder the user chose, or the
+/// routine's own when they chose none.
 pub fn work_folder(dir: &Path, routine: &Routine) -> PathBuf {
-    match routine.folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-        Some(folder) => PathBuf::from(folder),
+    match chosen_folder(routine) {
+        Some(folder) => crate::config::expand_home(folder),
         None => dir.join(&routine.id),
     }
 }
@@ -302,6 +309,9 @@ pub fn validate(r: &Routine) -> Result<(), String> {
     if r.instructions.trim().is_empty() {
         return Err("A routine needs instructions.".into());
     }
+    if chosen_folder(r).is_some_and(|f| !crate::config::expand_home(f).is_absolute()) {
+        return Err("The folder must be a full path, like ~/dev/repo or /Users/you/dev/repo.".into());
+    }
     if !(1..=720).contains(&r.limit_min) {
         return Err("The time limit is 1 to 720 minutes.".into());
     }
@@ -385,6 +395,20 @@ mod tests {
         assert!(bad(&|r| r.schedule = Schedule::At { times: vec![540, 1440], days: Days(0) }));
         assert!(!bad(&|r| r.schedule = Schedule::At { times: vec![0, 1439], days: Days(0) }));
         assert!(!bad(&|r| r.schedule = Schedule::Manual));
+    }
+
+    #[test]
+    fn a_chosen_folder_is_a_full_path() {
+        let mut r = routine();
+        let full = std::env::temp_dir().join("repo").display().to_string();
+        for ok in [None, Some("  "), Some("~"), Some("~/dev/repo"), Some(full.as_str())] {
+            r.folder = ok.map(String::from);
+            assert_eq!(validate(&r), Ok(()), "{ok:?}");
+        }
+        for relative in ["dev/repo", "./repo", "~user/repo"] {
+            r.folder = Some(relative.into());
+            assert_eq!(validate(&r).err().as_deref(), Some("The folder must be a full path, like ~/dev/repo or /Users/you/dev/repo."), "{relative}");
+        }
     }
 
     #[test]
@@ -501,6 +525,8 @@ mod tests {
         assert_eq!(work_folder(dir, &r), dir.join("routine-1"));
         r.folder = Some("/work/repo".into());
         assert_eq!(work_folder(dir, &r), PathBuf::from("/work/repo"));
+        r.folder = Some(" ~/dev/repo ".into());
+        assert_eq!(work_folder(dir, &r), dirs::home_dir().unwrap().join("dev/repo"));
         assert_eq!(log_path(dir, "routine-1", "run9"), dir.join("routine-1").join("logs").join("run9.log"));
         assert_eq!(super::dir(Path::new("/home/u/.claude")), PathBuf::from("/home/u/.claude/maya/routines"));
     }

@@ -141,6 +141,7 @@ pub fn spec_for(dir: &Path, hook: Option<PathBuf>, start: &Start) -> RunSpec {
         env,
         log: routine::log_path(dir, &r.id, &start.record.id),
         limit: Duration::from_secs(u64::from(r.limit_min) * 60),
+        own_cwd: routine::chosen_folder(r).is_none(),
     }
 }
 
@@ -1159,6 +1160,11 @@ mod tests {
         assert_eq!(env["MAYA_AGENT"], "codex");
         assert_eq!(spec.mcp.as_ref().map(|m| (m.command.clone(), m.env.clone())), Some(("/h/.claude/maya/maya-hook".into(), spec.env.clone())));
         assert_eq!(spec.cwd, s.dir.join(&r.id));
+        assert!(spec.own_cwd, "Maya makes the routine's own folder");
+        let chosen = Start { routine: Routine { folder: Some("~/dev/repo".into()), ..start.routine.clone() }, record: start.record.clone(), stop: start.stop.clone(), program: start.program.clone(), prompt: start.prompt.clone() };
+        let spec = spec_for(&s.dir, None, &chosen);
+        assert_eq!((spec.cwd, spec.own_cwd), (dirs::home_dir().unwrap().join("dev/repo"), false), "a chosen folder must be there");
+        let spec = spec_for(&s.dir, Some("/h/.claude/maya/maya-hook".into()), &start);
         assert_eq!(spec.log, maya_core::routine::log_path(&s.dir, &r.id, &start.record.id));
         assert_eq!(spec.limit, std::time::Duration::from_secs(30 * 60));
         assert!(spec_for(&s.dir, None, &start).mcp.is_none());
