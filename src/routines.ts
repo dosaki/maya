@@ -287,7 +287,7 @@ function stampOf(view: RoutinesView, id: string): string {
   return `${row?.last?.id ?? ""}:${row?.last?.outcome ?? ""}:${row?.running?.run ?? ""}`;
 }
 
-function onKey(root: HTMLElement, page: Page, ev: KeyboardEvent): void {
+function onKey(root: HTMLElement, ev: KeyboardEvent): void {
   const t = ev.target;
   if (ev.key !== "Enter" || !(t instanceof HTMLInputElement) || !t.classList.contains("routines__reply")) return;
   ev.preventDefault();
@@ -306,7 +306,7 @@ export function renderRoutines(root: HTMLElement, view: RoutinesView, now: numbe
     pages.set(root, page);
     const p = page;
     root.addEventListener("click", (ev) => onClick(root, p, ev.target as Element));
-    root.addEventListener("keydown", (ev) => onKey(root, p, ev));
+    root.addEventListener("keydown", (ev) => onKey(root, ev));
   }
   page.view = view;
   page.now = now;
