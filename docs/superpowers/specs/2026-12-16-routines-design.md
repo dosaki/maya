@@ -87,7 +87,12 @@ Five pull requests, each bumping the version and adding release notes:
     show on the board (§1, "Custom Claude config folders").
 2. Reminders: due times, firing, Snooze, and the brain setting them (§6).
 3. Routines: definitions, scheduler, runner, Maya's tools, the Routines
-   tab, the network (§2–§5, §7, §8).
+   tab, the network (§2–§5, §7, §8). Built as two pull requests:
+   3a. Routines on this machine (built in 0.75.0): everything in §2–§4
+       and §8 except the network.
+   3b. Between machines and the phone (§7): the routines snapshot, the
+       `routines` cap, forwarded requests, away machines, the phone tab
+       and the form's machine field.
 4. The brain and routines: her actions, "Maya (herself)" schedules, and
    `tell_maya` / `ask_user` reaching her (§5, §6).
 
@@ -224,6 +229,23 @@ connected machine by sending it a request.
 - **Failures.** A failed run shows as failed. Three failures in a row raise
   one banner ("Gmail check has failed 3 times: \<reason\>") and tell the
   brain; the routine keeps its schedule **(my call)**.
+
+- **PR 3a** (built in 0.75.0) ships routines on this machine, with no
+  network code: the tab lists this machine's routines only. Rulings:
+  - Unattended agents use their no-prompt modes: Codex `--approve-for-me`
+    (codex-cli has no `--full-auto`; the same mode as the Codex brain),
+    OpenCode `--auto`.
+  - A run ends its whole process group, also after a normal exit, so an
+    unattended run leaves nothing behind. On Windows only the direct child
+    ends.
+  - `tell_maya` is kept on the run's record until PR 4 gives it to the
+    brain; with `urgent` it raises a banner. The three-failures banner is
+    likewise silent until then.
+  - A run raises at most 5 banners (notify, urgent `tell_maya`, `ask_user`);
+    the rest stay on its record. Questions past the cap are still created
+    and wait in Waiting for you, without a banner.
+  - A `routines.json` that cannot be read is set aside as `.bad`, not
+    overwritten. Routine ids are never reused.
 
 ### 4. Maya's tools for runs
 
