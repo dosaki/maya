@@ -169,9 +169,11 @@ A routine has:
 - an **agent** (from the shared picker, plus "Maya (herself)", §6) and a
   **model**;
 - a **machine** (any Maya in the group; not a phone);
-- a **folder**: `~/.claude/maya/routines/<id>/` by default, where the run
-  starts and keeps what it needs between runs; the user can pick another
-  folder, for example a repository;
+- a **folder**: `~/.claude/maya/routines/<id>/work/` by default, where the
+  run starts and keeps what it needs between runs (its history and logs
+  stay in `<id>/`, out of the agent's way); the user can pick another
+  folder, for example a repository, typed as a full path (`~` allowed),
+  which must be there when a run starts;
 - a **schedule**;
 - a **time limit**: 30 minutes by default **(my call)**;
 - **on or off**.
@@ -236,16 +238,41 @@ connected machine by sending it a request.
     (codex-cli has no `--full-auto`; the same mode as the Codex brain),
     OpenCode `--auto`.
   - A run ends its whole process group, also after a normal exit, so an
-    unattended run leaves nothing behind. On Windows only the direct child
-    ends.
+    unattended run leaves nothing behind. On Windows, Stop and the time
+    limit end the run's process tree (`taskkill /T`); after a normal exit
+    only the agent itself has ended.
+  - Built-in agents start with the login shell's `PATH`
+    (`user_path::get`), as Native terminals do; custom agents run through
+    the login shell already.
   - `tell_maya` is kept on the run's record until PR 4 gives it to the
     brain; with `urgent` it raises a banner. The three-failures banner is
     likewise silent until then.
   - A run raises at most 5 banners (notify, urgent `tell_maya`, `ask_user`);
-    the rest stay on its record. Questions past the cap are still created
-    and wait in Waiting for you, without a banner.
-  - A `routines.json` that cannot be read is set aside as `.bad`, not
-    overwritten. Routine ids are never reused.
+    the rest stay on its record. Questions past the banner cap are still
+    created and wait in Waiting for you, without a banner. A run asks at
+    most 5 questions: later ones are kept on its record as "Asked: …". A
+    run's record keeps at most 50 notes. Instructions are at most 20000
+    characters.
+  - A `routines.json` that does not parse is set aside as `.bad`, not
+    overwritten; one that cannot be read (or set aside) is left as it is
+    and edits are refused until Maya restarts. Routine ids are never
+    reused.
+  - **The scheduler lock.** One Maya on a machine runs its routines: the
+    one holding `~/.claude/maya/routines/scheduler.lock` (an exclusive
+    `File::try_lock`, kept for the process's life). Another Maya shows the
+    routines with "Another Maya on this machine runs these routines.",
+    starts no runs, takes no notes from the inbox and refuses edits; it
+    tries for the lock every 15 s and, on taking it, reads the routines
+    afresh.
+  - **Departures from the §4 table.** Grok and Kiro runs are one-shot CLI
+    runs with no per-run server (not ACP `mcpServers`). Only Claude Code
+    (`--mcp-config`) and Codex (`-c`) get Maya's tool server passed in, and
+    only when `maya-hook` is installed; Antigravity, OpenCode, Grok and
+    Kiro reach Maya only through their own config.
+  - The "Giving a local agent Gmail" how-to page moves to PR 3b.
+  - Known limit: if Maya is force-quit or crashes, a running routine keeps
+    going on its own, without its time limit, and its record says it
+    stopped (the next Maya marks a run left running as stopped).
 
 ### 4. Maya's tools for runs
 
@@ -400,8 +427,8 @@ laptop
 The claude.ai Gmail connector only works for Claude. A Gmail routine on
 OpenCode with an Ollama model needs its own Gmail tool server, set up in
 OpenCode's config on that machine: a Gmail MCP server with the user's own
-Google OAuth client, or an IMAP server with an app password. The plan for
-PR 3 adds a short page to `docs/` on doing this; Maya ships no Gmail code.
+Google OAuth client, or an IMAP server with an app password. PR 3b adds a
+short page to `docs/` on doing this; Maya ships no Gmail code.
 
 ## Checks before or during building
 
