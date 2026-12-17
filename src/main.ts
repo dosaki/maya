@@ -18,11 +18,12 @@ import { initRemembered } from "./remembered";
 import { coveredBy, makePanes, repaintWhenUncovered } from "./panes";
 import { makeTabs, type Tab } from "./tabs";
 import { myWorkCount, renderMyWork, type MyWorkDeps } from "./mywork";
+import { anyRunning, renderRoutines, waitingCount as routinesWaiting, type RoutinesDeps } from "./routines";
 import type { OpenTarget } from "./mywork-model";
 import { initSettings } from "./settings";
 import { showToast } from "./toast";
 import { areas, guardStart, makeWorkItemsView, startWorkItem, workItemActionFor } from "./workitems";
-import { prRef, remoteTerminalToast, type Card, type DeploymentState, type GitProvider, type Pick, type ReviewState, type WorkItemsState, type WorkView } from "./types";
+import { prRef, remoteTerminalToast, type Card, type CustomAgent, type DeploymentState, type GitProvider, type Pick, type ReviewState, type RoutinesView, type WorkItemsState, type WorkView } from "./types";
 import { initMute } from "./mute";
 import { initVoice } from "./voice";
 import { initChat } from "./chat";
@@ -52,6 +53,26 @@ let reviewsView: ReturnType<typeof makeReviewsView> | null = null;
 const reviewUi: ReviewUi = { busy: new Set(), errors: new Map() };
 let workItemsView: ReturnType<typeof makeWorkItemsView> | null = null;
 let search: ReturnType<typeof makeSessionSearch> | null = null;
+let routines: RoutinesView | null = null;
+let routineAgents: CustomAgent[] = [];
+const routinesDeps: RoutinesDeps = {
+  invoke: (cmd, args) => invoke(cmd, args),
+  toast: (text) => showToast(text),
+  // The routine form is Task 6's; until it lands, Edit and New say so.
+  openForm: () => showToast("The routine form is not here yet."),
+  customAgents: () => routineAgents,
+};
+
+function drawRoutines(): void {
+  const host = document.getElementById("routines");
+  if (host && routines) renderRoutines(host, routines, Date.now(), routinesDeps);
+}
+
+function setRoutines(v: RoutinesView): void {
+  routines = v;
+  tabs?.setRoutineCount(routinesWaiting(v));
+  panes.paint("routines");
+}
 let work: WorkView | null = null;
 /** My Work's cards have a click guard of their own: its pane is not the board. */
 const workGuard = makeClickGuard();
@@ -68,6 +89,7 @@ const panes = makePanes<Tab>(
   {
     sessions: () => { drawBoard(); pending.apply(document.getElementById("board")); },
     mywork: () => { drawMyWork(); pending.apply(document.getElementById("mywork")); },
+    routines: () => { drawRoutines(); pending.apply(document.getElementById("routines")); },
     reviews: () => { drawReviews(); pending.apply(document.getElementById("reviews")); },
     issues: () => { drawWorkItems(); pending.apply(document.getElementById("issues")); },
     deployments: () => { drawDeployments(); pending.apply(document.getElementById("deployments")); },
@@ -572,6 +594,12 @@ async function start(): Promise<void> {
     );
   }
   // My Work: its list comes from the backend ("work"), its cards from the sessions.
+  await listen<RoutinesView>("routines", (e) => setRoutines(e.payload));
+  void invoke<RoutinesView>("routines_view").then(setRoutines).catch(() => {});
+  // Custom agents name a routine's agent; the picker's own listing has them.
+  void invoke<{ custom?: CustomAgent[] }>("list_agents", { machine: "" }).then((r) => { routineAgents = r.custom ?? []; panes.paint("routines"); }).catch(() => {});
+  // The running timer ticks each second, only while one runs.
+  setInterval(() => { if (anyRunning(routines)) panes.paint("routines"); }, 1000);
   await listen<WorkView>("work", (e) => {
     work = e.payload;
     paintMyWork();

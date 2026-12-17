@@ -1,12 +1,12 @@
 import { STATE_LABEL, type CardState } from "./types";
 
-export type Tab = "mywork" | "sessions" | "reviews" | "issues" | "deployments" | "debug" | "settings" | "chat";
+export type Tab = "mywork" | "routines" | "sessions" | "reviews" | "issues" | "deployments" | "debug" | "settings" | "chat";
 
 const KEY = "maya.tab";
-const PANES: Record<Tab, string> = { mywork: "mywork", sessions: "board", reviews: "reviews", issues: "issues", deployments: "deployments", debug: "debug", settings: "settings", chat: "chat" };
+const PANES: Record<Tab, string> = { mywork: "mywork", routines: "routines", sessions: "board", reviews: "reviews", issues: "issues", deployments: "deployments", debug: "debug", settings: "settings", chat: "chat" };
 
 function asTab(v: string | null | undefined): Tab {
-  return v === "mywork" || v === "reviews" || v === "issues" || v === "deployments" || v === "debug" || v === "settings" || v === "chat" ? v : "sessions";
+  return v === "mywork" || v === "routines" || v === "reviews" || v === "issues" || v === "deployments" || v === "debug" || v === "settings" || v === "chat" ? v : "sessions";
 }
 
 function stored(): Tab {
@@ -18,7 +18,7 @@ function stored(): Tab {
 }
 
 /**
- * Eight panes, one visible: My Work, Sessions, Pull Requests, Work Items, Deployments and Chat on the left, Debug and
+ * Nine panes, one visible: My Work, Routines, Sessions, Pull Requests, Work Items, Deployments and Chat on the left, Debug and
  * Settings on the right. Sessions is the default; the choice is remembered
  * per browser. Switching only toggles `hidden`, so the board keeps its
  * scroll positions and the session watcher keeps running underneath.
@@ -56,6 +56,10 @@ export function makeTabs(onChange?: (tab: Tab) => void) {
     show,
     setCount: (n: number) => {
       const el = document.getElementById("reviews-count");
+      if (el) el.textContent = n > 0 ? String(n) : "";
+    },
+    setRoutineCount: (n: number) => {
+      const el = document.getElementById("routines-count");
       if (el) el.textContent = n > 0 ? String(n) : "";
     },
     setIssueCount: (n: number) => {

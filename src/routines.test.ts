@@ -1,0 +1,175 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { renderRoutines, type RoutinesDeps } from "./routines";
+import type { Routine, RoutineQuestion, RoutineRow, RoutinesView, RunRecord } from "./types";
+
+const NOW = new Date(2026, 11, 17, 12, 0, 0).getTime();
+const MIN = 60_000;
+const at = (d: number, h: number, m: number) => new Date(2026, 11, d, h, m, 0).getTime();
+const hhmm = (ms: number) => `${String(new Date(ms).getHours()).padStart(2, "0")}:${String(new Date(ms).getMinutes()).padStart(2, "0")}`;
+
+const routine = (id: string, over: Partial<Routine> = {}): Routine => ({
+  id,
+  name: `Routine ${id}`,
+  instructions: "do it",
+  agent: "claude-code",
+  schedule: { kind: "every", minutes: 15, window: { from: 480, to: 1140 }, days: 31 },
+  limitMin: 30,
+  enabled: true,
+  createdAt: NOW - 1000,
+  ...over,
+});
+const record = (id: string, over: Partial<RunRecord> = {}): RunRecord => ({
+  id,
+  routine: "r1",
+  started: NOW - 10 * MIN,
+  ended: NOW - 9 * MIN,
+  outcome: "done",
+  summary: "All clear",
+  costUsd: 0.04,
+  late: false,
+  trigger: "schedule",
+  notes: [],
+  ...over,
+});
+const row = (r: Routine, over: Partial<RoutineRow> = {}): RoutineRow => ({ routine: r, scheduleText: "Every 15 min, 08:00-19:00 on weekdays", next: at(17, 12, 15), last: null, running: null, failures: 0, reachesMaya: false, ...over });
+const question = (id: string, over: Partial<RoutineQuestion> = {}): RoutineQuestion => ({ id, routine: "r1", run: "run-1", question: "Deploy now?", options: ["Yes", "No"], at: NOW - MIN, ...over });
+const view = (rows: RoutineRow[], waiting: RoutineQuestion[] = []): RoutinesView => ({ routines: rows, waiting });
+
+let root: HTMLElement;
+let invoke: ReturnType<typeof vi.fn>;
+let openForm: ReturnType<typeof vi.fn>;
+const deps = (over: Partial<RoutinesDeps> = {}): RoutinesDeps => ({ invoke: invoke as RoutinesDeps["invoke"], openForm: openForm as RoutinesDeps["openForm"], toast: () => {}, ...over });
+const flush = () => new Promise((r) => setTimeout(r, 0));
+const btn = (label: string) => [...root.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.trim() === label)!;
+
+beforeEach(() => {
+  document.body.innerHTML = '<section id="routines"></section>';
+  root = document.getElementById("routines")!;
+  invoke = vi.fn(async () => undefined);
+  openForm = vi.fn();
+});
+
+describe("renderRoutines", () => {
+  it("shows the empty state and a New routine button", () => {
+    renderRoutines(root, view([]), NOW, deps());
+    expect(root.textContent).toContain("No routines yet. A routine runs an agent on a schedule on this machine.");
+    btn("New routine").click();
+    expect(openForm).toHaveBeenCalledWith(null);
+  });
+
+  it("lists waiting questions first, with their options", () => {
+    renderRoutines(root, view([row(routine("r1"))], [question("q1")]), NOW, deps());
+    const first = root.querySelector(".routines__section")!;
+    expect(first.textContent).toContain("Waiting for you (1)");
+    expect(first.textContent).toContain("Routine r1");
+    expect(first.textContent).toContain("Deploy now?");
+    expect([...first.querySelectorAll("button")].map((b) => b.textContent)).toEqual(expect.arrayContaining(["Yes", "No", "Send", "Dismiss"]));
+    expect(first.querySelector("button")!.getAttribute("data-pending")).toBe("routine-answer:q1");
+  });
+
+  it("answering sends routine_answer with the option, or the typed reply, and Dismiss drops the question", async () => {
+    renderRoutines(root, view([row(routine("r1"))], [question("q1")]), NOW, deps());
+    btn("No").click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_answer", { id: "q1", answer: "No" });
+    root.querySelector<HTMLInputElement>("input.routines__reply")!.value = "later today";
+    btn("Send").click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_answer", { id: "q1", answer: "later today" });
+    btn("Dismiss").click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_dismiss", { id: "q1" });
+  });
+
+  it("a row shows agent, schedule, last outcome and next run", () => {
+    const r = routine("r1", { model: "opus" });
+    renderRoutines(root, view([row(r, { last: record("a"), next: at(17, 12, 15) }), row(routine("r2", { agent: "codex", enabled: false }), { next: at(18, 9, 0) })]), NOW, deps());
+    const rows = root.querySelectorAll(".routines__row");
+    expect(rows[0].textContent).toContain("Routine r1");
+    expect(rows[0].textContent).toContain("Claude Code · opus");
+    expect(rows[0].textContent).toContain("Every 15 min, 08:00-19:00 on weekdays");
+    expect(rows[0].textContent).toContain("✓");
+    expect(rows[0].textContent).toContain("10m ago");
+    expect(rows[0].textContent).toContain("All clear");
+    expect(rows[0].textContent).toContain(`next ${hhmm(at(17, 12, 15))}`);
+    expect(rows[0].textContent).toContain("●");
+    expect(rows[1].textContent).toContain("◌");
+    expect(rows[1].textContent).toContain("Codex");
+    expect(rows[1].textContent).toMatch(/next \w{3} 09:00/);
+  });
+
+  it("names a custom agent by its label and each outcome by its mark", () => {
+    const custom = [{ id: "c1", command: "claude-max", kind: "claude-code" as const }];
+    const outcomes: [RunRecord["outcome"], string][] = [["failed", "✗"], ["timedOut", "⏱"], ["stopped", "■"], ["skipped", "↷"]];
+    renderRoutines(root, view([row(routine("r1", { custom: "c1" }), { last: record("a", { outcome: "failed", summary: null, error: "boom" }) }), ...outcomes.map(([o], i) => row(routine(`o${i}`), { last: record(`b${i}`, { outcome: o }) }))]), NOW, deps({ customAgents: () => custom }));
+    const rows = root.querySelectorAll(".routines__row");
+    expect(rows[0].textContent).toContain("claude-max · Claude Code");
+    expect(rows[0].textContent).toContain("boom");
+    outcomes.forEach(([, mark], i) => expect(rows[i + 1].textContent).toContain(mark));
+  });
+
+  it("a running routine shows its timer and Stop", () => {
+    renderRoutines(root, view([row(routine("r1"), { running: { run: "run-9", started: NOW - 72_000 } })]), NOW, deps());
+    const r = root.querySelector(".routines__row")!;
+    expect(r.textContent).toContain("⟳ running 1m 12s");
+    expect(r.textContent).toContain("Stop");
+    expect(r.textContent).not.toContain("Run now");
+  });
+
+  it("Run now, Pause and Stop send their commands with per-row pending names", async () => {
+    renderRoutines(root, view([row(routine("r1")), row(routine("r2"), { running: { run: "x", started: NOW } })]), NOW, deps());
+    expect(btn("Run now").getAttribute("data-pending")).toBe("routine-run:r1");
+    expect(btn("Pause").getAttribute("data-pending")).toBe("routine-pause:r1");
+    expect(btn("Stop").getAttribute("data-pending")).toBe("routine-stop:r2");
+    btn("Run now").click();
+    btn("Pause").click();
+    btn("Stop").click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_run_now", { id: "r1" });
+    expect(invoke).toHaveBeenCalledWith("routine_set_enabled", { id: "r1", enabled: false });
+    expect(invoke).toHaveBeenCalledWith("routine_stop", { id: "r2" });
+  });
+
+  it("Resume re-enables a paused routine and Edit opens the form with it", async () => {
+    const paused = routine("r1", { enabled: false });
+    renderRoutines(root, view([row(paused)]), NOW, deps());
+    btn("Resume").click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_set_enabled", { id: "r1", enabled: true });
+    btn("Edit").click();
+    expect(openForm).toHaveBeenCalledWith(paused);
+  });
+
+  it("History lists runs and opens a run's log", async () => {
+    invoke.mockImplementation(async (cmd: string) => {
+      if (cmd === "routine_history") return [record("a", { notes: ["checked 3 repos"], costUsd: 0.04 }), record("b", { outcome: "failed", error: "no agent", summary: null })];
+      if (cmd === "routine_log") return "line one\nline two";
+      return undefined;
+    });
+    renderRoutines(root, view([row(routine("r1"))]), NOW, deps());
+    btn("History").click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_history", { id: "r1" });
+    const hist = root.querySelector(".routines__history")!;
+    expect(hist.querySelectorAll(".routines__run").length).toBe(2);
+    expect(hist.textContent).toContain("$0.04");
+    expect(hist.textContent).toContain("checked 3 repos");
+    expect(hist.textContent).toContain("no agent");
+    hist.querySelector<HTMLElement>(".routines__run")!.click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_log", { id: "r1", run: "a" });
+    expect(root.querySelector("pre.routines__log")!.textContent).toBe("line one\nline two");
+    btn("History").click();
+    expect(root.querySelector(".routines__history")).toBeNull();
+  });
+
+  it("repaints keep the same nodes (morph)", () => {
+    renderRoutines(root, view([row(routine("r1"))], [question("q1")]), NOW, deps());
+    const before = root.querySelector(".routines__row");
+    const q = root.querySelector(".routines__question");
+    renderRoutines(root, view([row(routine("r1"), { last: record("a") })], [question("q1")]), NOW + 1000, deps());
+    expect(root.querySelector(".routines__row")).toBe(before);
+    expect(root.querySelector(".routines__question")).toBe(q);
+    expect(root.querySelectorAll(".routines__row").length).toBe(1);
+  });
+});

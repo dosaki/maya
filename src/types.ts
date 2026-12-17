@@ -585,3 +585,65 @@ export interface WorkView {
   /** This Maya's name, as an item's `source.machine` names it; absent on the phone. */
   machine?: string;
 }
+
+/** When a routine runs, in this machine's local time (core `routine::Schedule`). Days: bit 0 Monday … bit 6 Sunday, 0 for every day. */
+export type RoutineSchedule =
+  | { kind: "every"; minutes: number; window?: { from: number; to: number } | null; days: number }
+  | { kind: "at"; times: number[]; days: number }
+  | { kind: "once"; at: number }
+  | { kind: "manual" };
+
+export interface Routine {
+  id: string;
+  name: string;
+  instructions: string;
+  agent: Harness;
+  custom?: string | null;
+  model?: string | null;
+  folder?: string | null;
+  schedule: RoutineSchedule;
+  limitMin: number;
+  enabled: boolean;
+  createdAt: number;
+}
+
+export type RunOutcome = "running" | "done" | "failed" | "timedOut" | "stopped" | "skipped";
+
+export interface RunRecord {
+  id: string;
+  routine: string;
+  started: number;
+  ended?: number | null;
+  outcome: RunOutcome;
+  summary?: string | null;
+  costUsd?: number | null;
+  error?: string | null;
+  late: boolean;
+  trigger: "schedule" | "runNow" | "answer";
+  notes: string[];
+}
+
+/** A question a routine's run asked the user (`ask_user`). */
+export interface RoutineQuestion {
+  id: string;
+  routine: string;
+  run: string;
+  question: string;
+  options: string[];
+  at: number;
+}
+
+export interface RoutineRow {
+  routine: Routine;
+  scheduleText: string;
+  next: number | null;
+  last: RunRecord | null;
+  running: { run: string; started: number } | null;
+  failures: number;
+  reachesMaya: boolean;
+}
+
+export interface RoutinesView {
+  routines: RoutineRow[];
+  waiting: RoutineQuestion[];
+}
