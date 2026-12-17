@@ -602,12 +602,10 @@ pub(crate) fn quiet_rules(app: &AppHandle, wanted: impl FnOnce(&Config) -> bool,
 
 /// How a reminder is announced: spoken only on the main (or a standalone
 /// Maya), and only when voice is on, not muted and no Focus mode is on.
-/// The banner keeps its sound unless muted, even when spoken (a reminder
-/// is rare and must not be missed). Reminders ignore
+/// As `announcement`: speaking drops the banner's sound. Reminders ignore
 /// `notify_on_awaiting` (the user asked for them by name).
 fn reminder_announcement(assistant: bool, speak_on: bool, muted: bool, focus: bool) -> (bool, bool) {
-    let spoken = announcement(speak_on, muted, focus).0 && !assistant;
-    (spoken, !muted)
+    announcement(speak_on && !assistant, muted, focus)
 }
 
 /// The rules a reminder is announced under: as `quiet_rules`, but never
@@ -2882,7 +2880,7 @@ mod route_tests {
     #[test]
     fn only_the_main_speaks_a_reminder() {
         assert_eq!(reminder_announcement(true, true, false, false), (false, true));
-        assert_eq!(reminder_announcement(false, true, false, false), (true, true));
+        assert_eq!(reminder_announcement(false, true, false, false), (true, false));
         assert_eq!(reminder_announcement(false, true, true, false), (false, false));
         assert_eq!(reminder_announcement(false, true, false, true), (false, true));
     }
