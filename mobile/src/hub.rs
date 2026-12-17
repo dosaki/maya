@@ -601,7 +601,7 @@ impl Hub {
     /// the phone has none of its own, so every row is another machine's.
     pub fn routines_view(&self) -> Value {
         let others = self.routines.lock().unwrap().snapshot.machines.clone();
-        serde_json::json!({ "routines": [], "waiting": [], "scheduler": true, "phone": true, "others": others })
+        serde_json::json!({ "routines": [], "waiting": [], "scheduler": true, "phone": true, "answersOthers": true, "others": others })
     }
 
     /// Drops the last main's routines and the banners seen, here and on the page.

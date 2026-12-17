@@ -1619,6 +1619,8 @@ fn start_main(app: &AppHandle, show_code: bool) {
             work_app::refresh(app);
             // And every machine's routines.
             routines_app::share(app);
+            // A restarted main's page drops the others it no longer has.
+            routines_app::network_changed(app);
             // Relays the group left that were never told to forget it are
             // asked again, off this thread: each may take seconds.
             let a = app.clone();

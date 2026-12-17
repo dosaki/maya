@@ -1002,7 +1002,6 @@ fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, 
         Down::Chat { turn } => notify.chat_turn(turn),
         Down::Brain { status } => notify.brain_status(status),
         Down::Work(snap) => notify.work(snap),
-        // Not read yet (a later change hands it to `Notify`).
         Down::Routines(snap) => notify.routines(snap),
     }
     Ok(())

@@ -74,6 +74,10 @@ pub struct RoutinesView {
     /// The other machines' routines: on a main from the assistants, on an
     /// assistant the main's last snapshot.
     pub others: Vec<MachineRoutines>,
+    /// This Maya can answer a question and read a log of another machine's
+    /// routine; false on an assistant, which the main refuses without the
+    /// control switch only a phone has.
+    pub answers_others: bool,
 }
 
 /// The routines of the other machines, and this machine's copy for them.
@@ -629,7 +633,7 @@ impl RoutineService {
                 }
             })
             .collect();
-        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some(), machine: String::new(), others: vec![] }
+        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some(), machine: String::new(), others: vec![], answers_others: true }
     }
 
     /// The number of the next copy built, taken under the lock that reads
@@ -760,6 +764,7 @@ fn emit(app: &AppHandle) -> RoutinesView {
         (s.next_copy(), view, own)
     };
     view.machine = name;
+    view.answers_others = role(app) != NetworkRole::Assistant;
     // The latest view kept, which is this one unless a later emit got there first.
     let view = {
         let mut n = state.routines_net.lock().unwrap();
@@ -1087,7 +1092,7 @@ pub(crate) fn routines_view(app: AppHandle) -> RoutinesView {
     let view = state.routines.lock().unwrap().view(now_ms(), hook);
     let machine = crate::work_app::this_name(&state);
     let others = state.routines_net.lock().unwrap().others.clone();
-    RoutinesView { machine, others, ..view }
+    RoutinesView { machine, others, answers_others: role(&app) != NetworkRole::Assistant, ..view }
 }
 
 #[tauri::command(async)]

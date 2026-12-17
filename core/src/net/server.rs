@@ -1777,7 +1777,9 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, relay_gen: Option<u64>, acce
                         s.send_group_to_all();
                     }
                     let serial = s.next();
-                    s.peers.insert(id.clone(), Peer { app, caps: caps.into_iter().map(|c| clean(&c)).collect(), last_seen: now, unreadable_board: false, brain_dormant_since, terminals, commands: None, routines: None });
+                    // The routines of the connection before stay until the new one sends its own.
+                    let kept_routines = s.peers.get(&id).and_then(|p| p.routines.clone());
+                    s.peers.insert(id.clone(), Peer { app, caps: caps.into_iter().map(|c| clean(&c)).collect(), last_seen: now, unreadable_board: false, brain_dormant_since, terminals, commands: None, routines: kept_routines });
                     // Sent after `welcome`; a change from now on is queued behind it.
                     let work = s.work.clone().filter(|_| wants_work);
                     let routines = s.routines.as_ref().filter(|_| wants_routines).map(|snap| {
@@ -2190,7 +2192,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             };
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
             if !allowed && matches!(request, Request::Routine(RoutineOp::Answer { .. } | RoutineOp::Log { .. })) {
-                let error = format!("{} has not allowed this Maya to control its sessions.", ctx.main_name);
+                let error = format!("Answering or reading the log of another machine's routine works on {}, on the machine that runs it, or on the phone.", ctx.main_name);
                 send_down(ch, &Down::Response { id, ok: false, error: Some(error), data: None })?;
                 return Ok(());
             }
@@ -6129,6 +6131,26 @@ mod tests {
     }
 
     #[test]
+    fn a_peers_routines_turn_away_when_it_disconnects_and_survive_a_reconnect() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut ch, id, me, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        send(&mut ch, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        send(&mut ch, &Up::Routines(mr("laptop")));
+        until_pong(&mut ch);
+        let routines = |h: &ServerHandle| h.boards().iter().find(|b| b.machine == "laptop").and_then(|b| b.routines.clone());
+        assert_eq!(routines(&handle).map(|r| r.away), Some(false));
+        drop(ch);
+        wait_until(|| !handle.status().assistants.iter().any(|a| a.id == id && a.connected));
+        assert_eq!(routines(&handle).map(|r| r.away), Some(true), "kept, and marked away");
+        let mut ch = connect_as(&handle, port, &me, "laptop", &[CAP_ROUTINES]);
+        assert!(matches!(recv(&mut ch), Down::Welcome { .. }));
+        let back = routines(&handle).expect("kept across the reconnect, before its first board");
+        assert!(!back.away);
+        handle.stop();
+    }
+
+    #[test]
     fn a_peer_is_not_sent_its_own_routines() {
         let (handle, port) = test_server();
         let (mut laptop, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
@@ -6183,7 +6205,7 @@ mod tests {
             send(&mut plain, &Up::Request { id, machine: Some("laptop".into()), request });
             let Down::Response { id: got, ok: false, error: Some(e), .. } = recv(&mut plain) else { panic!("expected a refusal") };
             assert_eq!(got, id);
-            assert!(e.ends_with("has not allowed this Maya to control its sessions."), "{e}");
+            assert!(e.starts_with("Answering or reading the log of another machine's routine works on ") && e.ends_with(", on the machine that runs it, or on the phone."), "{e}");
         }
         assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
         let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_ROUTINES]);
