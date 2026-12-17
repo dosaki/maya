@@ -2,8 +2,8 @@
 
 ## New
 
-- The Routines tab lists the routines of every machine in the group, each machine under its own heading. From any Maya you can run, pause, resume, stop and dismiss another machine's routine and open its History.
-- Answering another machine's routine question, and reading its run logs, works from the main Maya, from the machine that runs the routine, and from the phone. A Maya that only watches the board cannot do either.
+- The Routines tab lists the routines of every machine in the group, each machine under its own heading. From any Maya you can run, pause, resume, stop and dismiss another machine's routine question and open its History.
+- Answering another machine's routine question, and reading its run logs, works from the main Maya, from the machine that runs the routine, and from the phone. Answering a routine's question or reading its logs works on the main Maya, on the machine that runs it, and on the phone; the other Mayas show the question and say where to answer it.
 - The phone has a Routines tab: see every machine's routines and the questions waiting for you, run, pause and stop them, and answer. It cannot create, edit or delete a routine.
 - A machine that is away shows its routines greyed out, headed "\<machine\> is away", with its buttons disabled. A Maya that leaves the group stops showing the other machines' routines.
 - A routine's banners and questions reach every Maya and the phone. Only the main Maya speaks them; the others show the banner, and the phone posts a notification.

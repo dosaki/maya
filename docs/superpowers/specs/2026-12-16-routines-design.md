@@ -388,7 +388,7 @@ phone. Rulings made while planning:
 
 - **Requests skip the mirror gate.** `Request::Routine` is answered before
   the mirror gate, as `Request::Action` is: a desktop assistant does not
-  mirror, yet every Maya can Run now, Pause, Stop and answer. Group
+  mirror, yet every Maya can Run now, Pause, Stop and answer (narrowed below). Group
   membership is the trust line. To undo, move the match arm below the gate.
 - **No forwarded Create or Edit.** Creating and editing stay on the owning
   machine; the brain's forwarded Create is PR 4's. The form's machine field
