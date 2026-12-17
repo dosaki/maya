@@ -1393,9 +1393,12 @@ pub(crate) fn spoken_for(action: &serde_json::Value) -> Option<String> {
         "stop" => format!("Stopping {}{on_machine}.", s("name")),
         "review" => sentence(&format!("Reviewing {} #{}, {}", repo_name(&s("repo")), action["number"].as_u64().unwrap_or(0), s("title"))),
         "open" => format!("Opening {} #{}.", repo_name(&s("repo")), action["number"].as_u64().unwrap_or(0)),
-        "todo_add" => format!("Adding to your list: {}", sentence(&s("title"))),
+        "todo_add" => match action["due"].as_u64().map(maya_core::work::due::words).filter(|w| !w.is_empty()) {
+            Some(w) => format!("Adding to your list: {}", sentence(&format!("{}, due {w}", s("title")))),
+            None => format!("Adding to your list: {}", sentence(&s("title"))),
+        },
         // The title may be an agent's words: quoted, on one line, beside its id.
-        "todo_done" => format!("Ticking off {}.", maya_core::brain::notes::item_line(&s("id"), &s("title"))),
+        "todo_done" => format!("Ticking off {}.", maya_core::brain::notes::item_line(&s("id"), &s("title"), None)),
         "todo_list" => "Checking your list.".into(),
         _ => return None,
     })
@@ -1573,6 +1576,8 @@ mod tests {
     #[test]
     fn action_items_are_announced_with_their_title() {
         assert_eq!(spoken_for(&json!({"kind":"todo_add","title":"Review the diff"})).unwrap(), "Adding to your list: Review the diff.");
+        let ms = 1_797_606_000_000u64;
+        assert_eq!(spoken_for(&json!({"kind":"todo_add","title":"Call the bank","due":ms})).unwrap(), format!("Adding to your list: Call the bank, due {}.", maya_core::work::due::words(ms)));
         assert_eq!(spoken_for(&json!({"kind":"todo_done","id":"a1","title":"Review the diff"})).unwrap(), "Ticking off a1 · \"Review the diff\".");
         assert_eq!(spoken_for(&json!({"kind":"todo_done","id":"a1","title":"Say \"yes\"\nthen stop"})).unwrap(), r#"Ticking off a1 · "Say \"yes\" then stop"."#);
         assert!(spoken_for(&json!({"kind":"todo_list"})).is_some());

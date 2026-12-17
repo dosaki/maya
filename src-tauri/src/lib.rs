@@ -600,6 +600,34 @@ pub(crate) fn quiet_rules(app: &AppHandle, wanted: impl FnOnce(&Config) -> bool,
     Some(Announce { speak, banner_sound, voices, volume })
 }
 
+/// How a reminder is announced: spoken only on the main (or a standalone
+/// Maya), and only when voice is on, not muted and no Focus mode is on.
+/// As `announcement`: speaking drops the banner's sound. Reminders ignore
+/// `notify_on_awaiting` (the user asked for them by name).
+fn reminder_announcement(assistant: bool, speak_on: bool, muted: bool, focus: bool) -> (bool, bool) {
+    announcement(speak_on && !assistant, muted, focus)
+}
+
+/// The rules a reminder is announced under: as `quiet_rules`, but never
+/// nothing, and never spoken on an assistant (its main speaks).
+pub(crate) fn reminder_rules(app: &AppHandle) -> Announce {
+    let (speak, muted, wanted_voices, assistant, volume) = {
+        let state = app.state::<AppState>();
+        let store = state.store.lock().unwrap();
+        let c = &store.config;
+        let assistant = c.network.role == config::NetworkRole::Assistant;
+        let chain = if c.speak_notifications && !c.muted && !assistant { voices_wanted(c, store.claude_dir()) } else { vec![] };
+        (c.speak_notifications, c.muted, chain, assistant, c.voice_loudness())
+    };
+    let focus = notify::focus_active();
+    if focus && speak && !assistant {
+        log::line("app", "focus mode is on: reminders are not spoken");
+    }
+    let (speak, banner_sound) = reminder_announcement(assistant, speak, muted, focus);
+    let voices = if speak { voice_chain(wanted_voices) } else { vec![] };
+    Announce { speak, banner_sound, voices, volume }
+}
+
 /// The lines kept for the Debug tab, oldest first.
 #[tauri::command]
 fn log_lines() -> Vec<log::Line> {
@@ -2620,6 +2648,7 @@ pub fn run() {
             work_app::work_state,
             work_app::work_add,
             work_app::work_edit,
+            work_app::work_due,
             work_app::work_close,
             work_app::work_reopen,
             work_app::work_deployment,
@@ -2846,6 +2875,14 @@ mod route_tests {
         assert_eq!(announcement(true, true, false), (false, false));
         assert_eq!(announcement(false, true, false), (false, false));
         assert_eq!(announcement(true, true, true), (false, false));
+    }
+
+    #[test]
+    fn only_the_main_speaks_a_reminder() {
+        assert_eq!(reminder_announcement(true, true, false, false), (false, true));
+        assert_eq!(reminder_announcement(false, true, false, false), (true, false));
+        assert_eq!(reminder_announcement(false, true, true, false), (false, false));
+        assert_eq!(reminder_announcement(false, true, false, true), (false, true));
     }
 
     #[test]

@@ -101,7 +101,7 @@ mod tests {
             id: "o1".into(),
             at: 1,
             by: CreatedBy::You,
-            kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by: None },
+            kind: OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by: None, due: None },
             origin: None,
         };
         apply(&mut f, &op, 1).unwrap();

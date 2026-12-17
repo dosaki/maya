@@ -424,7 +424,7 @@ describe("renderMyWork", () => {
     renderMyWork(root, v, [], NOW + 1000, d);
     expect(row("action:a").querySelector("form.todo__edit")).toBe(form);
     form.querySelector<HTMLButtonElement>("[data-action=todo-save]")!.click();
-    expect(d.invoke).toHaveBeenCalledWith("work_edit", { id: "a", title: "item A", detail: "why", link: "https://example.com/x" });
+    expect(d.invoke).toHaveBeenCalledWith("work_edit", { id: "a", title: "item A", detail: "why", link: "https://example.com/x", due: null });
     await flush();
     expect(row("action:a").querySelector("form.todo__edit")).toBeNull();
 
@@ -435,6 +435,77 @@ describe("renderMyWork", () => {
     row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
     row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-delete]")!.click();
     expect(d.invoke).toHaveBeenLastCalledWith("work_close", { id: "a", how: "deleted" });
+  });
+
+  it("a_row_turns_due_on_the_next_paint", () => {
+    const d = deps();
+    const v = view({ actions: [item("a", { createdAt: NOW - 5 * H }), item("b", { createdAt: NOW - H, due: NOW + 60_000 })] });
+    renderMyWork(root, v, [], NOW, d);
+    expect([...root.querySelectorAll<HTMLElement>(".todo__row")].map((r) => r.dataset.row)).toEqual(["action:b", "action:a"]);
+    expect(row("action:b").classList.contains("is-due")).toBe(false);
+    expect(row("action:b").querySelector(".todo__due")!.textContent).toMatch(/^due /);
+    expect(row("action:b").querySelector("[data-action=todo-snooze]")).toBeNull();
+    // The clock moves on with no new snapshot.
+    renderMyWork(root, v, [], NOW + 120_000, d);
+    expect(row("action:b").classList.contains("is-due")).toBe(true);
+    expect(row("action:b").querySelector(".todo__due")).not.toBeNull();
+    expect([...row("action:b").querySelectorAll<HTMLElement>("[data-action=todo-snooze]")].map((b) => b.dataset.snooze)).toEqual(["15m", "1h", "tomorrow"]);
+    expect(row("action:b").querySelector<HTMLElement>("[data-action=todo-snooze]")!.dataset.pending).toBe("work-snooze:action:b");
+  });
+
+  it("snooze sends work_due with the chosen time", async () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a", { due: NOW - 1000 })] }), [], NOW, d);
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    row("action:a").querySelector<HTMLButtonElement>("[data-snooze='1h']")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_due", { id: "a", due: NOW + 3_600_000 });
+    await flush();
+    row("action:a").querySelector<HTMLButtonElement>("[data-snooze=tomorrow]")!.click();
+    const t = new Date(NOW);
+    expect(d.invoke).toHaveBeenLastCalledWith("work_due", { id: "a", due: new Date(t.getFullYear(), t.getMonth(), t.getDate() + 1, 9, 0).getTime() });
+    vi.restoreAllMocks();
+  });
+
+  it("snooze counts from the click, not from the last paint", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a", { due: NOW - 1000 })] }), [], NOW, d);
+    const later = NOW + 3 * 3_600_000;
+    const spy = vi.spyOn(Date, "now").mockReturnValue(later);
+    try {
+      row("action:a").querySelector<HTMLButtonElement>("[data-snooze='15m']")!.click();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(d.invoke).toHaveBeenCalledWith("work_due", { id: "a", due: later + 15 * 60_000 });
+  });
+
+  it("saving an untouched due time sends the stored one, seconds and all", async () => {
+    const d = deps();
+    const due = new Date(2026, 11, 18, 15, 0, 42, 500).getTime();
+    renderMyWork(root, view({ actions: [item("a", { due })] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-save]")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_edit", expect.objectContaining({ id: "a", due }));
+  });
+
+  it("the edit form sets and clears the due time", async () => {
+    const d = deps();
+    const due = new Date(2026, 11, 18, 15, 0).getTime();
+    const v = view({ actions: [item("a", { due })] });
+    renderMyWork(root, v, [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    const input = row("action:a").querySelector<HTMLInputElement>("input.todo-due-input")!;
+    expect(input.type).toBe("datetime-local");
+    expect(input.value).toBe("2026-12-18T15:00");
+    input.value = "2026-12-19T09:30";
+    row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-save]")!.click();
+    expect(d.invoke).toHaveBeenLastCalledWith("work_edit", { id: "a", title: "item a", detail: null, link: null, due: new Date(2026, 11, 19, 9, 30).getTime() });
+    await flush();
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    const again = row("action:a").querySelector<HTMLInputElement>("input.todo-due-input")!;
+    again.value = "";
+    row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-save]")!.click();
+    expect(d.invoke).toHaveBeenLastCalledWith("work_edit", { id: "a", title: "item a", detail: null, link: null, due: null });
   });
 
   it("a failed command says why", async () => {

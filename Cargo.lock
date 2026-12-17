@@ -2709,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "maya"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
@@ -2736,7 +2736,7 @@ dependencies = [
 
 [[package]]
 name = "maya-cli"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "libc",
  "maya-core",
@@ -2747,10 +2747,11 @@ dependencies = [
 
 [[package]]
 name = "maya-core"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
+ "chrono",
  "dirs 6.0.0",
  "if-addrs",
  "libc",
@@ -2778,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "maya-ear"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "cpal",
  "serde_json",
@@ -2787,7 +2788,7 @@ dependencies = [
 
 [[package]]
 name = "maya-hook"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "dirs 6.0.0",
  "maya-core",
@@ -2797,7 +2798,7 @@ dependencies = [
 
 [[package]]
 name = "maya-mobile"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "maya-core",
  "serde",
@@ -2811,7 +2812,7 @@ dependencies = [
 
 [[package]]
 name = "maya-relay"
-version = "0.73.0"
+version = "0.74.0"
 dependencies = [
  "argon2",
  "maya-core",

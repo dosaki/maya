@@ -311,6 +311,13 @@ so next to the agent choice.
   - No repeat nagging. It stays marked due until done, snoozed or deleted.
   - No model is involved, so reminders fire with every agent down, and on
     the phone while away from the main.
+  - **PR 2** (built in 0.74.0) ships all of the above, with these rulings.
+    Reminders fire whatever `notify_on_awaiting` says, since the user asked
+    for them by name; mute and Focus still apply. Due times are set in the
+    item's edit form or by voice, not in the Add form. The brain can add a
+    due time but not change one. The phone keeps what it already fired in
+    memory, so after the app restarts it may post an overdue reminder once
+    more. Maya's brain is told the current local time on each turn.
 
 ### 7. Between machines
 

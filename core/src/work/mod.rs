@@ -1,6 +1,8 @@
 //! My Work: the to-do list of action items shared across the user's Mayas.
 
 pub mod action;
+pub mod due;
+pub mod reminder;
 pub mod store;
 pub mod inbox;
 pub mod origin;
@@ -180,6 +182,7 @@ pub(crate) mod testing {
             created_at: 1_764_500_000_000 + i as u64,
             updated_at: 1_764_500_000_000 + i as u64,
             closed: None,
+            due: None,
         }
     }
 

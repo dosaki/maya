@@ -103,15 +103,16 @@ fn tools() -> Vec<Value> {
     let detail = json!({"type":["string","null"],"description":"More about it, up to 4096 bytes. Null clears it."});
     let link = json!({"type":["string","null"],"description":"An http or https address to open. Null clears it."});
     let id = json!({"type":"string","description":"The id of the action item."});
+    let due = json!({"type":["string","null"],"description":"Local date and time it is due, YYYY-MM-DDTHH:MM; null clears it (update)"});
     vec![
-        tool("add_action_item", "Adds one to the user's My Work list.", json!({"title": title, "detail": detail, "link": link}), &["title"]),
+        tool("add_action_item", "Adds one to the user's My Work list.", json!({"title": title, "detail": detail, "link": link, "due": due}), &["title"]),
         tool(
             "list_action_items",
             "Lists the open ones; with include_closed, also the ones closed in the last 7 days.",
             json!({"include_closed": {"type":"boolean","description":"Also list items closed in the last 7 days."}}),
             &[],
         ),
-        tool("update_action_item", "Changes the title, detail or link of one.", json!({"id": id, "title": title, "detail": detail, "link": link}), &["id"]),
+        tool("update_action_item", "Changes the title, detail, link or due time of one.", json!({"id": id, "title": title, "detail": detail, "link": link, "due": due}), &["id"]),
         tool("complete_action_item", "Marks one as done.", json!({"id": id}), &["id"]),
         tool("reopen_action_item", "Opens a closed one again.", json!({"id": id}), &["id"]),
         tool("delete_action_item", "Removes one from the list.", json!({"id": id}), &["id"]),
@@ -126,6 +127,16 @@ fn clearable(args: &Value, key: &str) -> Result<Option<Option<String>>, (i32, St
         Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
         Some(_) => Err((-32602, format!("{key} must be a string"))),
     }
+}
+
+/// The `due` argument as ms: absent is `None`, null is `Some(None)`. The inner error
+/// is a tool error: a time that cannot be read, or has already passed.
+fn due_arg(args: &Value) -> Result<Result<Option<Option<u64>>, String>, (i32, String)> {
+    Ok(match clearable(args, "due")? {
+        None => Ok(None),
+        Some(None) => Ok(Some(None)),
+        Some(Some(text)) => maya_core::work::due::parse_local(&text).and_then(|ms| maya_core::work::due::check_future(ms, maya_core::now_ms()).map(|_| Some(Some(ms)))),
+    })
 }
 
 fn required_string(args: &Value, key: &str) -> Result<String, (i32, String)> {
@@ -146,7 +157,11 @@ fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, St
             if let Err(e) = validate(&title, detail.as_deref(), link.as_deref()) {
                 return Ok(Err(e));
             }
-            OpKind::Add { title, detail, link, source: None, title_by: None }
+            let due = match due_arg(args)? {
+                Ok(d) => d.flatten(),
+                Err(e) => return Ok(Err(e)),
+            };
+            OpKind::Add { title, detail, link, source: None, title_by: None, due }
         }
         "update_action_item" => {
             let item = required_string(args, "id")?;
@@ -161,7 +176,11 @@ fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, St
             if let Err(e) = checked {
                 return Ok(Err(e));
             }
-            OpKind::Edit { item, title, detail, link }
+            let due = match due_arg(args)? {
+                Ok(d) => d,
+                Err(e) => return Ok(Err(e)),
+            };
+            OpKind::Edit { item, title, detail, link, due }
         }
         "complete_action_item" => OpKind::Close { item: required_string(args, "id")?, how: CloseHow::Done },
         "delete_action_item" => OpKind::Close { item: required_string(args, "id")?, how: CloseHow::Deleted },
@@ -204,7 +223,14 @@ fn list(env: &McpEnv, include_closed: bool) -> Result<String, String> {
             Some(c) => include_closed && now.saturating_sub(c.at) <= WEEK_MS,
         })
         .collect();
-    serde_json::to_string(&items).map_err(|e| e.to_string())
+    let mut out = serde_json::to_value(&items).map_err(|e| e.to_string())?;
+    // `due` is epoch ms; `dueText` is the local form the tools take, so an agent can read it and pass it back.
+    for (v, i) in out.as_array_mut().into_iter().flatten().zip(&items) {
+        if let Some(d) = i.due {
+            v["dueText"] = Value::from(maya_core::work::due::local_text(d));
+        }
+    }
+    serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -245,6 +271,7 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             closed,
+            due: None,
         }
     }
 
@@ -329,6 +356,22 @@ mod tests {
     }
 
     #[test]
+    fn list_gives_a_due_time_as_local_text_an_agent_can_pass_back() {
+        let t = tempfile::tempdir().unwrap();
+        let due = maya_core::now_ms() + 86_400_000;
+        let mut with = item("a", "has a due", None);
+        with.due = Some(due);
+        let file = WorkFile { version: 1, items: vec![with, item("b", "none", None)], applied: vec![], recent: vec![], mirrored: false };
+        store::save(&store::path(t.path()), &file).unwrap();
+        let r = run(&env(t.path(), 10), &[call(1, "list_action_items", json!({}))]);
+        let items: Vec<Value> = serde_json::from_str(&text(&r[0])).unwrap();
+        assert_eq!(items[0]["due"], due);
+        let local = items[0]["dueText"].as_str().unwrap();
+        assert_eq!(maya_core::work::due::parse_local(local), Ok(due - due % 60_000));
+        assert!(items[1].get("dueText").is_none());
+    }
+
+    #[test]
     fn list_reads_the_file() {
         let t = tempfile::tempdir().unwrap();
         let e = env(t.path(), 10);
@@ -388,6 +431,44 @@ mod tests {
         serve("not json\n".as_bytes(), &mut out, &env(t.path(), 10));
         let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["error"]["code"], -32700);
+    }
+
+    fn only_op(t: &std::path::Path) -> Op {
+        let f = std::fs::read_dir(inbox::dir(t)).unwrap().next().unwrap().unwrap().path();
+        serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn add_action_item_carries_due() {
+        let t = tempfile::tempdir().unwrap();
+        run(&env(t.path(), 50), &[call(1, "add_action_item", json!({"title":"Call the bank","due":"2100-01-07T15:00"}))]);
+        match only_op(t.path()).kind {
+            OpKind::Add { due, .. } => assert_eq!(due, Some(maya_core::work::due::parse_local("2100-01-07T15:00").unwrap())),
+            k => panic!("{k:?}"),
+        }
+    }
+
+    #[test]
+    fn add_action_item_refuses_a_past_due() {
+        let t = tempfile::tempdir().unwrap();
+        let r = run(&env(t.path(), 50), &[call(1, "add_action_item", json!({"title":"x","due":"2000-01-01T09:00"})), call(2, "add_action_item", json!({"title":"x","due":"Thursday"}))]);
+        assert_eq!(r[0]["result"]["isError"], true);
+        assert_eq!(text(&r[0]), "That time has already passed.");
+        assert_eq!(text(&r[1]), "I couldn't read that time.");
+        assert!(!inbox::dir(t.path()).exists() || std::fs::read_dir(inbox::dir(t.path())).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn update_action_item_sets_and_clears_due() {
+        let t = tempfile::tempdir().unwrap();
+        run(&env(t.path(), 20), &[call(1, "update_action_item", json!({"id":"a","due":"2100-01-07T15:00"}))]);
+        assert!(matches!(only_op(t.path()).kind, OpKind::Edit { due: Some(Some(_)), .. }));
+        let t = tempfile::tempdir().unwrap();
+        run(&env(t.path(), 20), &[call(1, "update_action_item", json!({"id":"a","due":null}))]);
+        assert!(matches!(only_op(t.path()).kind, OpKind::Edit { due: Some(None), .. }));
+        let t = tempfile::tempdir().unwrap();
+        let r = run(&env(t.path(), 20), &[call(1, "update_action_item", json!({"id":"a","due":"2000-01-01T09:00"}))]);
+        assert_eq!(text(&r[0]), "That time has already passed.");
     }
 
     #[test]

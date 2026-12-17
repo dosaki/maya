@@ -251,6 +251,25 @@ pub fn work_post(added: &Added, fresh: &[ActionItem]) -> Post {
     }
 }
 
+/// The notification for items that came due: `reminder::lines` as title
+/// and body, under the first item's id, a tap opening My Work. The phone
+/// never speaks a reminder.
+pub fn reminder_post(fire: &[ActionItem]) -> Post {
+    let lines = maya_core::work::reminder::lines(fire);
+    Post {
+        id: work_notification_id(fire.first().map(|i| i.id.as_str()).unwrap_or("reminder")),
+        kind: Kind::Decision,
+        title: lines.title,
+        long_body: maya_core::state::truncate(&lines.body, LONG_BODY_CHARS),
+        body: lines.body,
+        buttons: vec![],
+        session_id: MY_WORK_TAP.into(),
+        spoken: None,
+        quiet: false,
+        update: false,
+    }
+}
+
 impl Posted {
     /// Whether this session's notification of this kind is still up.
     pub fn has(&self, session_id: &str, kind: Kind) -> bool {

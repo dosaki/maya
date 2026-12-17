@@ -551,6 +551,8 @@ export interface ActionItem {
   titleBy?: CreatedBy;
   createdAt: number;
   updatedAt: number;
+  /** When it comes due, epoch ms; absent or null when it has no due time. */
+  due?: number | null;
   closed?: { how: "done" | "deleted"; by: CreatedBy; at: number } | null;
 }
 

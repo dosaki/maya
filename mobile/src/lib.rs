@@ -162,6 +162,7 @@ pub fn run() {
             commands::work_state,
             commands::work_add,
             commands::work_edit,
+            commands::work_due,
             commands::work_close,
             commands::work_reopen,
             commands::work_deployment,

@@ -244,8 +244,14 @@ pub fn work_add(hub: H, title: String, detail: Option<String>, link: Option<Stri
 }
 
 #[tauri::command(async)]
-pub fn work_edit(hub: H, id: String, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
-    hub.work_edit(id, title, detail, link)
+pub fn work_edit(hub: H, id: String, title: String, detail: Option<String>, link: Option<String>, due: Option<u64>) -> Result<(), String> {
+    hub.work_edit(id, title, detail, link, due)
+}
+
+/// Snooze: moves an item's due time.
+#[tauri::command(async)]
+pub fn work_due(hub: H, id: String, due: u64) -> Result<(), String> {
+    hub.work_due(id, due)
 }
 
 #[tauri::command(async)]

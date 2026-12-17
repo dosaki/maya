@@ -1021,6 +1021,10 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 .tick--done.tick--auto { background: color-mix(in srgb, var(--muted) 60%, var(--bg)); }
 .tick--done .icon, button.tick--done:hover:not(:disabled) .icon { opacity: 1; }
 .tick:disabled { opacity: .6; cursor: default; }
+.todo__due--now { color: var(--gold); font-weight: 600; }
+.todo__row.is-due { box-shadow: inset 2px 0 0 var(--gold); }
+.todo__snooze-label { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.todo__snooze { padding: 2px 8px; }
 .todo__row--done .todo__body { opacity: .55; }
 .todo__row--done .todo__title { text-decoration: line-through; }
 /* Went away while the list was held under the pointer: greyed in place until the hold ends. */
