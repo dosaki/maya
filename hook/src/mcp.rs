@@ -223,7 +223,14 @@ fn list(env: &McpEnv, include_closed: bool) -> Result<String, String> {
             Some(c) => include_closed && now.saturating_sub(c.at) <= WEEK_MS,
         })
         .collect();
-    serde_json::to_string(&items).map_err(|e| e.to_string())
+    let mut out = serde_json::to_value(&items).map_err(|e| e.to_string())?;
+    // `due` is epoch ms; `dueText` is the local form the tools take, so an agent can read it and pass it back.
+    for (v, i) in out.as_array_mut().into_iter().flatten().zip(&items) {
+        if let Some(d) = i.due {
+            v["dueText"] = Value::from(maya_core::work::due::local_text(d));
+        }
+    }
+    serde_json::to_string(&out).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -346,6 +353,22 @@ mod tests {
             assert!(!text(reply).is_empty());
         }
         assert!(!inbox::dir(t.path()).exists() || std::fs::read_dir(inbox::dir(t.path())).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn list_gives_a_due_time_as_local_text_an_agent_can_pass_back() {
+        let t = tempfile::tempdir().unwrap();
+        let due = maya_core::now_ms() + 86_400_000;
+        let mut with = item("a", "has a due", None);
+        with.due = Some(due);
+        let file = WorkFile { version: 1, items: vec![with, item("b", "none", None)], applied: vec![], recent: vec![], mirrored: false };
+        store::save(&store::path(t.path()), &file).unwrap();
+        let r = run(&env(t.path(), 10), &[call(1, "list_action_items", json!({}))]);
+        let items: Vec<Value> = serde_json::from_str(&text(&r[0])).unwrap();
+        assert_eq!(items[0]["due"], due);
+        let local = items[0]["dueText"].as_str().unwrap();
+        assert_eq!(maya_core::work::due::parse_local(local), Ok(due - due % 60_000));
+        assert!(items[1].get("dueText").is_none());
     }
 
     #[test]

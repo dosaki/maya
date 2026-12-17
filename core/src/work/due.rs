@@ -46,6 +46,11 @@ pub fn words(ms: u64) -> String {
     words_in(ms, &Local)
 }
 
+/// A time as `YYYY-MM-DDTHH:MM` in local time, the form `parse_local` reads.
+pub fn local_text(ms: u64) -> String {
+    i64::try_from(ms).ok().and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default()
+}
+
 /// The line that tells a model what time it is, so it can turn "Thursday at 3" into text.
 pub fn now_line(now: u64) -> String {
     let at = i64::try_from(now).ok().and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local));
