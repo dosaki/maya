@@ -101,6 +101,9 @@ pub struct RoutineService {
     pub running: HashMap<String, Live>,
     /// Maya is quitting: no run starts.
     pub quitting: bool,
+    /// Why the routines can't be saved: `routines.json` couldn't be read,
+    /// so saving would overwrite it.
+    unreadable: Option<String>,
 }
 
 /// How a routine's agent starts: its custom agent's command, or its kind's
@@ -171,7 +174,10 @@ impl RoutineService {
     /// Reads the routines and the questions waiting. A run still marked
     /// running was cut short when the last Maya ended: it reads as stopped.
     pub fn load(dir: PathBuf) -> RoutineService {
-        let file = RoutinesFile::load(&dir);
+        let (file, unreadable) = match RoutinesFile::load(&dir) {
+            Ok(file) => (file, None),
+            Err(_) => (RoutinesFile::default(), Some(format!("Maya couldn't read your routines file; fix or move {} and restart.", dir.join("routines.json").display()))),
+        };
         for r in &file.routines {
             let mut runs = routine::load_runs(&dir, &r.id);
             let mut cut = false;
@@ -187,7 +193,7 @@ impl RoutineService {
             }
         }
         let waiting = routine::load_waiting(&dir);
-        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false }
+        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable }
     }
 
     pub fn routine(&self, id: &str) -> Option<&Routine> {
@@ -196,6 +202,9 @@ impl RoutineService {
 
     /// Saves `file` and, once it is on disk, keeps it.
     fn commit(&mut self, file: RoutinesFile) -> Result<(), String> {
+        if let Some(why) = &self.unreadable {
+            return Err(why.clone());
+        }
         RoutinesFile::save(&self.dir, &file).map_err(|e| format!("Could not save the routines: {e}"))?;
         self.file = file;
         Ok(())
@@ -1147,6 +1156,19 @@ mod tests {
         assert_eq!(s.view(now).routines[0].next, None, "off: no next run");
         let v = serde_json::to_value(s.view(now)).unwrap();
         assert!(v["routines"][0]["scheduleText"].is_string() && v["routines"][0]["reachesMaya"].is_boolean(), "{v}");
+    }
+
+    #[test]
+    fn a_routines_file_that_cannot_be_read_is_never_overwritten() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("routines");
+        let file = dir.join("routines.json");
+        std::fs::create_dir_all(&file).unwrap();
+        let mut s = RoutineService::load(dir);
+        let why = format!("Maya couldn't read your routines file; fix or move {} and restart.", file.display());
+        assert_eq!(s.save_routine(draft("Gmail check", every_15()), t0()).err(), Some(why));
+        assert!(s.file.routines.is_empty());
+        assert!(file.is_dir(), "left as it was");
     }
 
     #[test]

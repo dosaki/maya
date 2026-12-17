@@ -225,31 +225,38 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
 }
 
 impl RoutinesFile {
-    /// Reads `routines.json`. A file that doesn't parse, or is from a newer
-    /// Maya, is renamed to `routines.json.bad` (the bytes are kept), a line is
-    /// logged and the list starts empty, so a later save can't wipe it. One
-    /// that can't be read or set aside is logged too and reads as empty.
-    pub fn load(dir: &Path) -> RoutinesFile {
+    /// Reads `routines.json`; a missing one is empty. A file that doesn't
+    /// parse, or is from a newer Maya, is renamed to `routines.json.bad`
+    /// (the bytes are kept), a line is logged and the list starts empty, so
+    /// a later save can't wipe it. Err (logged) when the file can't be read
+    /// or set aside: it is left as it is, and nothing may save over it.
+    pub fn load(dir: &Path) -> Result<RoutinesFile, String> {
         let path = dir.join("routines.json");
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(RoutinesFile::default()),
             Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    crate::log::line("routines", format!("cannot read {}: {e}", path.display()));
-                }
-                return RoutinesFile::default();
+                let e = format!("cannot read {}: {e}", path.display());
+                crate::log::line("routines", &e);
+                return Err(e);
             }
         };
         match serde_json::from_slice::<RoutinesFile>(&bytes) {
-            Ok(f) if f.version <= VERSION => f,
+            Ok(f) if f.version <= VERSION => Ok(f),
             parsed => {
                 let why = if parsed.is_ok() { "is from a newer Maya" } else { "could not be read" };
                 match crate::work::store::set_aside(&path) {
-                    crate::work::store::Loaded::Bad { kept_as } => crate::log::line("routines", format!("{} {why}; kept as {} and starting empty", path.display(), kept_as.display())),
-                    crate::work::store::Loaded::Unreadable(e) => crate::log::line("routines", format!("{} {why}: {e}", path.display())),
-                    _ => {}
+                    crate::work::store::Loaded::Unreadable(e) => {
+                        let e = format!("{} {why}: {e}", path.display());
+                        crate::log::line("routines", &e);
+                        Err(e)
+                    }
+                    crate::work::store::Loaded::Bad { kept_as } => {
+                        crate::log::line("routines", format!("{} {why}; kept as {} and starting empty", path.display(), kept_as.display()));
+                        Ok(RoutinesFile::default())
+                    }
+                    _ => Ok(RoutinesFile::default()),
                 }
-                RoutinesFile::default()
             }
         }
     }
@@ -465,27 +472,37 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         std::fs::write(dir.join("routines.json"), "{ not json").unwrap();
-        assert_eq!(RoutinesFile::load(dir), RoutinesFile::default());
+        assert_eq!(RoutinesFile::load(dir), Ok(RoutinesFile::default()));
         assert!(!dir.join("routines.json").exists());
         assert_eq!(std::fs::read(dir.join("routines.json.bad")).unwrap(), b"{ not json");
         let newer = br#"{"version":99,"routines":[],"state":{}}"#;
         std::fs::write(dir.join("routines.json"), newer).unwrap();
-        assert_eq!(RoutinesFile::load(dir), RoutinesFile::default());
+        assert_eq!(RoutinesFile::load(dir), Ok(RoutinesFile::default()));
         assert!(!dir.join("routines.json").exists());
         assert_eq!(std::fs::read(dir.join("routines.json.bad.1")).unwrap(), newer);
+    }
+
+    #[test]
+    fn a_routines_file_that_cannot_be_read_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // A folder where the file should be: reading it fails, and not as "not found".
+        std::fs::create_dir_all(dir.join("routines.json")).unwrap();
+        assert!(RoutinesFile::load(dir).is_err());
+        assert!(dir.join("routines.json").is_dir(), "left as it was");
     }
 
     #[test]
     fn missing_files_read_as_empty() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nothing");
-        assert_eq!(RoutinesFile::load(&dir), RoutinesFile::default());
+        assert_eq!(RoutinesFile::load(&dir), Ok(RoutinesFile::default()));
         assert!(load_runs(&dir, "routine-1").is_empty());
         assert!(load_waiting(&dir).is_empty());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("routines.json"), "{ not json").unwrap();
         std::fs::write(dir.join("waiting.json"), "[1,2").unwrap();
-        assert_eq!(RoutinesFile::load(&dir), RoutinesFile::default());
+        assert_eq!(RoutinesFile::load(&dir), Ok(RoutinesFile::default()));
         assert!(load_waiting(&dir).is_empty());
     }
 
@@ -497,7 +514,7 @@ mod tests {
         file.routines.push(routine());
         file.state.insert("routine-1".into(), State { since: 5, failures: 2 });
         RoutinesFile::save(&dir, &file).unwrap();
-        assert_eq!(RoutinesFile::load(&dir), file);
+        assert_eq!(RoutinesFile::load(&dir), Ok(file));
         let text = std::fs::read_to_string(dir.join("routines.json")).unwrap();
         assert!(text.contains("\"limitMin\"") && text.contains("\"createdAt\"") && text.contains("\"kind\": \"every\""), "{text}");
         assert!(text.contains("\"days\": 31"), "{text}");
