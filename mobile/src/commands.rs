@@ -237,6 +237,18 @@ pub fn work_state(hub: H) -> crate::hub::WorkView {
     hub.work_view()
 }
 
+/// Every machine's routines as the hub holds them, in the desktop page's shape.
+#[tauri::command(async)]
+pub fn routines_state(hub: H) -> serde_json::Value {
+    hub.routines_view()
+}
+
+/// A request on a machine's routine, sent through the main.
+#[tauri::command(async)]
+pub fn routine_on(hub: H, machine: String, op: maya_core::routine::view::RoutineOp) -> Result<Option<serde_json::Value>, String> {
+    hub.request(Some(&machine), maya_core::net::protocol::Request::Routine(op))
+}
+
 /// The phone has no folder picker: an item added here names no folder.
 #[tauri::command(async)]
 pub fn work_add(hub: H, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {

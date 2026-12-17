@@ -21,7 +21,7 @@ import { initRemembered } from "../remembered";
 import { closeResume, openResume } from "../resume";
 import { makeTabs, type Tab } from "../tabs";
 import { showToast } from "../toast";
-import type { Card, CardState, Pick, WorkView } from "../types";
+import type { Card, CardState, Pick, RoutinesView, WorkView } from "../types";
 import { updates } from "../update";
 import { makeCardHistory } from "./card-history";
 import { chatTabShown } from "./chat-tab";
@@ -30,6 +30,8 @@ import { keepFocusedAboveKeyboard } from "./keyboard";
 import { closeOverlays, closeOverlaysOnTabTaps } from "./overlays";
 import { homeTab, MY_WORK_TAP, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
 import { initNetwork } from "./network";
+import { ROUTINES_TAP, routinesTabShown } from "./routines-tab";
+import { anyRunning, renderRoutines, waitingCount as routinesWaiting, type RoutinesDeps } from "../routines";
 import { watchTaps } from "./notify-tap";
 import { initSetup } from "./setup";
 import { showWhatsNew } from "../whatsnew";
@@ -59,6 +61,25 @@ setOnDismiss(() => cardHistory.dismissed());
 /** The main's My Work, once the hub has said it. */
 let work: WorkView | null = null;
 /** The My Work column its strip shows. */
+let routines: RoutinesView | null = null;
+/** Every act on the phone is on another machine's routine: it goes through the main. */
+const routinesDeps: RoutinesDeps = {
+  invoke: (cmd, args) => invoke(cmd, args),
+  openForm: () => {},
+  toast: (text) => showToast(text),
+};
+
+function drawRoutines(): void {
+  const host = document.getElementById("routines");
+  if (host && routines) renderRoutines(host, routines, Date.now(), routinesDeps);
+}
+
+function setRoutines(v: RoutinesView): void {
+  routines = v;
+  tabs?.setRoutineCount(routinesWaiting(v));
+  panes.paint("routines");
+}
+
 let workColumn: WorkColumn = "todo";
 /** The tab that shows the sessions: My Work while joined to a main, Sessions (with its Join card) before. */
 let home: "mywork" | "sessions" = "sessions";
@@ -102,7 +123,7 @@ function paintStrip(): void {
  * session covers them (the phone shows one pane at a time); one that missed
  * an update is drawn once when it can be seen again.
  */
-const panes = makePanes<Tab>(() => tabs?.current() ?? null, { sessions: drawBoard, mywork: drawMyWork }, coveredBy(sessionWindowOpen));
+const panes = makePanes<Tab>(() => tabs?.current() ?? null, { sessions: drawBoard, mywork: drawMyWork, routines: drawRoutines }, coveredBy(sessionWindowOpen));
 repaintWhenUncovered(panes, onSessionWindowClosed);
 
 function paint(): void {
@@ -249,6 +270,11 @@ function drawMyWork(): void {
 }
 
 function openFromTap(sessionId: string): void {
+  if (sessionId === ROUTINES_TAP) {
+    closeOverlays();
+    tabs?.show("routines");
+    return;
+  }
   if (sessionId === MY_WORK_TAP) {
     // An agent's new action item: its list, over whatever was open.
     closeOverlays();
@@ -297,6 +323,9 @@ async function start(): Promise<void> {
     // in place of Sessions, whose columns it holds too.
     const mywork = document.querySelector<HTMLElement>("[data-tab=mywork]");
     if (mywork) mywork.hidden = !myWorkTabShown(s);
+    const routinesTab = document.querySelector<HTMLElement>("[data-tab=routines]");
+    if (routinesTab) routinesTab.hidden = !routinesTabShown(s);
+    if (!routinesTabShown(s) && tabs?.current() === "routines") tabs.show(home);
     const sessions = document.querySelector<HTMLElement>("[data-tab=sessions]");
     if (sessions) sessions.hidden = home === "mywork";
     const current = tabs?.current();
@@ -358,6 +387,9 @@ async function start(): Promise<void> {
     work = e.payload;
     paintMyWork();
   });
+  await listen<RoutinesView>("routines", (e) => setRoutines(e.payload));
+  void invoke<RoutinesView>("routines_state").then(setRoutines).catch(() => {});
+  setInterval(() => { if (anyRunning(routines)) panes.paint("routines"); }, 1000);
   cards = (await invoke<Card[]>("list_sessions")).filter((c) => !c.brain);
   paint();
   void invoke<WorkView>("work_state").then((w) => {

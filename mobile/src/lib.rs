@@ -61,6 +61,10 @@ impl Sink for TauriSink {
     fn work(&self, view: &hub::WorkView) {
         let _ = self.app.emit("work", view);
     }
+
+    fn routines(&self, view: &serde_json::Value) {
+        let _ = self.app.emit("routines", view);
+    }
 }
 
 /// The phone's voice conversation: it asks the joined main, shows itself
@@ -160,6 +164,8 @@ pub fn run() {
             commands::window_cancel,
             commands::brain_stop,
             commands::work_state,
+            commands::routines_state,
+            commands::routine_on,
             commands::work_add,
             commands::work_edit,
             commands::work_due,

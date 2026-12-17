@@ -11,7 +11,7 @@ use maya_core::model::Card;
 use maya_core::net::identity::{self, Keypair};
 use maya_core::net::client::{check_pair_args, pair_with, reconnect, ClientHandle, ClientNotify, Executor, RequestLane, NOT_CONNECTED, NOT_PAIRED, NO_SUCH_TERMINAL, REMOVED, REQUEST_TIMEOUT};
 use maya_core::net::live::{FrameSink, TermEvent, TermFrame};
-use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_MIRROR, CAP_WORK, DEFAULT_PORT};
+use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_MIRROR, CAP_ROUTINES, CAP_WORK, DEFAULT_PORT};
 use maya_core::net::routing::MachineInfo;
 use maya_core::remembered::{self, RememberedRow, ResumeOutcome};
 use maya_core::net::{AssistantLink, MirrorAccess, NetworkStatus};
@@ -22,6 +22,7 @@ use maya_core::transcript::{Turn, TurnKind};
 use maya_core::config::GitProvider;
 use maya_core::work::reminder::{self, Fired};
 use maya_core::work::action::{self, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD};
+use maya_core::routine::view::{RoutinesSnapshot, SeenAlerts};
 use maya_core::work::WorkSnapshot;
 use serde::Serialize;
 use serde_json::Value;
@@ -47,6 +48,8 @@ pub trait Sink: Send + Sync {
     fn chat_reset(&self, _turns: &[Value]) {}
     /// My Work as the page shows it.
     fn work(&self, _view: &WorkView) {}
+    /// Every machine's routines, in the desktop page's `RoutinesView` shape.
+    fn routines(&self, _view: &Value) {}
 }
 
 /// The config and where it is saved.
@@ -115,7 +118,7 @@ fn keep_last(turns: &mut Vec<Value>) {
 /// What this phone says it can do: follow a moved main, mirror the main's
 /// board, show its Chat and its My Work.
 fn phone_caps() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_MIRROR.into(), CAP_CHAT.into(), CAP_WORK.into()]
+    vec![CAP_FOLLOW.into(), CAP_MIRROR.into(), CAP_CHAT.into(), CAP_WORK.into(), CAP_ROUTINES.into()]
 }
 
 /// What the page gets over `"work"` and `work_state`, in the desktop page's
@@ -131,6 +134,15 @@ pub struct WorkView {
     pub can_answer_deployments: bool,
     /// The link is down and the list is the last one the main sent.
     pub notice: Option<String>,
+}
+
+/// The joined main's routines on every machine, and the banners already posted.
+#[derive(Default)]
+struct RoutinesHeld {
+    snapshot: RoutinesSnapshot,
+    seen: SeenAlerts,
+    /// The notification ids posted for routine banners, so a tap on one opens Routines.
+    posted: HashSet<i32>,
 }
 
 /// The joined main's My Work.
@@ -200,6 +212,7 @@ pub struct Hub {
     pub mirror: Mutex<MirrorView>,
     /// The joined main's My Work, taken alone.
     work: Mutex<WorkHeld>,
+    routines: Mutex<RoutinesHeld>,
     /// The due times already reminded of, in memory only; taken alone.
     fired: Mutex<Fired>,
     /// The reminder ticker runs.
@@ -257,7 +270,7 @@ impl Hub {
     pub fn new(maya_dir: PathBuf, settings: Settings, alerts: Arc<dyn Alerts>, sink: Arc<dyn Sink>) -> Arc<Hub> {
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
-            maya_dir, settings: Mutex::new(settings), client: Mutex::new(None), client_error: Mutex::new(None), link: Mutex::new(AssistantLink::default()), refresh: Mutex::new(()), mirror: Mutex::new(MirrorView::default()), work: Mutex::new(WorkHeld::default()), fired: Mutex::new(Fired::default()), ticker: AtomicBool::new(false), chat: Mutex::new(ChatView::default()), chat_fetch: AtomicU64::new(0), lane: Arc::new(RequestLane::default()), terms: Mutex::new(HashMap::new()), next_term: AtomicU64::new(1), identity: Mutex::new(None), mirror_seeded: AtomicBool::new(false), notifier: Mutex::new(Notifier::default()), posted: Mutex::new(Posted::default()), alerts, sink, voice: OnceLock::new(), silenced: OnceLock::new(),
+            maya_dir, settings: Mutex::new(settings), client: Mutex::new(None), client_error: Mutex::new(None), link: Mutex::new(AssistantLink::default()), refresh: Mutex::new(()), mirror: Mutex::new(MirrorView::default()), work: Mutex::new(WorkHeld::default()), routines: Mutex::new(RoutinesHeld::default()), fired: Mutex::new(Fired::default()), ticker: AtomicBool::new(false), chat: Mutex::new(ChatView::default()), chat_fetch: AtomicU64::new(0), lane: Arc::new(RequestLane::default()), terms: Mutex::new(HashMap::new()), next_term: AtomicU64::new(1), identity: Mutex::new(None), mirror_seeded: AtomicBool::new(false), notifier: Mutex::new(Notifier::default()), posted: Mutex::new(Posted::default()), alerts, sink, voice: OnceLock::new(), silenced: OnceLock::new(),
             #[cfg(test)]
             joined_override: Mutex::new(None),
             #[cfg(test)]
@@ -581,6 +594,38 @@ impl Hub {
     fn forget_work(&self) {
         *self.work.lock().unwrap() = WorkHeld::default();
         self.show_work();
+        self.forget_routines();
+    }
+
+    /// The routines of every machine, as the desktop page's `RoutinesView`:
+    /// the phone has none of its own, so every row is another machine's.
+    pub fn routines_view(&self) -> Value {
+        let others = self.routines.lock().unwrap().snapshot.machines.clone();
+        serde_json::json!({ "routines": [], "waiting": [], "scheduler": true, "phone": true, "others": others })
+    }
+
+    /// Drops the last main's routines and the banners seen, here and on the page.
+    fn forget_routines(&self) {
+        *self.routines.lock().unwrap() = RoutinesHeld::default();
+        self.sink.routines(&self.routines_view());
+    }
+
+    /// Keeps the main's `Down::Routines`, posts each banner not posted yet
+    /// (never spoken), and tells the page. Takes `routines` alone.
+    pub(crate) fn take_routines(&self, snap: RoutinesSnapshot) {
+        let fresh = {
+            let mut held = self.routines.lock().unwrap();
+            let h = &mut *held;
+            let fresh = h.seen.fresh(&snap.machines, now_ms());
+            h.snapshot = snap;
+            fresh
+        };
+        for (machine, alert) in &fresh {
+            let post = alerts::routine_post(machine, alert);
+            self.routines.lock().unwrap().posted.insert(post.id);
+            self.alerts.post(&post);
+        }
+        self.sink.routines(&self.routines_view());
     }
 
     /// Keeps the main's `Down::Work`, shows it, and announces each open
@@ -793,7 +838,8 @@ impl Hub {
     /// board; `MY_WORK_TAP` for an action item's.
     pub fn session_for_notification(&self, id: i32) -> Option<String> {
         if alerts::is_work_notification(id) {
-            return Some(alerts::MY_WORK_TAP.into());
+            let routine = self.routines.lock().unwrap().posted.contains(&id);
+            return Some(if routine { alerts::ROUTINES_TAP } else { alerts::MY_WORK_TAP }.into());
         }
         self.cards().into_iter().map(|c| c.session_id).find(|s| alerts::notification_id(s) == id)
     }
@@ -1363,6 +1409,14 @@ impl ClientNotify for HubClientNotify {
             h.take_work(snap);
         }
     }
+    fn routines(&self, snap: RoutinesSnapshot) {
+        if self.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some(h) = self.hub.upgrade() {
+            h.take_routines(snap);
+        }
+    }
     fn moved(&self, host: &str, port: u16, key: &str) -> Result<(), String> {
         let h = self.hub.upgrade().ok_or("the app is gone")?;
         h.update_config(|c| {
@@ -1667,7 +1721,58 @@ mod tests {
 
     #[test]
     fn the_phone_asks_to_follow_mirror_chat_and_my_work_but_not_lead() {
-        assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into(), maya_core::net::protocol::CAP_WORK.into()]);
+        assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into(), maya_core::net::protocol::CAP_WORK.into(), CAP_ROUTINES.to_string()]);
+    }
+
+    #[test]
+    fn phone_caps_include_routines() {
+        assert!(phone_caps().iter().any(|c| c == maya_core::net::protocol::CAP_ROUTINES));
+    }
+
+    /// The page's `routines` events.
+    #[derive(Default)]
+    struct RoutinesSeen(Mutex<Vec<Value>>);
+    impl Sink for RoutinesSeen {
+        fn sessions(&self, _: &[Card]) {}
+        fn network(&self, _: &NetworkStatus) {}
+        fn service_start(&self, _: &str) {}
+        fn service_stop(&self) {}
+        fn routines(&self, view: &Value) {
+            self.0.lock().unwrap().push(view.clone());
+        }
+    }
+
+    #[test]
+    fn routines_from_the_main_reach_the_page_and_post_fresh_alerts_once() {
+        let dir = std::env::temp_dir().join(format!("maya-hub-routines-test-{}-{}", std::process::id(), now_ms()));
+        let (posts, page) = (Arc::new(Posts::default()), Arc::new(RoutinesSeen::default()));
+        let hub = Hub::new(dir.clone(), Settings { path: settings_path(&dir), config: Config::default(), existed: true }, posts.clone(), page.clone());
+        let machine = maya_core::routine::view::MachineRoutines {
+            machine: "laptop".into(),
+            scheduler: true,
+            alerts: vec![maya_core::routine::view::RoutineAlert { id: "a1".into(), at: now_ms(), title: "Backup done".into(), body: "All 3 steps".into(), speak: Some("Backup done".into()) }],
+            ..Default::default()
+        };
+        let snap = maya_core::routine::view::RoutinesSnapshot { machines: vec![machine] };
+        hub.take_routines(snap.clone());
+        {
+            let seen = page.0.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0]["phone"], true);
+            assert_eq!(seen[0]["others"].as_array().unwrap().len(), 1);
+        }
+        {
+            let sent = posts.0.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].title, "Backup done (laptop)");
+        }
+        hub.take_routines(snap);
+        assert_eq!(page.0.lock().unwrap().len(), 2, "the page is told again");
+        assert_eq!(posts.0.lock().unwrap().len(), 1, "no second banner");
+        assert_eq!(hub.routines_view()["others"].as_array().unwrap().len(), 1);
+        hub.forget_routines();
+        assert!(hub.routines_view()["others"].as_array().unwrap().is_empty(), "losing the main clears them");
+        assert_eq!(page.0.lock().unwrap().len(), 3);
     }
 
     /// The page's `work` events.
