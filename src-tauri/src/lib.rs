@@ -620,8 +620,8 @@ pub(crate) fn reminder_rules(app: &AppHandle) -> Announce {
         (c.speak_notifications, c.muted, chain, assistant, c.voice_loudness())
     };
     let focus = notify::focus_active();
-    if focus {
-        log::line("app", "focus mode is on: reminders stay silent");
+    if focus && speak && !assistant {
+        log::line("app", "focus mode is on: reminders are not spoken");
     }
     let (speak, banner_sound) = reminder_announcement(assistant, speak, muted, focus);
     let voices = if speak { voice_chain(wanted_voices) } else { vec![] };
