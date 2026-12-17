@@ -585,6 +585,8 @@ pub enum BannerClick {
     Session { session_id: String, machine: Option<String> },
     /// The My Work tab.
     MyWork,
+    /// The Routines tab.
+    Routines,
 }
 
 type ClickHook = Box<dyn Fn(&BannerClick) + Send + Sync>;

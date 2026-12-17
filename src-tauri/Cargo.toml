@@ -30,6 +30,7 @@ tungstenite = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 vt100 = "0.18"
 portable-pty = "0.9"
 

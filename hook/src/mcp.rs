@@ -4,6 +4,8 @@
 //! an `id`. A write drops an operation in the inbox and waits a short while
 //! for the running Maya's answer; the list is read from `actions.json`.
 use maya_core::work::action::{validate, ActionItem, CloseHow, CreatedBy, Op, OpKind, Origin};
+use maya_core::routine::inbox as routine_inbox;
+use maya_core::routine::inbox::{Note, NoteKind};
 use maya_core::work::{inbox, store};
 use maya_core::model::Harness;
 use serde_json::{json, Value};
@@ -22,6 +24,26 @@ pub struct McpEnv {
     pub ppid: u32,
     pub cwd: String,
     pub wait: Duration,
+    /// Set when this server runs for a routine's run.
+    pub routine: Option<RoutineEnv>,
+}
+
+/// The routine run this server belongs to.
+#[derive(Debug, Clone)]
+pub struct RoutineEnv {
+    pub id: String,
+    pub run: String,
+    pub name: String,
+    pub agent: Harness,
+}
+
+impl RoutineEnv {
+    /// From `MAYA_ROUTINE`, `MAYA_RUN`, `MAYA_ROUTINE_NAME` and `MAYA_AGENT`; all four must be set.
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Option<RoutineEnv> {
+        let agent = serde_json::from_value(Value::String(get("MAYA_AGENT")?)).ok()?;
+        let non_empty = |k: &str| get(k).filter(|v| !v.is_empty());
+        Some(RoutineEnv { id: non_empty("MAYA_ROUTINE")?, run: non_empty("MAYA_RUN")?, name: non_empty("MAYA_ROUTINE_NAME")?, agent })
+    }
 }
 
 /// Answers each line of `input` on `output` until `input` ends.
@@ -67,7 +89,7 @@ fn dispatch(method: &str, params: &Value, env: &McpEnv) -> Result<Value, (i32, S
             "serverInfo": {"name": "maya", "version": env!("CARGO_PKG_VERSION")},
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools()})),
+        "tools/list" => Ok(json!({"tools": tools(env)})),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).ok_or((-32602, "tools/call needs a tool name".to_string()))?;
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -88,7 +110,8 @@ fn dispatch(method: &str, params: &Value, env: &McpEnv) -> Result<Value, (i32, S
     }
 }
 
-const TOOL_NAMES: [&str; 6] = ["add_action_item", "list_action_items", "update_action_item", "complete_action_item", "reopen_action_item", "delete_action_item"];
+const RUN_TOOLS: [&str; 3] = ["notify", "tell_maya", "ask_user"];
+const TOOL_NAMES: [&str; 9] = ["add_action_item", "list_action_items", "update_action_item", "complete_action_item", "reopen_action_item", "delete_action_item", "notify", "tell_maya", "ask_user"];
 
 fn tool(name: &str, what: &str, props: Value, required: &[&str]) -> Value {
     json!({
@@ -98,7 +121,43 @@ fn tool(name: &str, what: &str, props: Value, required: &[&str]) -> Value {
     })
 }
 
-fn tools() -> Vec<Value> {
+/// A tool a routine run has, beside the action item ones.
+fn run_tool(name: &str, what: &str, props: Value, required: &[&str]) -> Value {
+    json!({"name": name, "description": what, "inputSchema": {"type": "object", "properties": props, "required": required}})
+}
+
+fn run_tools() -> Vec<Value> {
+    vec![
+        run_tool(
+            "notify",
+            "Tells the user something, as a notification on their machine. Use it for what they should see now.",
+            json!({"title": {"type":"string","description":"A short heading, up to 100 characters."}, "body": {"type":"string","description":"What to say, up to 2000 characters."}}),
+            &["title", "body"],
+        ),
+        run_tool(
+            "tell_maya",
+            "Leaves a note for Maya about this run. With urgent, the user is told at once.",
+            json!({"text": {"type":"string","description":"The note, up to 2000 characters."}, "urgent": {"type":"boolean","description":"Tell the user at once."}}),
+            &["text"],
+        ),
+        run_tool(
+            "ask_user",
+            "Asks the user a question you need answered. The answer starts a new run of this routine, so end this run after you ask.",
+            json!({"question": {"type":"string","description":"The question, up to 2000 characters."}, "options": {"type":"array","items":{"type":"string"},"description":"Up to 6 answers to offer, each up to 60 characters."}}),
+            &["question"],
+        ),
+    ]
+}
+
+fn tools(env: &McpEnv) -> Vec<Value> {
+    let mut all = action_tools();
+    if env.routine.is_some() {
+        all.extend(run_tools());
+    }
+    all
+}
+
+fn action_tools() -> Vec<Value> {
     let title = json!({"type":"string","description":"What the user has to do, in 1 to 200 characters."});
     let detail = json!({"type":["string","null"],"description":"More about it, up to 4096 bytes. Null clears it."});
     let link = json!({"type":["string","null"],"description":"An http or https address to open. Null clears it."});
@@ -145,6 +204,9 @@ fn required_string(args: &Value, key: &str) -> Result<String, (i32, String)> {
 
 /// The outer error is a protocol problem; the inner one a tool error.
 fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, String>, (i32, String)> {
+    if RUN_TOOLS.contains(&name) {
+        return run_call(name, args, env);
+    }
     let kind = match name {
         "list_action_items" => {
             let all = args.get("include_closed").and_then(Value::as_bool).unwrap_or(false);
@@ -189,11 +251,71 @@ fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, St
     Ok(write(kind, env))
 }
 
+/// The run tools: each leaves a note in the routines inbox.
+fn run_call(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, String>, (i32, String)> {
+    let Some(routine) = &env.routine else { return Ok(Err("Only a routine run can use this tool.".into())) };
+    // A text up to `max` characters; too long is a tool error the agent can fix.
+    fn text(args: &Value, key: &str, max: usize) -> Result<Result<String, String>, (i32, String)> {
+        let v = required_string(args, key)?;
+        Ok(if v.trim().is_empty() {
+            Err(format!("{key} may not be empty."))
+        } else if v.chars().count() > max {
+            Err(format!("{key} may be at most {max} characters."))
+        } else {
+            Ok(v)
+        })
+    }
+    macro_rules! tri {
+        ($e:expr) => {
+            match $e? {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+    }
+    let (kind, reply) = match name {
+        "notify" => (NoteKind::Notify { title: tri!(text(args, "title", 100)), body: tri!(text(args, "body", 2000)) }, "Sent."),
+        "tell_maya" => {
+            let urgent = args.get("urgent").and_then(Value::as_bool).unwrap_or(false);
+            (NoteKind::TellMaya { text: tri!(text(args, "text", 2000)), urgent }, "Sent.")
+        }
+        _ => {
+            let question = tri!(text(args, "question", 2000));
+            let options = match args.get("options") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(a)) => {
+                    let mut out = Vec::new();
+                    for o in a {
+                        let Some(o) = o.as_str() else { return Err((-32602, "options must be strings".into())) };
+                        if o.trim().is_empty() || o.chars().count() > 60 {
+                            return Ok(Err("An option must be 1 to 60 characters.".into()));
+                        }
+                        out.push(o.to_string());
+                    }
+                    if out.len() > 6 {
+                        return Ok(Err("At most 6 options.".into()));
+                    }
+                    out
+                }
+                Some(_) => return Err((-32602, "options must be a list of strings".into())),
+            };
+            (NoteKind::AskUser { question, options }, "Asked. The user's answer starts a new run of this routine; end this run now.")
+        }
+    };
+    let note = Note { id: maya_core::net::protocol::new_id(), at: maya_core::now_ms(), routine: routine.id.clone(), run: routine.run.clone(), kind };
+    Ok(routine_inbox::write(&routine_inbox::dir(&env.claude_dir), &note).map(|_| reply.to_string()))
+}
+
 fn write(kind: OpKind, env: &McpEnv) -> Result<String, String> {
+    // Under a routine, the item names it as its source.
+    let by = match &env.routine {
+        Some(r) => CreatedBy::Agent { harness: r.agent, label: Some(r.name.clone()) },
+        None => CreatedBy::Agent { harness: Harness::Other, label: None },
+    };
     let op = Op {
         id: maya_core::net::protocol::new_id(),
         at: maya_core::now_ms(),
-        by: CreatedBy::Agent { harness: Harness::Other, label: None },
+        by,
         kind,
         origin: Some(Origin { pid: env.ppid, cwd: env.cwd.clone() }),
     };
@@ -241,7 +363,101 @@ mod tests {
     use serde_json::{json, Value};
 
     fn env(dir: &std::path::Path, wait_ms: u64) -> McpEnv {
-        McpEnv { claude_dir: dir.to_path_buf(), ppid: 42, cwd: "/work/x".into(), wait: Duration::from_millis(wait_ms) }
+        McpEnv { claude_dir: dir.to_path_buf(), ppid: 42, cwd: "/work/x".into(), wait: Duration::from_millis(wait_ms), routine: None }
+    }
+
+    fn run_env(dir: &std::path::Path, wait_ms: u64) -> McpEnv {
+        let mut e = env(dir, wait_ms);
+        e.routine = Some(RoutineEnv { id: "r1".into(), run: "run1".into(), name: "Nightly check".into(), agent: Harness::Codex });
+        e
+    }
+
+    fn notes(t: &std::path::Path) -> Vec<maya_core::routine::inbox::Note> {
+        maya_core::routine::inbox::claim(&maya_core::routine::inbox::dir(t))
+    }
+
+    fn tool_names(e: &McpEnv) -> Vec<String> {
+        let r = run(e, &[json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})]);
+        r[0]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn run_tools_are_listed_only_for_a_routine_run() {
+        let t = tempfile::tempdir().unwrap();
+        let outside = tool_names(&env(t.path(), 10));
+        assert_eq!(outside.len(), 6);
+        assert!(!outside.contains(&"notify".to_string()));
+        let inside = tool_names(&run_env(t.path(), 10));
+        assert_eq!(inside.len(), 9);
+        for n in ["notify", "tell_maya", "ask_user"] {
+            assert!(inside.contains(&n.to_string()), "{n}");
+        }
+    }
+
+    #[test]
+    fn the_routine_comes_from_four_variables_all_set() {
+        let all = |k: &str| match k {
+            "MAYA_ROUTINE" => Some("r1".to_string()),
+            "MAYA_RUN" => Some("run1".to_string()),
+            "MAYA_ROUTINE_NAME" => Some("Nightly".to_string()),
+            "MAYA_AGENT" => Some("codex".to_string()),
+            _ => None,
+        };
+        let r = RoutineEnv::from_env(all).unwrap();
+        assert_eq!((r.id.as_str(), r.run.as_str(), r.name.as_str(), r.agent), ("r1", "run1", "Nightly", Harness::Codex));
+        assert!(RoutineEnv::from_env(|k| if k == "MAYA_RUN" { None } else { all(k) }).is_none());
+        assert!(RoutineEnv::from_env(|k| if k == "MAYA_ROUTINE_NAME" { Some(String::new()) } else { all(k) }).is_none());
+    }
+
+    #[test]
+    fn notify_writes_a_note_for_the_run() {
+        let t = tempfile::tempdir().unwrap();
+        let r = run(&run_env(t.path(), 10), &[call(1, "notify", json!({"title":"Done","body":"All fine"})), call(2, "tell_maya", json!({"text":"hi","urgent":true})), call(3, "tell_maya", json!({"text":"quiet"}))]);
+        assert_eq!(text(&r[0]), "Sent.");
+        assert_eq!(text(&r[1]), "Sent.");
+        let mut got = notes(t.path());
+        got.sort_by(|a, b| a.at.cmp(&b.at));
+        assert_eq!(got.len(), 3);
+        assert!(got.iter().all(|n| n.routine == "r1" && n.run == "run1" && n.at > 0));
+        assert!(got.iter().any(|n| n.kind == NoteKind::Notify { title: "Done".into(), body: "All fine".into() }));
+        assert!(got.iter().any(|n| n.kind == NoteKind::TellMaya { text: "hi".into(), urgent: true }));
+        assert!(got.iter().any(|n| n.kind == NoteKind::TellMaya { text: "quiet".into(), urgent: false }));
+    }
+
+    #[test]
+    fn ask_user_keeps_its_options() {
+        let t = tempfile::tempdir().unwrap();
+        let r = run(&run_env(t.path(), 10), &[call(1, "ask_user", json!({"question":"Deploy?","options":["yes","no"]}))]);
+        assert_eq!(text(&r[0]), "Asked. The user's answer starts a new run of this routine; end this run now.");
+        assert_eq!(notes(t.path())[0].kind, NoteKind::AskUser { question: "Deploy?".into(), options: vec!["yes".into(), "no".into()] });
+        let long = "x".repeat(2001);
+        let many: Vec<String> = (0..7).map(|i| i.to_string()).collect();
+        let r = run(&run_env(t.path(), 10), &[
+            call(1, "notify", json!({"title":"x".repeat(101),"body":"b"})),
+            call(2, "notify", json!({"title":"t","body":long})),
+            call(3, "ask_user", json!({"question":"q","options":many})),
+            call(4, "ask_user", json!({"question":"q","options":["y".repeat(61)]})),
+        ]);
+        for reply in &r {
+            assert_eq!(reply["result"]["isError"], true);
+        }
+        assert!(notes(t.path()).is_empty());
+    }
+
+    #[test]
+    fn a_run_tool_outside_a_run_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let r = run(&env(t.path(), 10), &[call(1, "notify", json!({"title":"a","body":"b"}))]);
+        assert_eq!(r[0]["result"]["isError"], true);
+        assert_eq!(text(&r[0]), "Only a routine run can use this tool.");
+        assert!(notes(t.path()).is_empty());
+    }
+
+    #[test]
+    fn an_item_a_routine_adds_names_the_routine() {
+        let t = tempfile::tempdir().unwrap();
+        run(&run_env(t.path(), 20), &[call(1, "add_action_item", json!({"title":"Look at it"}))]);
+        assert_eq!(only_op(t.path()).by, CreatedBy::Agent { harness: Harness::Codex, label: Some("Nightly check".into()) });
     }
 
     fn run(env: &McpEnv, lines: &[Value]) -> Vec<Value> {

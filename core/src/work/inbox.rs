@@ -38,7 +38,7 @@ struct ResultFile {
 }
 
 /// An id becomes part of a file name, so it may not be a path.
-fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 

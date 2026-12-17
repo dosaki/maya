@@ -104,6 +104,7 @@ fn run_mcp() {
         ppid: parent_pid(),
         cwd: std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         wait: Duration::from_secs(2),
+        routine: mcp::RoutineEnv::from_env(|k| std::env::var(k).ok()),
     };
     mcp::serve(std::io::stdin().lock(), std::io::stdout().lock(), &env);
 }

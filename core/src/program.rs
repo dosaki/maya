@@ -190,10 +190,18 @@ pub fn signal_tree(child: &Child, signal: libc::c_int) {
 }
 
 /// Ends the agent and what it started: its process group and every process
-/// below it on Unix. The child must have been made by a `Program::command`.
+/// below it on Unix, its process tree (`taskkill /T`) on Windows, where a
+/// custom agent runs below Git Bash. The child must have been made by a
+/// `Program::command`.
 pub fn kill_tree(child: &mut Child) {
     #[cfg(unix)]
     signal_tree(child, libc::SIGKILL);
+    #[cfg(windows)]
+    {
+        use std::process::Stdio;
+        // Before the child is killed and reaped, while its pid still names it.
+        let _ = crate::command("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
     let _ = child.kill();
     let _ = child.wait();
 }

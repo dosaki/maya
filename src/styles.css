@@ -1088,3 +1088,41 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 :root[data-theme="light"] .todo__type--review { color: #1d4ed8; }
 :root[data-theme="light"] .todo__type--deployment { color: #7e22ce; }
 :root[data-theme="light"] .todo__btn--no { color: #b91c1c; border-color: rgba(192,38,44,.4); }
+
+/* The Routines tab */
+#routines { flex: 1; min-height: 0; overflow-y: auto; }
+.routines { display: flex; flex-direction: column; gap: 16px; padding: 12px 16px; max-width: 960px; }
+.routines__header { display: flex; align-items: center; justify-content: space-between; }
+.routines__title-main, .routines__heading { margin: 0; font-size: 14px; font-weight: 600; }
+.routines__section { display: flex; flex-direction: column; gap: 8px; }
+.routines__btn { padding: 4px 10px; font: inherit; font-size: 12px; color: var(--text); background: transparent; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
+.routines__btn:hover:not(:disabled) { background: var(--hover, rgba(127, 127, 127, 0.15)); }
+.routines__question, .routines__row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }
+.routines__waiting .routines__question { border-color: var(--awaiting, var(--border)); }
+.routines__qoptions, .routines__qreply, .routines__actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.routines__reply { flex: 1; min-width: 160px; padding: 4px 8px; font: inherit; font-size: 12px; color: var(--text); background: transparent; border: 1px solid var(--border); border-radius: 6px; }
+.routines__line { display: flex; align-items: baseline; gap: 8px; }
+.routines__dot { color: var(--working, #3fb950); }
+.routines__dot--off { color: var(--muted); }
+.routines__title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.routines__agent, .routines__schedule, .routines__next, .routines__none, .routines__empty, .routines__elsewhere { color: var(--muted); font-size: 12px; }
+.routines__facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; }
+.routines__running { color: var(--working, #3fb950); }
+.routines__last--failed, .routines__last--timedOut, .routines__failing { color: var(--danger, #f85149); }
+.routines__history { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; border-top: 1px solid var(--border); }
+.routines__run { display: flex; flex-wrap: wrap; gap: 2px 10px; font-size: 12px; cursor: pointer; }
+.routines__runsummary { color: var(--muted); }
+.routines__notes { margin: 2px 0 0 18px; padding: 0; font-size: 12px; color: var(--muted); }
+.routines__log { margin: 4px 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 11px; white-space: pre-wrap; word-break: break-word; background: rgba(127, 127, 127, 0.1); border-radius: 6px; user-select: text; }
+
+.routineform { z-index: 30; }
+.routineform__body { overflow-y: auto; }
+.routineform__instructions { resize: vertical; min-height: 96px; }
+.routineform__section { display: flex; flex-direction: column; gap: 8px; }
+.routineform__row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.routineform__num { width: 90px; }
+.routineform__days { display: flex; gap: 6px; flex-wrap: wrap; }
+.routineform__day[aria-pressed="true"] { background: var(--accent, var(--text)); color: var(--bg); }
+.routineform__note { margin: 0; }
+.routineform__actions { gap: 8px; }
+.routineform__actions [data-action="delete"] { margin-right: auto; }
