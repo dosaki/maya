@@ -210,6 +210,18 @@ impl WorkService {
         open
     }
 
+    /// The items a reminder may fire from, or `None` while this Maya has no
+    /// list it can trust: the main (or a standalone) needs a readable file; an
+    /// assistant needs the main's last list or the one it mirrored, and keeps
+    /// them when the link is down. With no list nothing fires and `Fired` is kept.
+    fn reminder_items(&self, role: NetworkRole) -> Option<Vec<ActionItem>> {
+        let ready = match role {
+            NetworkRole::Assistant => self.from_main.is_some() || self.file.mirrored,
+            _ => self.unreadable.is_none(),
+        };
+        ready.then(|| self.open_items(role))
+    }
+
     /// Forgets closed items after a week and recent rows after a day.
     fn purge(&mut self, now: u64) {
         if self.unreadable.is_some() {
@@ -615,7 +627,7 @@ fn fire_reminders(app: &AppHandle, now: u64) {
     let role = role_of(&state);
     let (fire, fired, path) = {
         let mut w = state.work.lock().unwrap();
-        let items = w.open_items(role);
+        let Some(items) = w.reminder_items(role) else { return };
         let before = w.fired.clone();
         let fire = reminder::to_fire(&items, &mut w.fired, now);
         if w.fired == before {
@@ -840,6 +852,8 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
         }
         refresh(app);
     }
+    // Before the readiness gate: an assistant whose link is down still fires.
+    fire_reminders(app, now);
     let ready = {
         let w = state.work.lock().unwrap();
         if role == NetworkRole::Assistant { w.main_work } else { w.unreadable.is_none() }
@@ -847,7 +861,6 @@ fn tick(app: &AppHandle, tidied: &mut Option<Instant>) {
     if !ready {
         return;
     }
-    fire_reminders(app, now);
     // Asked after the outbox is claimed: an op is known before it is written.
     // Each outbox op checked, and which of them were Maya's own as written.
     let checked = std::cell::RefCell::new(Vec::<(String, bool)>::new());
@@ -1383,6 +1396,25 @@ mod tests {
         assert!(w.open_items(NetworkRole::Assistant).is_empty(), "no list from the main yet");
         w.from_main = Some(WorkSnapshot { actions: vec![mk("theirs", 3, false)], ..Default::default() });
         assert_eq!(ids(w.open_items(NetworkRole::Assistant)), vec!["theirs"]);
+    }
+
+    #[test]
+    fn reminders_fire_from_an_assistants_last_list_even_when_the_link_is_down() {
+        let t = tempfile::tempdir().unwrap();
+        let mut w = service(t.path());
+        let item = ActionItem { id: "a".into(), title: "a".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: CreatedBy::You, created_at: 1, updated_at: 1, closed: None, due: Some(5) };
+        // An assistant that has no list yet fires nothing and prunes nothing.
+        assert_eq!(w.reminder_items(NetworkRole::Assistant), None);
+        w.from_main = Some(WorkSnapshot { actions: vec![item.clone()], ..Default::default() });
+        w.main_work = false; // link_lost
+        assert_eq!(w.reminder_items(NetworkRole::Assistant).map(|v| v.len()), Some(1));
+        w.from_main = None;
+        w.file.mirrored = true;
+        w.file.items = vec![item];
+        assert_eq!(w.reminder_items(NetworkRole::Assistant).map(|v| v.len()), Some(1));
+        assert_eq!(w.reminder_items(NetworkRole::Main).map(|v| v.len()), Some(1));
+        w.unreadable = Some("bad".into());
+        assert_eq!(w.reminder_items(NetworkRole::Main), None);
     }
 
     #[test]
