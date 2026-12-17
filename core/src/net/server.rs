@@ -50,7 +50,7 @@ use crate::log;
 use crate::model::Card;
 use crate::remembered::{Key, RememberedRow};
 use crate::store::now_ms;
-use crate::routine::view::{for_peer, RoutinesSnapshot};
+use crate::routine::view::{for_peer, RoutineOp, RoutinesSnapshot};
 use crate::work::WorkSnapshot;
 use base64::Engine;
 use serde_json::Value;
@@ -2179,13 +2179,21 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
         }
         // Likewise any member may run, pause or stop a routine, or answer its
         // question, on any machine: group membership is the trust line.
+        // An answer (text for an unattended agent) and a log (a run's whole
+        // output) need the control switch, like the gated requests below.
         Up::Request { id, machine, request: request @ Request::Routine(_) } => {
-            let tx = {
+            let (tx, allowed) = {
                 let mut s = lock(&ctx.shared);
                 s.touch(&link.id);
-                s.conns.get(&link.id).filter(|c| c.serial == link.serial).map(|c| c.tx.clone())
+                let tx = s.conns.get(&link.id).filter(|c| c.serial == link.serial).map(|c| c.tx.clone());
+                (tx, link.wants_mirror && s.may_mirror(&link.id))
             };
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
+            if !allowed && matches!(request, Request::Routine(RoutineOp::Answer { .. } | RoutineOp::Log { .. })) {
+                let error = format!("{} has not allowed this Maya to control its sessions.", ctx.main_name);
+                send_down(ch, &Down::Response { id, ok: false, error: Some(error), data: None })?;
+                return Ok(());
+            }
             let machine = machine.map(|m| clean(&m)).filter(|m| !m.is_empty() && *m != ctx.main_name);
             answer_off_thread(ctx, ch, link, tx, id, machine, request)?;
         }
@@ -6160,6 +6168,34 @@ mod tests {
         assert_eq!(*counter.requests.lock().unwrap(), [(Some("laptop".to_string()), run)]);
         send(&mut ch, &Up::Request { id: 2, machine: None, request: Request::ListDirs });
         assert!(matches!(recv(&mut ch), Down::Response { id: 2, ok: false, .. }), "the gate still refuses the rest");
+        handle.stop();
+    }
+
+    #[test]
+    fn answering_or_reading_a_routines_log_needs_the_control_switch() {
+        use crate::routine::view::RoutineOp;
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut plain, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        let answer = Request::Routine(RoutineOp::Answer { id: "q1".into(), answer: "yes".into() });
+        let log = Request::Routine(RoutineOp::Log { id: "routine-1".into(), run: "r1".into() });
+        for (id, request) in [(1, answer.clone()), (2, log)] {
+            send(&mut plain, &Up::Request { id, machine: Some("laptop".into()), request });
+            let Down::Response { id: got, ok: false, error: Some(e), .. } = recv(&mut plain) else { panic!("expected a refusal") };
+            assert_eq!(got, id);
+            assert!(e.ends_with("has not allowed this Maya to control its sessions."), "{e}");
+        }
+        assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_ROUTINES]);
+        send(&mut phone, &Up::Request { id: 3, machine: Some("laptop".into()), request: answer.clone() });
+        let resp = loop {
+            match recv(&mut phone) {
+                r @ Down::Response { .. } => break r,
+                _ => continue,
+            }
+        };
+        assert!(matches!(resp, Down::Response { id: 3, ok: true, .. }), "{resp:?}");
+        assert_eq!(*counter.requests.lock().unwrap(), [(Some("laptop".to_string()), answer)]);
         handle.stop();
     }
 
