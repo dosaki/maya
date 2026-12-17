@@ -395,7 +395,7 @@ In `protocol.rs`, add `routines_messages_round_trip`. It encodes and decodes eac
   - a sample routine's instructions: which labels to apply, what goes to My Work, when to use `ask_user`, and to send nothing;
   - the privacy note: with a local Ollama model, mail never leaves the machine.
 
-  It ends by telling the reader to check each server's own README for its exact settings. Link it from `README.md` wherever `docs/relay.md` and `docs/chatterbox.md` are linked (or, if they are linked nowhere, from the routine form's help text is out of scope: leave it unlinked and say so in the report).
+  It ends by telling the reader to check each server's own README for its exact settings. Link it from `README.md`, in the part that describes routines (as README links `docs/relay.md` and `docs/chatterbox.md`); add a short routines paragraph there if none exists.
 
 - [ ] **Step 2: Record 3b in the spec.** Under §7, add a "PR 3b (built in 0.76.0)" block listing the rulings at the top of this plan.
 
