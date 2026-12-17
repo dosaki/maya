@@ -48,6 +48,7 @@ pub struct Window {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Schedule {
     /// Every `minutes` minutes, counted from the window's start (or midnight).
+    /// The count restarts each day, at the window start (or midnight).
     Every {
         minutes: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -156,14 +157,29 @@ pub struct Question {
     pub at: u64,
 }
 
+/// The newest `routines.json` version this Maya can read.
+pub const VERSION: u32 = 1;
+
+fn current_version() -> u32 {
+    VERSION
+}
+
 /// `routines.json`: every routine and its state.
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutinesFile {
+    #[serde(default = "current_version")]
+    pub version: u32,
     #[serde(default)]
     pub routines: Vec<Routine>,
     #[serde(default)]
     pub state: BTreeMap<String, State>,
+}
+
+impl Default for RoutinesFile {
+    fn default() -> Self {
+        RoutinesFile { version: VERSION, routines: vec![], state: BTreeMap::new() }
+    }
 }
 
 /// `~/.claude/maya/routines`, given the claude folder.
@@ -200,8 +216,33 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
 }
 
 impl RoutinesFile {
+    /// Reads `routines.json`. A file that doesn't parse, or is from a newer
+    /// Maya, is renamed to `routines.json.bad` (the bytes are kept), a line is
+    /// logged and the list starts empty, so a later save can't wipe it. One
+    /// that can't be read or set aside is logged too and reads as empty.
     pub fn load(dir: &Path) -> RoutinesFile {
-        read_json(&dir.join("routines.json"))
+        let path = dir.join("routines.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    crate::log::line("routines", format!("cannot read {}: {e}", path.display()));
+                }
+                return RoutinesFile::default();
+            }
+        };
+        match serde_json::from_slice::<RoutinesFile>(&bytes) {
+            Ok(f) if f.version <= VERSION => f,
+            parsed => {
+                let why = if parsed.is_ok() { "is from a newer Maya" } else { "could not be read" };
+                match crate::work::store::set_aside(&path) {
+                    crate::work::store::Loaded::Bad { kept_as } => crate::log::line("routines", format!("{} {why}; kept as {} and starting empty", path.display(), kept_as.display())),
+                    crate::work::store::Loaded::Unreadable(e) => crate::log::line("routines", format!("{} {why}: {e}", path.display())),
+                    _ => {}
+                }
+                RoutinesFile::default()
+            }
+        }
     }
 
     pub fn save(dir: &Path, file: &RoutinesFile) -> Result<(), String> {
@@ -214,9 +255,10 @@ pub fn load_runs(dir: &Path, id: &str) -> Vec<RunRecord> {
 }
 
 /// Saves a routine's runs, keeping the newest `KEEP_RUNS` (by start time, the
-/// order given is kept) and deleting the logs of the rest.
+/// order given is kept) and deleting the logs of the rest. A `Running` record
+/// is never dropped and doesn't count towards the 50.
 pub fn save_runs(dir: &Path, id: &str, runs: &[RunRecord]) -> Result<(), String> {
-    let mut by_age: Vec<usize> = (0..runs.len()).collect();
+    let mut by_age: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].outcome != Outcome::Running).collect();
     by_age.sort_by_key(|&i| std::cmp::Reverse(runs[i].started));
     let dropped: std::collections::HashSet<usize> = by_age.into_iter().skip(KEEP_RUNS).collect();
     let kept: Vec<&RunRecord> = runs.iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, r)| r).collect();
@@ -235,10 +277,24 @@ pub fn save_waiting(dir: &Path, questions: &[Question]) -> Result<(), String> {
     write_json(&dir.join("waiting.json"), questions)
 }
 
-/// Why a routine can't be saved, in words for the user.
+fn check_days(d: Days) -> Result<(), String> {
+    if d.0 & 0b1000_0000 != 0 {
+        return Err("The days are Monday to Sunday.".into());
+    }
+    Ok(())
+}
+
+/// Whether `id` is empty (not saved yet) or `routine-<digits>`.
+fn id_is_ours(id: &str) -> bool {
+    id.is_empty() || id.strip_prefix("routine-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Why a routine can't be saved, in words for the user. The name is measured as given.
 pub fn validate(r: &Routine) -> Result<(), String> {
-    let name = r.name.trim().chars().count();
-    if !(1..=80).contains(&name) {
+    if !id_is_ours(&r.id) {
+        return Err("That routine id is not one Maya made.".into());
+    }
+    if r.name.trim().is_empty() || !(1..=80).contains(&r.name.chars().count()) {
         return Err("A routine's name takes 1 to 80 characters.".into());
     }
     if r.instructions.trim().is_empty() {
@@ -248,15 +304,17 @@ pub fn validate(r: &Routine) -> Result<(), String> {
         return Err("The time limit is 1 to 720 minutes.".into());
     }
     match &r.schedule {
-        Schedule::Every { minutes, window, .. } => {
+        Schedule::Every { minutes, window, days } => {
             if !(1..=1440).contains(minutes) {
                 return Err("\"Every\" takes 1 to 1440 minutes.".into());
             }
-            if window.is_some_and(|w| w.from >= w.to) {
-                return Err("The window has to end after it starts.".into());
+            if window.is_some_and(|w| w.from >= w.to || w.to >= 1440) {
+                return Err("The window has to end after it starts, before midnight.".into());
             }
+            check_days(*days)?;
         }
-        Schedule::At { times, .. } => {
+        Schedule::At { times, days } => {
+            check_days(*days)?;
             if times.is_empty() {
                 return Err("Pick at least one time of day.".into());
             }
@@ -275,7 +333,7 @@ mod tests {
 
     fn routine() -> Routine {
         Routine {
-            id: "r1".into(),
+            id: "routine-1".into(),
             name: "Morning digest".into(),
             instructions: "Summarise my inbox.".into(),
             agent: Harness::ClaudeCode,
@@ -290,7 +348,7 @@ mod tests {
     }
 
     fn run(id: &str, started: u64) -> RunRecord {
-        RunRecord { id: id.into(), routine: "r1".into(), started, ended: Some(started + 1), outcome: Outcome::Done, summary: None, cost_usd: None, error: None, late: false, trigger: Trigger::Schedule, notes: vec![] }
+        RunRecord { id: id.into(), routine: "routine-1".into(), started, ended: Some(started + 1), outcome: Outcome::Done, summary: None, cost_usd: None, error: None, late: false, trigger: Trigger::Schedule, notes: vec![] }
     }
 
     #[test]
@@ -301,6 +359,15 @@ mod tests {
             f(&mut r);
             validate(&r).is_err()
         };
+        for id in ["r1", "routine-", "routine-1a", "../x"] {
+            assert!(bad(&|r| r.id = id.into()), "{id}");
+        }
+        assert!(!bad(&|r| r.id = String::new()));
+        assert!(bad(&|r| r.schedule = Schedule::Every { minutes: 5, window: Some(Window { from: 0, to: 1440 }), days: Days(0) }));
+        assert!(!bad(&|r| r.schedule = Schedule::Every { minutes: 5, window: Some(Window { from: 0, to: 1439 }), days: Days(0) }));
+        assert!(bad(&|r| r.schedule = Schedule::At { times: vec![540], days: Days(0b1000_0001) }));
+        assert!(bad(&|r| r.schedule = Schedule::Every { minutes: 5, window: None, days: Days(128) }));
+        assert!(bad(&|r| r.name = String::new()));
         assert!(bad(&|r| r.name = "  ".into()));
         assert!(bad(&|r| r.name = "x".repeat(81)));
         assert!(!bad(&|r| r.name = "x".repeat(80)));
@@ -324,20 +391,62 @@ mod tests {
         let dir = tmp.path();
         let runs: Vec<RunRecord> = (0..53).map(|i| run(&format!("run{i}"), 1000 + i)).collect();
         for r in &runs {
-            let log = log_path(dir, "r1", &r.id);
+            let log = log_path(dir, "routine-1", &r.id);
             std::fs::create_dir_all(log.parent().unwrap()).unwrap();
             std::fs::write(&log, "x").unwrap();
         }
-        save_runs(dir, "r1", &runs).unwrap();
-        let back = load_runs(dir, "r1");
+        save_runs(dir, "routine-1", &runs).unwrap();
+        let back = load_runs(dir, "routine-1");
         assert_eq!(back.len(), 50);
         assert_eq!(back.first().unwrap().id, "run3");
         assert_eq!(back.last().unwrap().id, "run52");
         for i in 0..3 {
-            assert!(!log_path(dir, "r1", &format!("run{i}")).exists(), "run{i}");
+            assert!(!log_path(dir, "routine-1", &format!("run{i}")).exists(), "run{i}");
         }
-        assert!(log_path(dir, "r1", "run3").exists());
-        assert!(log_path(dir, "r1", "run52").exists());
+        assert!(log_path(dir, "routine-1", "run3").exists());
+        assert!(log_path(dir, "routine-1", "run52").exists());
+    }
+
+    #[test]
+    fn running_records_are_never_dropped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut running = run("live", 1);
+        running.outcome = Outcome::Running;
+        running.ended = None;
+        let mut runs = vec![running];
+        runs.extend((0..60).map(|i| {
+            let mut r = run(&format!("s{i}"), 1000 + i);
+            r.outcome = Outcome::Skipped;
+            r
+        }));
+        for r in &runs {
+            let log = log_path(dir, "routine-1", &r.id);
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(&log, "x").unwrap();
+        }
+        save_runs(dir, "routine-1", &runs).unwrap();
+        let back = load_runs(dir, "routine-1");
+        assert_eq!(back.len(), 51);
+        assert!(back.iter().any(|r| r.id == "live"));
+        assert!(log_path(dir, "routine-1", "live").exists());
+        assert!(!log_path(dir, "routine-1", "s0").exists());
+        assert!(log_path(dir, "routine-1", "s10").exists());
+    }
+
+    #[test]
+    fn a_bad_or_newer_routines_file_is_set_aside_not_overwritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::write(dir.join("routines.json"), "{ not json").unwrap();
+        assert_eq!(RoutinesFile::load(dir), RoutinesFile::default());
+        assert!(!dir.join("routines.json").exists());
+        assert_eq!(std::fs::read(dir.join("routines.json.bad")).unwrap(), b"{ not json");
+        let newer = br#"{"version":99,"routines":[],"state":{}}"#;
+        std::fs::write(dir.join("routines.json"), newer).unwrap();
+        assert_eq!(RoutinesFile::load(dir), RoutinesFile::default());
+        assert!(!dir.join("routines.json").exists());
+        assert_eq!(std::fs::read(dir.join("routines.json.bad.1")).unwrap(), newer);
     }
 
     #[test]
@@ -345,7 +454,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("nothing");
         assert_eq!(RoutinesFile::load(&dir), RoutinesFile::default());
-        assert!(load_runs(&dir, "r1").is_empty());
+        assert!(load_runs(&dir, "routine-1").is_empty());
         assert!(load_waiting(&dir).is_empty());
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("routines.json"), "{ not json").unwrap();
@@ -360,14 +469,14 @@ mod tests {
         let dir = tmp.path().join("routines");
         let mut file = RoutinesFile::default();
         file.routines.push(routine());
-        file.state.insert("r1".into(), State { since: 5, failures: 2 });
+        file.state.insert("routine-1".into(), State { since: 5, failures: 2 });
         RoutinesFile::save(&dir, &file).unwrap();
         assert_eq!(RoutinesFile::load(&dir), file);
         let text = std::fs::read_to_string(dir.join("routines.json")).unwrap();
         assert!(text.contains("\"limitMin\"") && text.contains("\"createdAt\"") && text.contains("\"kind\": \"every\""), "{text}");
         assert!(text.contains("\"days\": 31"), "{text}");
 
-        let q = Question { id: "q1".into(), routine: "r1".into(), run: "run1".into(), question: "Which?".into(), options: vec!["a".into()], at: 9 };
+        let q = Question { id: "q1".into(), routine: "routine-1".into(), run: "run1".into(), question: "Which?".into(), options: vec!["a".into()], at: 9 };
         save_waiting(&dir, std::slice::from_ref(&q)).unwrap();
         assert_eq!(load_waiting(&dir), vec![q]);
 
@@ -375,22 +484,22 @@ mod tests {
         r.outcome = Outcome::TimedOut;
         r.cost_usd = Some(0.5);
         r.trigger = Trigger::RunNow;
-        save_runs(&dir, "r1", std::slice::from_ref(&r)).unwrap();
-        let text = std::fs::read_to_string(dir.join("r1").join("runs.json")).unwrap();
+        save_runs(&dir, "routine-1", std::slice::from_ref(&r)).unwrap();
+        let text = std::fs::read_to_string(dir.join("routine-1").join("runs.json")).unwrap();
         assert!(text.contains("\"timedOut\"") && text.contains("\"costUsd\"") && text.contains("\"runNow\""), "{text}");
-        assert_eq!(load_runs(&dir, "r1"), vec![r]);
+        assert_eq!(load_runs(&dir, "routine-1"), vec![r]);
     }
 
     #[test]
     fn the_work_folder_is_the_routines_own_unless_chosen() {
         let dir = Path::new("/c/maya/routines");
         let mut r = routine();
-        assert_eq!(work_folder(dir, &r), dir.join("r1"));
+        assert_eq!(work_folder(dir, &r), dir.join("routine-1"));
         r.folder = Some("  ".into());
-        assert_eq!(work_folder(dir, &r), dir.join("r1"));
+        assert_eq!(work_folder(dir, &r), dir.join("routine-1"));
         r.folder = Some("/work/repo".into());
         assert_eq!(work_folder(dir, &r), PathBuf::from("/work/repo"));
-        assert_eq!(log_path(dir, "r1", "run9"), dir.join("r1").join("logs").join("run9.log"));
+        assert_eq!(log_path(dir, "routine-1", "run9"), dir.join("routine-1").join("logs").join("run9.log"));
         assert_eq!(super::dir(Path::new("/home/u/.claude")), PathBuf::from("/home/u/.claude/maya/routines"));
     }
 

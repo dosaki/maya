@@ -124,7 +124,7 @@ where
             let at = if times.is_empty() { last } else { format!("{} and {last}", times.join(", ")) };
             match days_words(*days) {
                 Some(d) => format!("{d} at {at}"),
-                None => format!("at {at}"),
+                None => format!("every day at {at}"),
             }
         }
         Schedule::Once { at } => format!("once, {}", crate::work::due::words_in(*at, tz)),
@@ -250,7 +250,7 @@ mod tests {
         assert_eq!(words(&Schedule::Every { minutes: 30, window: None, days: Days::WEEKENDS }), "every 30 min, weekends");
         assert_eq!(words(&Schedule::At { times: vec![540], days: Days::WEEKDAYS }), "weekdays at 09:00");
         assert_eq!(words(&Schedule::At { times: vec![1050, 540], days: Days(0b101) }), "Mon, Wed at 09:00 and 17:30");
-        assert_eq!(words(&Schedule::At { times: vec![540, 720, 1050], days: Days(127) }), "at 09:00, 12:00 and 17:30");
+        assert_eq!(words(&Schedule::At { times: vec![540, 720, 1050], days: Days(127) }), "every day at 09:00, 12:00 and 17:30");
         assert_eq!(words(&Schedule::Manual), "only when asked");
         let once = Schedule::Once { at: 1_797_606_000_000 };
         assert_eq!(words_in(&once, &Utc), "once, Friday 18 Dec at 15:00");

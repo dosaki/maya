@@ -58,7 +58,7 @@ pub fn read_only(path: &Path) -> Result<WorkFile, String> {
     Ok(file)
 }
 
-fn set_aside(path: &Path) -> Loaded {
+pub(crate) fn set_aside(path: &Path) -> Loaded {
     let name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     let mut n = 0u32;
     let kept_as = loop {
