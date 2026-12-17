@@ -42,12 +42,15 @@ interface Scope {
   away: boolean;
   routines: RoutineRow[];
   waiting: RoutineQuestion[];
+  /** Another machine's questions and logs this Maya cannot answer or read (a desktop assistant); the main refuses them. */
+  readOnly: boolean;
 }
 
 /** The machines the view lists: this machine (unless on the phone), then the others. */
 function scopes(view: RoutinesView): Scope[] {
-  const own: Scope[] = view.phone ? [] : [{ machine: "", away: false, routines: view.routines, waiting: view.waiting }];
-  return [...own, ...(view.others ?? []).map((o: MachineRoutines) => ({ machine: o.machine, away: !!o.away, routines: o.routines, waiting: o.waiting }))];
+  const own: Scope[] = view.phone ? [] : [{ machine: "", away: false, routines: view.routines, waiting: view.waiting, readOnly: false }];
+  const readOnly = view.answersOthers === false;
+  return [...own, ...(view.others ?? []).map((o: MachineRoutines) => ({ machine: o.machine, away: !!o.away, routines: o.routines, waiting: o.waiting, readOnly }))];
 }
 
 const scopeOf = (view: RoutinesView, machine: string): Scope | undefined => scopes(view).find((s) => s.machine === machine);
@@ -62,7 +65,7 @@ export function anyRunning(view: RoutinesView | null): boolean {
 
 /** The number the tab shows: the questions waiting for the user. */
 export function waitingCount(view: RoutinesView | null): number {
-  return view ? scopes(view).reduce((n, s) => n + s.waiting.length, 0) : 0;
+  return view ? scopes(view).reduce((n, s) => n + (s.readOnly ? 0 : s.waiting.length), 0) : 0;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
@@ -118,6 +121,10 @@ function questionCard(scope: Scope, q: RoutineQuestion): HTMLElement {
   card.dataset.key = rowKey(m, q.id);
   const head = el("div", "routines__qhead");
   head.append(el("strong", undefined, m ? `${name} · ${m}` : name), el("span", undefined, ` · “${q.question}”`));
+  if (scope.readOnly) {
+    card.append(head, el("p", "routines__elsewhere", `Answer this on the main Maya, on ${m}, or on the phone.`));
+    return card;
+  }
   const options = el("div", "routines__qoptions");
   const d = { q: q.id, machine: m };
   for (const o of q.options) options.append(button(o, "answer", { ...d, answer: o }, `routine-answer:${rowKey(m, q.id)}`, scope.away));
@@ -134,15 +141,17 @@ function questionCard(scope: Scope, q: RoutineQuestion): HTMLElement {
   return card;
 }
 
-function runItem(page: Page, machine: string, routine: string, run: RunRecord): HTMLElement {
+function runItem(page: Page, machine: string, routine: string, run: RunRecord, readable: boolean): HTMLElement {
   const wrap = el("div", "routines__runwrap");
   wrap.dataset.key = run.id;
   const head = el("div", "routines__run");
-  head.dataset.act = "log";
-  head.dataset.machine = machine;
-  head.dataset.routine = routine;
-  head.dataset.run = run.id;
-  head.title = "Show the log";
+  if (readable) {
+    head.dataset.act = "log";
+    head.dataset.machine = machine;
+    head.dataset.routine = routine;
+    head.dataset.run = run.id;
+    head.title = "Show the log";
+  }
   const parts = [`${MARK[run.outcome]} ${OUTCOME_WORD[run.outcome]}`, `${when(run.started, page.now)}${run.late ? " (late)" : ""}`];
   if (run.costUsd != null) parts.push(`$${run.costUsd.toFixed(2)}`);
   head.append(el("span", "routines__runhead", parts.join(" · ")));
@@ -195,7 +204,7 @@ function rowItem(page: Page, scope: Scope, row: RoutineRow): HTMLElement {
   if (open) {
     const hist = el("div", "routines__history");
     if (open.runs.length === 0) hist.append(el("p", "routines__none", "No runs yet."));
-    for (const run of open.runs) hist.append(runItem(page, m, r.id, run));
+    for (const run of open.runs) hist.append(runItem(page, m, r.id, run, !scope.away && !scope.readOnly));
     item.append(hist);
   }
   return item;
@@ -221,6 +230,7 @@ function paint(root: HTMLElement, page: Page): void {
     for (const sc of all) for (const q of sc.waiting) s.append(questionCard(sc, q));
     fresh.append(s);
   }
+  if (page.view.phone && all.every((sc) => sc.routines.length === 0 && !sc.away)) fresh.append(el("p", "routines__empty", "No routines on any machine yet."));
   for (const sc of all) {
     if (!sc.machine) {
       const here = section("This machine", "routines__here");

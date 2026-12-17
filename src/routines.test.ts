@@ -242,4 +242,48 @@ describe("renderRoutines", () => {
     expect(root.querySelector("[data-act=new]")).toBeNull();
     expect(root.textContent).toContain("Laptop one");
   });
+
+  it("a_desktop_assistant_sees_other_machines_questions_without_answer_controls", async () => {
+    const v: RoutinesView = { ...withOthers([laptop({ waiting: [question("q7", { routine: "routine-1" })] })], [row(routine("routine-1"))], [question("q1", { routine: "routine-1" })]), answersOthers: false };
+    renderRoutines(root, v, NOW, deps());
+    const card = [...root.querySelectorAll<HTMLElement>(".routines__question")].find((c) => c.textContent?.includes("laptop"))!;
+    expect(card.textContent).toContain("Deploy now?");
+    expect(card.querySelectorAll("button").length).toBe(0);
+    expect(card.querySelector("input")).toBeNull();
+    expect(card.textContent).toContain("Answer this on the main Maya, on laptop, or on the phone.");
+    expect(waitingCount(v)).toBe(1);
+    const own = [...root.querySelectorAll<HTMLElement>(".routines__question")].find((c) => !c.textContent?.includes("laptop"))!;
+    expect([...own.querySelectorAll("button")].map((b) => b.textContent)).toEqual(expect.arrayContaining(["Yes", "No", "Send", "Dismiss"]));
+    expect(own.textContent).not.toContain("Answer this on the main Maya");
+    expect(waitingCount({ ...v, answersOthers: true })).toBe(2);
+  });
+
+  it("a_log_header_is_not_clickable_on_other_machines_a_desktop_assistant_cannot_read_or_away_ones", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => (cmd === "routine_on" && (args?.op as { op: string }).op === "history" ? [record("a", { routine: "routine-1" })] : undefined));
+    renderRoutines(root, withOthers([laptop()]), NOW, deps());
+    [...sectionOf("laptop").querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "History")!.click();
+    await flush();
+    expect(sectionOf("laptop").querySelectorAll("[data-act=log]").length).toBe(1);
+    renderRoutines(root, { ...withOthers([laptop()]), answersOthers: false }, NOW, deps());
+    expect(sectionOf("laptop").querySelectorAll("[data-act=log]").length).toBe(0);
+    expect(sectionOf("laptop").textContent).toContain("All clear");
+    expect(sectionOf("This machine").querySelector("[data-act=log]")).toBeNull();
+  });
+
+  it("an_away_machines_log_header_is_not_clickable", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => (cmd === "routine_on" && (args?.op as { op: string }).op === "history" ? [record("a", { routine: "routine-1" })] : undefined));
+    renderRoutines(root, withOthers([laptop()]), NOW, deps());
+    [...sectionOf("laptop").querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "History")!.click();
+    await flush();
+    renderRoutines(root, withOthers([laptop({ away: true })]), NOW, deps());
+    expect(sectionOf("laptop").querySelector(".routines__history")).not.toBeNull();
+    expect(sectionOf("laptop").querySelector("[data-act=log]")).toBeNull();
+  });
+
+  it("the_phone_says_so_when_no_machine_has_routines", () => {
+    renderRoutines(root, { ...withOthers([], []), phone: true }, NOW, deps());
+    expect(root.textContent).toContain("No routines on any machine yet.");
+    renderRoutines(root, { ...withOthers([laptop()], []), phone: true }, NOW, deps());
+    expect(root.textContent).not.toContain("No routines on any machine yet.");
+  });
 });

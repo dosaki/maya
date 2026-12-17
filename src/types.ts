@@ -654,6 +654,8 @@ export interface RoutinesView {
   others?: MachineRoutines[];
   /** Set by the phone's backend: no section of its own, no New routine. */
   phone?: boolean;
+  /** False on an assistant: other machines' questions and logs cannot be answered or read here. Absent means true. */
+  answersOthers?: boolean;
 }
 
 /** A banner a routine raised, carried in its machine's copy so every Maya and the phone can show it. */
@@ -662,7 +664,7 @@ export interface RoutineAlert {
   at: number;
   title: string;
   body: string;
-  speak?: boolean;
+  speak?: string;
 }
 
 /** One other machine's routines, as the main merged them. */
