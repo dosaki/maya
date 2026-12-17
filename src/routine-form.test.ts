@@ -14,7 +14,7 @@ const agents: AgentInfo[] = [
 ];
 const invoke = vi.fn();
 const onDone = vi.fn();
-const open = (r: Routine | null = null) => openRoutineForm(document.body, r, { invoke, agents, custom: [{ id: "c1", command: "claude-max", kind: "claude-code" }], onDone });
+const open = (r: Routine | null = null, machine = "") => openRoutineForm(document.body, r, { invoke, agents, custom: [{ id: "c1", command: "claude-max", kind: "claude-code" }], machine, onDone });
 const set = (s: string, v: string) => {
   const e = q<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(s);
   e.value = v;
@@ -31,6 +31,15 @@ describe("routine form", () => {
     invoke.mockResolvedValue({});
     onDone.mockReset();
     resetPendingForTests();
+  });
+
+  it("the form says which machine runs the routine", () => {
+    open(null, "Mac");
+    expect(document.querySelector(".routineform__machine")?.textContent).toBe("Runs on Mac");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    document.body.innerHTML = "";
+    open();
+    expect(document.querySelector(".routineform__machine")?.textContent).toBe("Runs on this machine");
   });
 
   it("a new routine saves every field", async () => {

@@ -1095,6 +1095,7 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 .routines__header { display: flex; align-items: center; justify-content: space-between; }
 .routines__title-main, .routines__heading { margin: 0; font-size: 14px; font-weight: 600; }
 .routines__section { display: flex; flex-direction: column; gap: 8px; }
+.routines__away { opacity: 0.55; }
 .routines__btn { padding: 4px 10px; font: inherit; font-size: 12px; color: var(--text); background: transparent; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; }
 .routines__btn:hover:not(:disabled) { background: var(--hover, rgba(127, 127, 127, 0.15)); }
 .routines__question, .routines__row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; }

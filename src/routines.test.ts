@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { renderRoutines, type RoutinesDeps } from "./routines";
-import type { Routine, RoutineQuestion, RoutineRow, RoutinesView, RunRecord } from "./types";
+import { renderRoutines, waitingCount, type RoutinesDeps } from "./routines";
+import type { MachineRoutines, Routine, RoutineQuestion, RoutineRow, RoutinesView, RunRecord } from "./types";
 
 const NOW = new Date(2026, 11, 17, 12, 0, 0).getTime();
 const MIN = 60_000;
@@ -72,7 +72,7 @@ describe("renderRoutines", () => {
     expect(first.textContent).toContain("Routine r1");
     expect(first.textContent).toContain("Deploy now?");
     expect([...first.querySelectorAll("button")].map((b) => b.textContent)).toEqual(expect.arrayContaining(["Yes", "No", "Send", "Dismiss"]));
-    expect(first.querySelector("button")!.getAttribute("data-pending")).toBe("routine-answer:q1");
+    expect(first.querySelector("button")!.getAttribute("data-pending")).toBe("routine-answer:/q1");
   });
 
   it("answering sends routine_answer with the option, or the typed reply, and Dismiss drops the question", async () => {
@@ -126,9 +126,9 @@ describe("renderRoutines", () => {
 
   it("Run now, Pause and Stop send their commands with per-row pending names", async () => {
     renderRoutines(root, view([row(routine("r1")), row(routine("r2"), { running: { run: "x", started: NOW } })]), NOW, deps());
-    expect(btn("Run now").getAttribute("data-pending")).toBe("routine-run:r1");
-    expect(btn("Pause").getAttribute("data-pending")).toBe("routine-pause:r1");
-    expect(btn("Stop").getAttribute("data-pending")).toBe("routine-stop:r2");
+    expect(btn("Run now").getAttribute("data-pending")).toBe("routine-run:/r1");
+    expect(btn("Pause").getAttribute("data-pending")).toBe("routine-pause:/r1");
+    expect(btn("Stop").getAttribute("data-pending")).toBe("routine-stop:/r2");
     btn("Run now").click();
     btn("Pause").click();
     btn("Stop").click();
@@ -179,5 +179,67 @@ describe("renderRoutines", () => {
     expect(root.querySelector(".routines__row")).toBe(before);
     expect(root.querySelector(".routines__question")).toBe(q);
     expect(root.querySelectorAll(".routines__row").length).toBe(1);
+  });
+
+  const laptop = (over: Partial<MachineRoutines> = {}): MachineRoutines => ({ machine: "laptop", routines: [row(routine("routine-1", { name: "Laptop one" }))], waiting: [], scheduler: true, ...over });
+  const withOthers = (others: MachineRoutines[], rows = [row(routine("routine-1", { name: "Mac one" }))], waiting: RoutineQuestion[] = []): RoutinesView => ({ ...view(rows, waiting), machine: "Mac", others });
+  const sectionOf = (name: string) => [...root.querySelectorAll<HTMLElement>(".routines__section")].find((s) => s.querySelector(".routines__heading")?.textContent?.startsWith(name))!;
+
+  it("same_ids_on_two_machines_stay_apart", async () => {
+    invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => (cmd === "routine_on" && (args?.op as { op: string }).op === "history" ? [record("a", { routine: "routine-1" })] : undefined));
+    renderRoutines(root, withOthers([laptop()]), NOW, deps());
+    const lap = sectionOf("laptop");
+    const runLaptop = [...lap.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Run now")!;
+    expect(runLaptop.getAttribute("data-pending")).toBe("routine-run:laptop/routine-1");
+    runLaptop.click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_on", { machine: "laptop", op: { op: "runNow", id: "routine-1" } });
+    expect(invoke).not.toHaveBeenCalledWith("routine_run_now", expect.anything());
+    [...sectionOf("laptop").querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "History")!.click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_on", { machine: "laptop", op: { op: "history", id: "routine-1" } });
+    expect(sectionOf("laptop").querySelector(".routines__history")).not.toBeNull();
+    expect(sectionOf("This machine").querySelector(".routines__history")).toBeNull();
+    [...sectionOf("This machine").querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Run now")!.click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_run_now", { id: "routine-1" });
+  });
+
+  it("an_away_machine_is_greyed_and_its_buttons_disabled", async () => {
+    renderRoutines(root, withOthers([laptop({ away: true, waiting: [question("q9", { routine: "routine-1" })] })]), NOW, deps());
+    const lap = sectionOf("laptop");
+    expect(lap.classList.contains("routines__away")).toBe(true);
+    expect(lap.textContent).toContain("laptop is away");
+    const buttons = [...lap.querySelectorAll<HTMLButtonElement>("button")];
+    expect(buttons.length).toBeGreaterThan(0);
+    expect(buttons.every((b) => b.disabled)).toBe(true);
+    buttons.forEach((b) => b.click());
+    await flush();
+    expect(invoke).not.toHaveBeenCalled();
+    expect([...root.querySelectorAll<HTMLButtonElement>(".routines__waiting button")].every((b) => b.disabled)).toBe(true);
+  });
+
+  it("other_machines_offer_no_edit_and_their_questions_answer_through_routine_on", async () => {
+    const v = withOthers([laptop({ waiting: [question("q7", { routine: "routine-1" })] })], [row(routine("routine-1"))], [question("q1", { routine: "routine-1" })]);
+    renderRoutines(root, v, NOW, deps());
+    expect(sectionOf("laptop").querySelector("[data-act=edit]")).toBeNull();
+    expect(sectionOf("This machine").querySelector("[data-act=edit]")).not.toBeNull();
+    expect(root.querySelector(".routines__waiting .routines__heading")!.textContent).toBe("Waiting for you (2)");
+    expect(waitingCount(v)).toBe(2);
+    const card = [...root.querySelectorAll(".routines__question")].find((c) => c.textContent?.includes("laptop"))!;
+    expect(card.textContent).toContain("Laptop one · laptop");
+    [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Yes")!.click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_on", { machine: "laptop", op: { op: "answer", id: "q7", answer: "Yes" } });
+    [...card.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === "Dismiss")!.click();
+    await flush();
+    expect(invoke).toHaveBeenCalledWith("routine_on", { machine: "laptop", op: { op: "dismiss", id: "q7" } });
+  });
+
+  it("a_phone_view_has_no_section_of_its_own_and_no_new_routine", () => {
+    renderRoutines(root, { ...withOthers([laptop()], []), phone: true }, NOW, deps());
+    expect(root.textContent).not.toContain("This machine");
+    expect(root.querySelector("[data-act=new]")).toBeNull();
+    expect(root.textContent).toContain("Laptop one");
   });
 });

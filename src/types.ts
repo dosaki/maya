@@ -648,4 +648,39 @@ export interface RoutinesView {
   waiting: RoutineQuestion[];
   /** This Maya runs the routines; false when another Maya on this machine does. */
   scheduler: boolean;
+  /** This Maya's name; "" or absent when there is none. */
+  machine?: string;
+  /** The other machines' routines, from the main. */
+  others?: MachineRoutines[];
+  /** Set by the phone's backend: no section of its own, no New routine. */
+  phone?: boolean;
 }
+
+/** A banner a routine raised, carried in its machine's copy so every Maya and the phone can show it. */
+export interface RoutineAlert {
+  id: string;
+  at: number;
+  title: string;
+  body: string;
+  speak?: boolean;
+}
+
+/** One other machine's routines, as the main merged them. */
+export interface MachineRoutines {
+  machine: string;
+  away?: boolean;
+  routines: RoutineRow[];
+  waiting: RoutineQuestion[];
+  scheduler: boolean;
+  alerts?: RoutineAlert[];
+}
+
+/** A request on a routine of another machine (`routine_on`). */
+export type RoutineOp =
+  | { op: "runNow"; id: string }
+  | { op: "setEnabled"; id: string; enabled: boolean }
+  | { op: "stop"; id: string }
+  | { op: "answer"; id: string; answer: string }
+  | { op: "dismiss"; id: string }
+  | { op: "history"; id: string }
+  | { op: "log"; id: string; run: string };

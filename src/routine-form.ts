@@ -15,6 +15,8 @@ export interface RoutineFormDeps {
   /** The built-in agents this machine can start, from `list_agents`. */
   agents: AgentInfo[];
   custom: CustomAgent[];
+  /** The machine the routine runs on: this machine's name, "" when it has none. */
+  machine: string;
   /** Called after a save or delete, once the form is closed. */
   onDone?(): void;
 }
@@ -291,6 +293,7 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
   body.append(
     field("Name", name),
     field("Instructions", instructions),
+    el("p", "newsession__hint routineform__machine", deps.machine ? `Runs on ${deps.machine}` : "Runs on this machine"),
     field("Agent", agentSelect),
     agentNote,
     field("Model", modelSelect),
