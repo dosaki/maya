@@ -275,6 +275,7 @@ impl ClientNotify for TauriClientNotify {
         log::line("network", format!("disconnected: {error}"));
         if !self.stop.load(Ordering::SeqCst) {
             crate::work_app::link_lost(&self.app);
+            crate::routines_app::link_lost(&self.app);
         }
         // `reconnect` tries again after every failure but these two, and
         // the key store failing before it starts is final too.
@@ -326,6 +327,14 @@ impl ClientNotify for TauriClientNotify {
     fn work(&self, snap: maya_core::work::WorkSnapshot) {
         if !self.stop.load(Ordering::SeqCst) {
             crate::work_app::from_main(&self.app, snap);
+        }
+    }
+
+    /// Every other machine's routines, from the main. Takes `routines_net`
+    /// briefly and tells the page; their new banners show here, unspoken.
+    fn routines(&self, snap: maya_core::routine::view::RoutinesSnapshot) {
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::routines_app::from_main(&self.app, snap);
         }
     }
 
@@ -492,6 +501,11 @@ impl Executor for TauriExecutor {
     }
     fn live_terms(&self) -> Option<Arc<dyn LiveTerms>> {
         Some(self.terms.clone())
+    }
+
+    /// The copy `emit` last built, so it holds still between board turns.
+    fn routines(&self) -> Option<maya_core::routine::view::MachineRoutines> {
+        Some(crate::routines_app::own_copy(&self.app))
     }
 }
 
