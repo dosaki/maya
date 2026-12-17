@@ -6,7 +6,8 @@ import { boardCards, countable, renderBoard, swapBoard, wireCards } from "./boar
 import { makeClickGuard, paintUnder } from "./clickguard";
 import { onSessionWindowClosed, openModal, openTermViewer, refreshModal, sessionWindowOpen, setProgress } from "./modal";
 import { bannerCard, endedText, localNativeCard, openStarted, setNativeOpener } from "./nativeopen";
-import { closeNewSession, openNewSession } from "./newsession";
+import { CLAUDE_AGENT, closeNewSession, openNewSession, type AgentInfo } from "./newsession";
+import { openRoutineForm } from "./routine-form";
 import { closeResume, openResume, openResumeAt } from "./resume";
 import { sessionTicks, nextEnableDelay, tickOnCard } from "./options";
 import { pending, pendingName } from "./pending";
@@ -23,7 +24,7 @@ import type { OpenTarget } from "./mywork-model";
 import { initSettings } from "./settings";
 import { showToast } from "./toast";
 import { areas, guardStart, makeWorkItemsView, startWorkItem, workItemActionFor } from "./workitems";
-import { prRef, remoteTerminalToast, type Card, type CustomAgent, type DeploymentState, type GitProvider, type Pick, type ReviewState, type RoutinesView, type WorkItemsState, type WorkView } from "./types";
+import { prRef, remoteTerminalToast, type Card, type CustomAgent, type DeploymentState, type GitProvider, type Pick, type ReviewState, type Routine, type RoutinesView, type WorkItemsState, type WorkView } from "./types";
 import { initMute } from "./mute";
 import { initVoice } from "./voice";
 import { initChat } from "./chat";
@@ -58,10 +59,29 @@ let routineAgents: CustomAgent[] = [];
 const routinesDeps: RoutinesDeps = {
   invoke: (cmd, args) => invoke(cmd, args),
   toast: (text) => showToast(text),
-  // The routine form is Task 6's; until it lands, Edit and New say so.
-  openForm: () => showToast("The routine form is not here yet."),
+  openForm: (routine) => void openRoutineFormFor(routine),
   customAgents: () => routineAgents,
 };
+
+/** Opens the routine form with this machine's agents; a routine saved or deleted there refreshes the tab. */
+async function openRoutineFormFor(routine: Routine | null): Promise<void> {
+  let agents: AgentInfo[] = [CLAUDE_AGENT];
+  let custom = routineAgents;
+  try {
+    const r = await invoke<{ agents: AgentInfo[]; custom?: CustomAgent[] }>("list_agents", { machine: "" });
+    if (r.agents.length > 0) agents = r.agents;
+    custom = r.custom ?? [];
+    routineAgents = custom;
+  } catch {
+    // The form still opens, with Claude Code and the agents already known.
+  }
+  openRoutineForm(document.body, routine, {
+    invoke: (cmd, args) => invoke(cmd, args),
+    agents,
+    custom,
+    onDone: () => void invoke<RoutinesView>("routines_view").then(setRoutines).catch(() => {}),
+  });
+}
 
 function drawRoutines(): void {
   const host = document.getElementById("routines");
