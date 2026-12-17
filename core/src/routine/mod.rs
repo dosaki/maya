@@ -3,6 +3,7 @@
 //! and the questions its runs are waiting on. The files live under
 //! `~/.claude/maya/routines/`; the schedule maths is in `schedule`.
 
+pub mod run;
 pub mod schedule;
 
 use crate::config::write_private_atomic;
