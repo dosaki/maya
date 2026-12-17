@@ -159,4 +159,30 @@ describe("routine form", () => {
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     expect(document.querySelector(".routineform")).toBeNull();
   });
+
+  it("a click beside the form closes it only when nothing was changed", () => {
+    const backdrop = () => q<HTMLElement>(".routineform .modal__backdrop").click();
+    open();
+    backdrop();
+    expect(document.querySelector(".routineform")).toBeNull();
+
+    open();
+    set("textarea[name=instructions]", "Check my mail");
+    backdrop();
+    expect(document.querySelector(".routineform")).not.toBeNull();
+    q<HTMLButtonElement>("button[data-action=cancel]").click();
+    expect(document.querySelector(".routineform")).toBeNull();
+
+    // A day picked, or a time added, is a change too.
+    open();
+    q<HTMLButtonElement>("button[data-day='2']").click();
+    backdrop();
+    expect(document.querySelector(".routineform")).not.toBeNull();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    expect(document.querySelector(".routineform")).toBeNull();
+    open();
+    q<HTMLButtonElement>("button[data-action=add-time]").click();
+    backdrop();
+    expect(document.querySelector(".routineform")).not.toBeNull();
+  });
 });

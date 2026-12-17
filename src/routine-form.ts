@@ -422,7 +422,20 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
     }
   });
 
-  backdrop.addEventListener("click", dismiss);
+  /** What the fields hold, to tell whether anything was changed. */
+  const snapshot = () =>
+    JSON.stringify([
+      ...[...body.querySelectorAll<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>("input, select, textarea")].map((f) =>
+        f instanceof HTMLInputElement && f.type === "checkbox" ? f.checked : f instanceof HTMLSelectElement ? (f.options[f.selectedIndex]?.value ?? "") : f.value,
+      ),
+      ...dayButtons.map((b) => b.getAttribute("aria-pressed")),
+    ]);
+  const unchanged = snapshot();
+  // A stray click beside the form must not throw away what was typed;
+  // Escape, Cancel and × still close it.
+  backdrop.addEventListener("click", () => {
+    if (snapshot() === unchanged) dismiss();
+  });
   close.addEventListener("click", dismiss);
   cancel.addEventListener("click", dismiss);
   save.addEventListener("click", () => void submit());
