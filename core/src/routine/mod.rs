@@ -196,11 +196,11 @@ pub fn chosen_folder(routine: &Routine) -> Option<&str> {
 }
 
 /// Where a routine's runs work: the folder the user chose, or the
-/// routine's own when they chose none.
+/// routine's own (`<id>/work/`, beside its runs and logs) when they chose none.
 pub fn work_folder(dir: &Path, routine: &Routine) -> PathBuf {
     match chosen_folder(routine) {
         Some(folder) => crate::config::expand_home(folder),
-        None => dir.join(&routine.id),
+        None => dir.join(&routine.id).join("work"),
     }
 }
 
@@ -520,9 +520,10 @@ mod tests {
     fn the_work_folder_is_the_routines_own_unless_chosen() {
         let dir = Path::new("/c/maya/routines");
         let mut r = routine();
-        assert_eq!(work_folder(dir, &r), dir.join("routine-1"));
+        // Its own work folder sits beside its runs and logs, out of the agent's way.
+        assert_eq!(work_folder(dir, &r), dir.join("routine-1").join("work"));
         r.folder = Some("  ".into());
-        assert_eq!(work_folder(dir, &r), dir.join("routine-1"));
+        assert_eq!(work_folder(dir, &r), dir.join("routine-1").join("work"));
         r.folder = Some("/work/repo".into());
         assert_eq!(work_folder(dir, &r), PathBuf::from("/work/repo"));
         r.folder = Some(" ~/dev/repo ".into());

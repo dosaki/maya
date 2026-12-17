@@ -1159,7 +1159,7 @@ mod tests {
         assert_eq!(env["MAYA_ROUTINE_NAME"], "Gmail check");
         assert_eq!(env["MAYA_AGENT"], "codex");
         assert_eq!(spec.mcp.as_ref().map(|m| (m.command.clone(), m.env.clone())), Some(("/h/.claude/maya/maya-hook".into(), spec.env.clone())));
-        assert_eq!(spec.cwd, s.dir.join(&r.id));
+        assert_eq!(spec.cwd, s.dir.join(&r.id).join("work"));
         assert!(spec.own_cwd, "Maya makes the routine's own folder");
         let chosen = Start { routine: Routine { folder: Some("~/dev/repo".into()), ..start.routine.clone() }, record: start.record.clone(), stop: start.stop.clone(), program: start.program.clone(), prompt: start.prompt.clone() };
         let spec = spec_for(&s.dir, None, &chosen);
