@@ -1,3 +1,15 @@
+# 0.74.0
+
+## New
+
+- A My Work item can now have a due time. Set or change it in the item's edit form, or ask Maya: "remind me Thursday at 3 to call the bank". She repeats the time back in words, and refuses a time that is past or that she cannot read.
+- When an item comes due, every Maya shows a banner and the phone posts a notification, also while it is away from your main Maya (it uses its last list). Only your main Maya, or one that is not joined to others, speaks it, once.
+- Reminders fire even when "notify on awaiting" is off. Mute and Focus still apply: no sound when muted, no speech in Focus.
+- A reminder does not repeat. Restarting Maya does not fire it again (the phone may post an overdue one once more after its app restarts).
+- Items that are due move to the top of My Work, marked due, with Done and Snooze. Snooze offers 15 min, 1 h or tomorrow at 09:00.
+- Agents' `add_action_item` and `update_action_item` tools take a due time.
+- Maya's brain now knows the current local time on every turn, so "in an hour" and "tomorrow" come out right.
+
 # 0.73.0
 
 ## New
