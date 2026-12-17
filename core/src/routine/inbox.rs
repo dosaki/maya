@@ -48,6 +48,12 @@ pub fn write(dir: &Path, note: &Note) -> Result<(), String> {
 /// Reads and removes every note in the folder, oldest first. A file that is
 /// not a note goes to `rejected/`.
 pub fn claim(dir: &Path) -> Vec<Note> {
+    claim_at_most(dir, usize::MAX)
+}
+
+/// As `claim`, but takes at most `max` files, the oldest; the rest wait for
+/// the next claim.
+pub fn claim_at_most(dir: &Path, max: usize) -> Vec<Note> {
     let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
     let mut found: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
@@ -58,6 +64,7 @@ pub fn claim(dir: &Path) -> Vec<Note> {
         })
         .collect();
     found.sort();
+    found.truncate(max);
     let mut notes = Vec::new();
     for (_, json) in found {
         let Some(stem) = json.file_stem().and_then(|s| s.to_str()).map(String::from) else { continue };
@@ -112,6 +119,20 @@ mod tests {
         assert!(claim(&d).is_empty(), "taken once");
         assert!(d.join("rejected/junk.json").exists());
         assert!(!d.join("a.json").exists() && !d.join("a.claimed").exists());
+    }
+
+    #[test]
+    fn claim_at_most_takes_the_oldest_and_leaves_the_rest() {
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        for i in 0..4 {
+            write(&d, &note(&format!("n{i}"), NoteKind::TellMaya { text: format!("{i}"), urgent: false })).unwrap();
+            let past = SystemTime::now() - std::time::Duration::from_secs(100 - i);
+            std::fs::File::options().write(true).open(d.join(format!("n{i}.json"))).unwrap().set_modified(past).unwrap();
+        }
+        let ids = |v: Vec<Note>| v.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        assert_eq!(ids(claim_at_most(&d, 3)), ["n0", "n1", "n2"]);
+        assert_eq!(ids(claim_at_most(&d, 3)), ["n3"]);
     }
 
     #[test]

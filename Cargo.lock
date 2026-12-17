@@ -2713,6 +2713,7 @@ version = "0.74.0"
 dependencies = [
  "base64 0.23.1",
  "block2",
+ "chrono",
  "dirs 6.0.0",
  "libc",
  "maya-core",
