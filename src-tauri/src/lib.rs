@@ -2491,6 +2491,9 @@ fn apply_config_change(app: &AppHandle, before: &Config, config: &Config) {
     // The page's role, and where its To do list comes from.
     if before.network.role != config.network.role {
         work_app::refresh(app);
+        // The other machines' routines came with the old role: a new main
+        // reads them from its assistants, a new assistant from its main.
+        routines_app::link_lost(app);
     }
     for change in net::network_change(before, config) {
         match change {

@@ -88,6 +88,29 @@ pub(crate) struct RoutinesNet {
     /// The page's view `emit` last built, with no `others`: shown again when
     /// only the other machines changed, with no file read.
     view: Option<RoutinesView>,
+    /// The number `next_copy` gave the copy kept in `own`.
+    built: u64,
+}
+
+impl RoutinesNet {
+    /// Keeps `own` (and `view`, when given) built as copy number `n`, unless
+    /// a later copy is kept already: a slow `emit` must not put back an
+    /// older one.
+    fn keep(&mut self, n: u64, own: MachineRoutines, view: Option<RoutinesView>) {
+        if n < self.built {
+            return;
+        }
+        self.built = n;
+        self.own = Some(own);
+        if view.is_some() {
+            self.view = view;
+        }
+    }
+
+    /// Forgets the other machines' routines; whether there were any.
+    fn forget_others(&mut self) -> bool {
+        !std::mem::take(&mut self.others).is_empty()
+    }
 }
 
 /// A run `begin` let start: what its thread needs.
@@ -126,6 +149,8 @@ pub struct RoutineService {
     /// When this Maya started and the alerts made since: an alert's id.
     born: u64,
     made: u64,
+    /// The copies built for the others so far (`next_copy`).
+    copies: u64,
 }
 
 /// The title of a routine's third failure's banner.
@@ -204,7 +229,7 @@ impl RoutineService {
             Err(_) => (RoutinesFile::default(), Some(format!("Maya couldn't read your routines file; fix or move {} and restart.", dir.join("routines.json").display()))),
         };
         let waiting = routine::load_waiting(&dir);
-        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None, alerts: VecDeque::new(), born: now_ms(), made: 0 }
+        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None, alerts: VecDeque::new(), born: now_ms(), made: 0, copies: 0 }
     }
 
     /// Whether this Maya runs the routines, taking `scheduler.lock` when no
@@ -607,6 +632,13 @@ impl RoutineService {
         RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some(), machine: String::new(), others: vec![] }
     }
 
+    /// The number of the next copy built, taken under the lock that reads
+    /// what it is built from, so a later number means a later copy.
+    pub fn next_copy(&mut self) -> u64 {
+        self.copies += 1;
+        self.copies
+    }
+
     /// This machine's copy for the others, named `name`: the view's rows,
     /// waiting and scheduler, and the alerts younger than `ALERT_FRESH_MS`.
     pub fn machine_routines(&self, now: u64, hook: bool, name: &str) -> MachineRoutines {
@@ -721,18 +753,18 @@ fn emit(app: &AppHandle) -> RoutinesView {
     let hook = hook_installed(app);
     let name = crate::work_app::this_name(&state);
     let now = now_ms();
-    let (mut view, own) = {
-        let s = state.routines.lock().unwrap();
+    let (number, mut view, own) = {
+        let mut s = state.routines.lock().unwrap();
         let view = s.view(now, hook);
         let own = s.copy_of(&view, now, &name);
-        (view, own)
+        (s.next_copy(), view, own)
     };
     view.machine = name;
-    view.others = {
+    // The latest view kept, which is this one unless a later emit got there first.
+    let view = {
         let mut n = state.routines_net.lock().unwrap();
-        n.own = Some(own);
-        n.view = Some(view.clone());
-        n.others.clone()
+        n.keep(number, own, Some(view.clone()));
+        RoutinesView { others: n.others.clone(), ..n.view.clone().unwrap_or(view) }
     };
     let _ = app.emit("routines", &view);
     if role(app) == NetworkRole::Assistant {
@@ -780,9 +812,13 @@ pub(crate) fn own_copy(app: &AppHandle) -> MachineRoutines {
     }
     let hook = hook_installed(app);
     let name = crate::work_app::this_name(&state);
-    let own = state.routines.lock().unwrap().machine_routines(now_ms(), hook, &name);
-    let kept = state.routines_net.lock().unwrap().own.get_or_insert(own).clone();
-    kept
+    let (number, own) = {
+        let mut s = state.routines.lock().unwrap();
+        (s.next_copy(), s.machine_routines(now_ms(), hook, &name))
+    };
+    let mut n = state.routines_net.lock().unwrap();
+    n.keep(number, own, None);
+    n.own.clone().unwrap_or_default()
 }
 
 /// On a main, after the assistants' boards or routines changed (a link that
@@ -829,14 +865,11 @@ pub(crate) fn from_main(app: &AppHandle, snap: RoutinesSnapshot) {
     alerts(app, fresh);
 }
 
-/// The link to the main is down: with no fresh view of the other machines,
-/// only this one's routines show.
+/// The link to the main is down, or this Maya's role changed: with no fresh
+/// view of the other machines, only this one's routines show.
 pub(crate) fn link_lost(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let cleared = {
-        let mut n = state.routines_net.lock().unwrap();
-        !std::mem::take(&mut n.others).is_empty()
-    };
+    let cleared = state.routines_net.lock().unwrap().forget_others();
     if cleared {
         emit_others(app);
     }
@@ -1801,6 +1834,33 @@ mod tests {
         assert_eq!(copy.alerts.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["t24"]);
         let view = s.view(now, true);
         assert_eq!((copy.routines, copy.waiting, copy.scheduler), (view.routines, view.waiting, view.scheduler));
+    }
+
+    fn copy(machine: &str) -> MachineRoutines {
+        MachineRoutines { machine: machine.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn leaving_the_network_forgets_the_other_machines() {
+        let mut n = RoutinesNet::default();
+        assert!(!n.forget_others(), "nothing to forget");
+        n.others = vec![copy("laptop")];
+        assert!(n.forget_others());
+        assert!(n.others.is_empty());
+    }
+
+    #[test]
+    fn an_older_copy_never_replaces_a_newer_one() {
+        let (_t, mut s) = service();
+        let mut n = RoutinesNet::default();
+        let (first, second) = (s.next_copy(), s.next_copy());
+        assert!(second > first);
+        let view = |m: &str| RoutinesView { machine: m.into(), ..s.view(t0(), true) };
+        n.keep(second, copy("new"), Some(view("new")));
+        n.keep(first, copy("old"), Some(view("old")));
+        assert_eq!((n.own.as_ref().map(|o| o.machine.as_str()), n.view.as_ref().map(|v| v.machine.as_str())), (Some("new"), Some("new")));
+        n.keep(second + 1, copy("newer"), None);
+        assert_eq!((n.own.as_ref().map(|o| o.machine.as_str()), n.view.as_ref().map(|v| v.machine.as_str())), (Some("newer"), Some("new")), "no view: the last one stays");
     }
 
     fn board(machine: &str, connected: bool, routines: Option<maya_core::routine::view::MachineRoutines>) -> maya_core::net::merge::RemoteBoard {
