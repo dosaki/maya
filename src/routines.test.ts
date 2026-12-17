@@ -252,6 +252,7 @@ describe("renderRoutines", () => {
     expect(card.querySelector("input")).toBeNull();
     expect(card.textContent).toContain("Answer this on the main Maya, on laptop, or on the phone.");
     expect(waitingCount(v)).toBe(1);
+    expect(root.querySelector(".routines__waiting .routines__heading")!.textContent).toBe("Waiting for you (1)");
     const own = [...root.querySelectorAll<HTMLElement>(".routines__question")].find((c) => !c.textContent?.includes("laptop"))!;
     expect([...own.querySelectorAll("button")].map((b) => b.textContent)).toEqual(expect.arrayContaining(["Yes", "No", "Send", "Dismiss"]));
     expect(own.textContent).not.toContain("Answer this on the main Maya");

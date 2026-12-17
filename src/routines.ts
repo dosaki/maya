@@ -224,8 +224,8 @@ function paint(root: HTMLElement, page: Page): void {
   fresh.append(head);
   const all = scopes(page.view);
   if (!page.view.phone && !page.view.scheduler) fresh.append(el("p", "routines__elsewhere", "Another Maya on this machine runs these routines."));
-  const waiting = all.reduce((n, s) => n + s.waiting.length, 0);
-  if (waiting > 0) {
+  const waiting = waitingCount(page.view);
+  if (all.some((s) => s.waiting.length > 0)) {
     const s = section(`Waiting for you (${waiting})`, "routines__waiting");
     for (const sc of all) for (const q of sc.waiting) s.append(questionCard(sc, q));
     fresh.append(s);
