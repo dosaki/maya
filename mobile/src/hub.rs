@@ -20,6 +20,7 @@ use maya_core::reviews::ReviewPr;
 use maya_core::store::now_ms;
 use maya_core::transcript::{Turn, TurnKind};
 use maya_core::config::GitProvider;
+use maya_core::work::reminder::{self, Fired};
 use maya_core::work::action::{self, unseen_agent_items, ActionItem, CloseHow, CreatedBy, Op, OpKind, LAST_LIST, ON_THE_MAIN, WORK_TOO_OLD};
 use maya_core::work::WorkSnapshot;
 use serde::Serialize;
@@ -199,6 +200,10 @@ pub struct Hub {
     pub mirror: Mutex<MirrorView>,
     /// The joined main's My Work, taken alone.
     work: Mutex<WorkHeld>,
+    /// The due times already reminded of, in memory only; taken alone.
+    fired: Mutex<Fired>,
+    /// The reminder ticker runs.
+    ticker: AtomicBool,
     /// The joined main's Chat. The page's `chat` and `chat-reset` events are
     /// sent while it is held, so they reach the page in the order it changed.
     pub chat: Mutex<ChatView>,
@@ -252,7 +257,7 @@ impl Hub {
     pub fn new(maya_dir: PathBuf, settings: Settings, alerts: Arc<dyn Alerts>, sink: Arc<dyn Sink>) -> Arc<Hub> {
         Arc::new_cyclic(|me| Hub {
             me: me.clone(),
-            maya_dir, settings: Mutex::new(settings), client: Mutex::new(None), client_error: Mutex::new(None), link: Mutex::new(AssistantLink::default()), refresh: Mutex::new(()), mirror: Mutex::new(MirrorView::default()), work: Mutex::new(WorkHeld::default()), chat: Mutex::new(ChatView::default()), chat_fetch: AtomicU64::new(0), lane: Arc::new(RequestLane::default()), terms: Mutex::new(HashMap::new()), next_term: AtomicU64::new(1), identity: Mutex::new(None), mirror_seeded: AtomicBool::new(false), notifier: Mutex::new(Notifier::default()), posted: Mutex::new(Posted::default()), alerts, sink, voice: OnceLock::new(), silenced: OnceLock::new(),
+            maya_dir, settings: Mutex::new(settings), client: Mutex::new(None), client_error: Mutex::new(None), link: Mutex::new(AssistantLink::default()), refresh: Mutex::new(()), mirror: Mutex::new(MirrorView::default()), work: Mutex::new(WorkHeld::default()), fired: Mutex::new(Fired::default()), ticker: AtomicBool::new(false), chat: Mutex::new(ChatView::default()), chat_fetch: AtomicU64::new(0), lane: Arc::new(RequestLane::default()), terms: Mutex::new(HashMap::new()), next_term: AtomicU64::new(1), identity: Mutex::new(None), mirror_seeded: AtomicBool::new(false), notifier: Mutex::new(Notifier::default()), posted: Mutex::new(Posted::default()), alerts, sink, voice: OnceLock::new(), silenced: OnceLock::new(),
             #[cfg(test)]
             joined_override: Mutex::new(None),
             #[cfg(test)]
@@ -637,10 +642,50 @@ impl Hub {
     }
 
     /// Saves the Edit form: every field as it stands, a blank one cleared.
-    pub fn work_edit(&self, id: String, title: String, detail: Option<String>, link: Option<String>) -> Result<(), String> {
+    pub fn work_edit(&self, id: String, title: String, detail: Option<String>, link: Option<String>, due: Option<u64>) -> Result<(), String> {
         let (detail, link) = (given(detail), given(link));
         action::validate(&title, detail.as_deref(), link.as_deref())?;
-        self.work_action(OpKind::Edit { item: id, title: Some(title), detail: Some(detail), link: Some(link), due: None })
+        self.work_action(OpKind::Edit { item: id, title: Some(title), detail: Some(detail), link: Some(link), due: Some(due) })
+    }
+
+    /// Moves an item's due time (Snooze).
+    pub fn work_due(&self, id: String, due: u64) -> Result<(), String> {
+        self.work_action(OpKind::Edit { item: id, title: None, detail: None, link: None, due: Some(Some(due)) })
+    }
+
+    /// Posts a notification for the held items that have come due since
+    /// the last check, and repaints My Work so they show as due. Nothing
+    /// before the main's first list of this link. Takes `work`, then
+    /// `fired`, each alone.
+    pub fn check_due(&self, now: u64) {
+        let items = {
+            let w = self.work.lock().unwrap();
+            if !w.has_list {
+                return;
+            }
+            w.snapshot.actions.clone()
+        };
+        let fire = reminder::to_fire(&items, &mut self.fired.lock().unwrap(), now);
+        if fire.is_empty() {
+            return;
+        }
+        log::line("work", reminder::lines(&fire).spoken);
+        self.alerts.post(&alerts::reminder_post(&fire));
+        self.show_work();
+    }
+
+    /// Starts the thread that checks for due reminders every 15 s, once
+    /// for this hub; it ends with the hub.
+    fn start_ticker(&self) {
+        if self.ticker.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let me = self.me.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(15));
+            let Some(hub) = me.upgrade() else { break };
+            hub.check_due(now_ms());
+        });
     }
 
     pub fn work_close(&self, id: String, how: CloseHow) -> Result<(), String> {
@@ -908,6 +953,7 @@ impl Hub {
     /// Listens to the main in the config and mirrors its board; the keep-awake
     /// service runs meanwhile.
     pub fn start_client(self: &Arc<Self>) {
+        self.start_ticker();
         // The old client and the last link's state go before the new client
         // starts, so its first mirror is never wiped behind it. A new link
         // seeds the notifier afresh and shows none of the last one's cards.
@@ -1696,6 +1742,58 @@ mod tests {
         assert_eq!(page.0.lock().unwrap().last().unwrap().notice, None, "back: the notice goes");
     }
 
+    fn due_item(id: &str, due: u64) -> maya_core::work::action::ActionItem {
+        let mut item = work_item(id, serde_json::json!({"kind": "you"}));
+        item.due = Some(due);
+        item
+    }
+
+    #[test]
+    fn the_phone_posts_a_reminder_once_and_says_nothing() {
+        let (hub, posts, page, notify) = work_hub(false);
+        notify.work(snapshot(vec![due_item("a", 100)]));
+        let told = page.0.lock().unwrap().len();
+        hub.check_due(99);
+        assert!(posts.0.lock().unwrap().is_empty(), "not yet due");
+        hub.check_due(100);
+        let sent = posts.0.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one post, whatever notify_on_awaiting says");
+        assert_eq!((sent[0].title.as_str(), sent[0].body.as_str(), sent[0].spoken.clone()), ("Reminder", "item a", None));
+        assert_eq!((sent[0].session_id.as_str(), sent[0].id), (crate::alerts::MY_WORK_TAP, crate::alerts::work_notification_id("a")));
+        assert!(page.0.lock().unwrap().len() > told, "My Work is repainted");
+        hub.check_due(200);
+        assert_eq!(posts.0.lock().unwrap().len(), 1, "once per due time");
+    }
+
+    #[test]
+    fn the_phone_reminds_from_its_last_list_while_away() {
+        let (hub, posts, _, notify) = work_hub(true);
+        notify.work(snapshot(vec![due_item("a", 100)]));
+        notify.disconnected("Lost the connection to the main Maya.");
+        hub.check_due(150);
+        assert_eq!(posts.0.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_phone_reminds_of_nothing_before_a_list_arrives() {
+        let (hub, posts, _, _) = work_hub(true);
+        hub.check_due(150);
+        assert!(posts.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_phone_edit_and_snooze_send_the_due_time() {
+        let (hub, _, _, _) = work_hub(true);
+        let _ = hub.work_due("a".into(), 500);
+        let _ = hub.work_edit("a".into(), "t".into(), None, None, Some(7));
+        let sent = hub.requested.lock().unwrap().clone();
+        let dues: Vec<_> = sent.iter().map(|r| match r {
+            Request::Action(op) => match &op.kind { OpKind::Edit { due, .. } => *due, _ => panic!("not an edit") },
+            _ => panic!("not an action"),
+        }).collect();
+        assert_eq!(dues, vec![Some(Some(500)), Some(Some(7))]);
+    }
+
     #[test]
     fn a_main_without_my_work_is_too_old_while_connected() {
         let (hub, _, page, notify) = work_hub(true);
@@ -1777,7 +1875,7 @@ mod tests {
         assert_eq!(hub.work_add("Rotate the token".into(), Some(" ".into()), Some("https://x.test".into())), Err(NOT_CONNECTED.to_string()));
         assert_eq!(hub.work_close("a".into(), CloseHow::Done), Err(NOT_CONNECTED.to_string()));
         assert_eq!(hub.work_reopen("a".into()), Err(NOT_CONNECTED.to_string()));
-        assert_eq!(hub.work_edit("a".into(), "New".into(), None, None), Err(NOT_CONNECTED.to_string()));
+        assert_eq!(hub.work_edit("a".into(), "New".into(), None, None, None), Err(NOT_CONNECTED.to_string()));
         let sent = hub.requested.lock().unwrap().clone();
         let ops: Vec<_> = sent.into_iter().map(|r| match r {
             Request::Action(op) => op,
@@ -1787,7 +1885,7 @@ mod tests {
         assert_eq!(ops[0].kind, OpKind::Add { title: "Rotate the token".into(), detail: None, link: Some("https://x.test".into()), source: None, title_by: None, due: None });
         assert_eq!(ops[1].kind, OpKind::Close { item: "a".into(), how: CloseHow::Done });
         assert_eq!(ops[2].kind, OpKind::Reopen { item: "a".into() });
-        assert_eq!(ops[3].kind, OpKind::Edit { item: "a".into(), title: Some("New".into()), detail: Some(None), link: Some(None), due: None });
+        assert_eq!(ops[3].kind, OpKind::Edit { item: "a".into(), title: Some("New".into()), detail: Some(None), link: Some(None), due: Some(None) });
         assert_ne!(ops[0].id, ops[1].id);
         // A deployment and a review go as their own requests.
         assert_eq!(hub.work_deployment("o/r".into(), 9, vec![1, 2], false), Err(NOT_CONNECTED.to_string()));

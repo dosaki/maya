@@ -160,6 +160,14 @@ describe("My Work on the phone", () => {
     expect(d.invoke).toHaveBeenCalledWith("work_add", { title: "Rotate the token", detail: "before Friday", link: "https://x.test" });
   });
 
+  it("snooze on the phone sends work_due", async () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a", { due: NOW - 1000 })] }), [], NOW, d, { layout: "phone" });
+    root.querySelector<HTMLButtonElement>("[data-snooze='15m']")!.click();
+    await flush();
+    expect(d.invoke).toHaveBeenCalledWith("work_due", { id: "a", due: NOW + 15 * 60_000 });
+  });
+
   it("routes ▷ with rules only, and Review as before, having no brain or review prompt", () => {
     const d = deps();
     const a = item("a", { title: "Rotate the token", source: { machine: "", dir: "/w", harness: "claude-code" } });
