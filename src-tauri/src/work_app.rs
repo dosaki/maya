@@ -664,7 +664,7 @@ fn maya_add_op(action: &Value, this: &str) -> Op {
         session: Some(session),
         label: text("name"),
     });
-    Op { id: new_id(), at: now_ms(), by: CreatedBy::Maya, kind: OpKind::Add { title: text("title").unwrap_or_default(), detail: text("detail"), link: text("link"), source, title_by: None, due: None }, origin: None }
+    Op { id: new_id(), at: now_ms(), by: CreatedBy::Maya, kind: OpKind::Add { title: text("title").unwrap_or_default(), detail: text("detail"), link: text("link"), source, title_by: None, due: action["due"].as_u64() }, origin: None }
 }
 
 /// Runs her validated `todo_add`; what she says after.

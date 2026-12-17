@@ -993,7 +993,7 @@ fn deliver(app: &AppHandle, r: Option<Request>) {
             let prs = state.reviews.lock().unwrap().prs.clone();
             let askable: Vec<String> = brain_route::ask_targets(&crate::network_status_of(&state)).into_iter().filter(|t| t.connected && t.can_ask).map(|t| t.name).collect();
             // Maya's follow-ups are labelled as hers, not as the user's words.
-            prompt::turn(r.as_ref().map(|r| (r.text.as_str(), if r.internal { Via::Maya } else { r.via })), &interpreter::board_summary(&cards, now_ms()), &interpreter::pr_summary(&prs), &notes, &askable)
+            prompt::turn(r.as_ref().map(|r| (r.text.as_str(), if r.internal { Via::Maya } else { r.via })), &interpreter::board_summary(&cards, now_ms()), &interpreter::pr_summary(&prs), &notes, &askable, &maya_core::work::due::now_line(now_ms()))
         }
     };
     let _ = with_driver(app, "send her a message", |d| d.send(&text));

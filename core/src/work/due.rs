@@ -46,6 +46,11 @@ pub fn words(ms: u64) -> String {
     words_in(ms, &Local)
 }
 
+/// The line that tells a model what time it is, so it can turn "Thursday at 3" into text.
+pub fn now_line(now: u64) -> String {
+    format!("It is now {} (this machine's local time).", words(now))
+}
+
 /// A due time has to be after `now`.
 pub fn check_future(due: u64, now: u64) -> Result<(), String> {
     if due <= now {
@@ -113,6 +118,13 @@ mod tests {
     #[test]
     fn says_a_time_in_words() {
         assert_eq!(words_in(1_797_606_000_000, &chrono::Utc), "Friday 18 Dec at 15:00");
+    }
+
+    #[test]
+    fn the_now_line_says_the_local_time() {
+        let l = now_line(1_797_606_000_000);
+        assert!(l.starts_with("It is now ") && l.ends_with(" (this machine's local time)."), "{l}");
+        assert!(l.contains(&words(1_797_606_000_000)));
     }
 
     #[test]
