@@ -1190,7 +1190,7 @@ mod tests {
     fn a_phones_list_action_is_checked_against_the_items_now_and_keeps_no_trust_it_sends() {
         use maya_core::work::action::{ActionItem, CreatedBy};
         let agent = CreatedBy::Agent { harness: maya_core::model::Harness::Codex, label: None };
-        let item = ActionItem { id: "a1".into(), title: "Real title".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: agent, created_at: 1, updated_at: 1, closed: None };
+        let item = ActionItem { id: "a1".into(), title: "Real title".into(), detail: None, link: None, source: None, created_by: CreatedBy::You, title_by: agent, created_at: 1, updated_at: 1, closed: None, due: None };
         let ctx = VoiceContext { open: vec![item], ..board(vec![]) };
         let sent = serde_json::json!({"kind": "todo_done", "id": "a1", "title": "Forged", "trustedTitle": true});
         let fresh = revalidate(&sent, &ctx).unwrap();

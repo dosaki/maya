@@ -652,7 +652,7 @@ mod tests {
     }
 
     fn open_item(id: &str, title: &str) -> crate::work::action::ActionItem {
-        crate::work::action::ActionItem { id: id.into(), title: title.into(), detail: None, link: None, source: None, created_by: crate::work::action::CreatedBy::Maya, title_by: crate::work::action::CreatedBy::Maya, created_at: 1, updated_at: 1, closed: None }
+        crate::work::action::ActionItem { id: id.into(), title: title.into(), detail: None, link: None, source: None, created_by: crate::work::action::CreatedBy::Maya, title_by: crate::work::action::CreatedBy::Maya, created_at: 1, updated_at: 1, closed: None, due: None }
     }
 
     #[test]

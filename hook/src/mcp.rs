@@ -146,7 +146,7 @@ fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, St
             if let Err(e) = validate(&title, detail.as_deref(), link.as_deref()) {
                 return Ok(Err(e));
             }
-            OpKind::Add { title, detail, link, source: None, title_by: None }
+            OpKind::Add { title, detail, link, source: None, title_by: None, due: None }
         }
         "update_action_item" => {
             let item = required_string(args, "id")?;
@@ -161,7 +161,7 @@ fn call_tool(name: &str, args: &Value, env: &McpEnv) -> Result<Result<String, St
             if let Err(e) = checked {
                 return Ok(Err(e));
             }
-            OpKind::Edit { item, title, detail, link }
+            OpKind::Edit { item, title, detail, link, due: None }
         }
         "complete_action_item" => OpKind::Close { item: required_string(args, "id")?, how: CloseHow::Done },
         "delete_action_item" => OpKind::Close { item: required_string(args, "id")?, how: CloseHow::Deleted },
@@ -245,6 +245,7 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             closed,
+            due: None,
         }
     }
 

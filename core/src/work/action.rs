@@ -81,6 +81,9 @@ pub struct ActionItem {
     pub updated_at: u64,
     #[serde(default)]
     pub closed: Option<Closed>,
+    /// When it is due, in unix milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<u64>,
 }
 
 impl ActionItem {
@@ -110,12 +113,14 @@ struct StoredItem {
     updated_at: u64,
     #[serde(default)]
     closed: Option<Closed>,
+    #[serde(default)]
+    due: Option<u64>,
 }
 
 impl From<StoredItem> for ActionItem {
     fn from(s: StoredItem) -> Self {
         let title_by = s.title_by.unwrap_or_else(|| s.created_by.clone());
-        ActionItem { id: s.id, title: s.title, detail: s.detail, link: s.link, source: s.source, created_by: s.created_by, title_by, created_at: s.created_at, updated_at: s.updated_at, closed: s.closed }
+        ActionItem { id: s.id, title: s.title, detail: s.detail, link: s.link, source: s.source, created_by: s.created_by, title_by, created_at: s.created_at, updated_at: s.updated_at, closed: s.closed, due: s.due }
     }
 }
 
@@ -145,6 +150,8 @@ pub enum OpKind {
         /// agent retitled). Only ever makes the title less trusted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title_by: Option<CreatedBy>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     Edit {
@@ -155,6 +162,8 @@ pub enum OpKind {
         detail: Option<Option<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
         link: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
+        due: Option<Option<u64>>,
     },
     #[serde(rename_all = "camelCase")]
     Close { item: String, how: CloseHow },
@@ -163,8 +172,8 @@ pub enum OpKind {
 }
 
 /// Tells a field that is absent (leave it) from one that is null (clear it).
-fn double_option<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
+fn double_option<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 /// One change to the list, with an id so applying it twice changes nothing.
@@ -275,7 +284,7 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
         return find(file, id).map(|i| i.clone());
     }
     let item = match &op.kind {
-        OpKind::Add { title, detail, link, source, title_by } => {
+        OpKind::Add { title, detail, link, source, title_by, due } => {
             // Its id may have rolled out of `applied`; the item is still there.
             if let Some(existing) = file.items.iter().find(|i| i.id == op.id) {
                 return Ok(existing.clone());
@@ -293,11 +302,12 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
                 created_at: now,
                 updated_at: now,
                 closed: None,
+                due: *due,
             };
             file.items.push(item.clone());
             item
         }
-        OpKind::Edit { item, title, detail, link } => {
+        OpKind::Edit { item, title, detail, link, due } => {
             let current = find(file, item)?;
             let new_title = title.as_deref().unwrap_or(&current.title);
             let new_detail = detail.as_ref().map_or(current.detail.as_deref(), |d| d.as_deref());
@@ -312,6 +322,9 @@ pub fn apply(file: &mut WorkFile, op: &Op, now: u64) -> Result<ActionItem, Strin
             current.title = new_title;
             current.detail = new_detail;
             current.link = new_link;
+            if let Some(d) = due {
+                current.due = *d;
+            }
             current.updated_at = now;
             current.clone()
         }
@@ -423,7 +436,7 @@ mod tests {
     const DAY: u64 = 86_400_000;
 
     fn by_agent(id: &str, harness: Harness, label: Option<&str>) -> ActionItem {
-        ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::Agent { harness, label: label.map(String::from) }, title_by: CreatedBy::Agent { harness, label: label.map(String::from) }, created_at: 1, updated_at: 1, closed: None }
+        ActionItem { id: id.into(), title: id.into(), detail: None, link: None, source: None, created_by: CreatedBy::Agent { harness, label: label.map(String::from) }, title_by: CreatedBy::Agent { harness, label: label.map(String::from) }, created_at: 1, updated_at: 1, closed: None, due: None }
     }
 
     #[test]
@@ -467,7 +480,7 @@ mod tests {
         Op { id: id.into(), at, by: CreatedBy::You, kind, origin: None }
     }
     fn add(id: &str, title: &str) -> Op {
-        op(id, 1_000, OpKind::Add { title: title.into(), detail: None, link: None, source: None, title_by: None })
+        op(id, 1_000, OpKind::Add { title: title.into(), detail: None, link: None, source: None, title_by: None, due: None })
     }
     fn file() -> WorkFile {
         WorkFile::default()
@@ -481,6 +494,7 @@ mod tests {
                 title: title.map(Into::into),
                 detail: detail.map(|d| d.map(Into::into)),
                 link: link.map(|l| l.map(Into::into)),
+                due: None,
             },
         )
     }
@@ -540,7 +554,7 @@ mod tests {
     #[test]
     fn edit_close_reopen() {
         let mut f = file();
-        let o = op("a", 1_000, OpKind::Add { title: "T".into(), detail: Some("d".into()), link: Some("https://x.io".into()), source: None, title_by: None });
+        let o = op("a", 1_000, OpKind::Add { title: "T".into(), detail: Some("d".into()), link: Some("https://x.io".into()), source: None, title_by: None, due: None });
         let id = apply(&mut f, &o, 1_000).unwrap().id;
 
         let e = apply(&mut f, &edit("e1", &id, Some("New"), Some(None), None), 2_000).unwrap();
@@ -593,7 +607,7 @@ mod tests {
     #[test]
     fn an_add_carries_a_less_trusted_title_author_never_a_more_trusted_one() {
         let agent = CreatedBy::Agent { harness: Harness::Codex, label: None };
-        let with = |by: CreatedBy, title_by: Option<CreatedBy>| Op { by, ..op("x", 1, OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by }) };
+        let with = |by: CreatedBy, title_by: Option<CreatedBy>| Op { by, ..op("x", 1, OpKind::Add { title: "T".into(), detail: None, link: None, source: None, title_by, due: None }) };
         let mut f = file();
         assert_eq!(apply(&mut f, &with(CreatedBy::You, Some(agent.clone())), 1).unwrap().title_by, agent);
         let mut f = file();
@@ -634,6 +648,41 @@ mod tests {
         assert_eq!(f.items[0].title, "Second");
     }
 
+    #[test]
+    fn an_add_and_an_edit_carry_the_due_time() {
+        let mut f = file();
+        let added = op("a1", 1_000, OpKind::Add { title: "Call".into(), detail: None, link: None, source: None, title_by: None, due: Some(5_000) });
+        let item = apply(&mut f, &added, 1_000).unwrap();
+        assert_eq!(item.due, Some(5_000));
+        let id = item.id;
+        let with = |n: &str, due| op(n, 2_000, OpKind::Edit { item: id.clone(), title: None, detail: None, link: None, due });
+        assert_eq!(apply(&mut f, &with("e1", Some(Some(9_000))), 2_000).unwrap().due, Some(9_000));
+        assert_eq!(apply(&mut f, &with("e2", None), 3_000).unwrap().due, Some(9_000));
+        assert_eq!(apply(&mut f, &with("e3", Some(None)), 4_000).unwrap().due, None);
+    }
+
+    #[test]
+    fn an_edit_reads_due_absent_null_and_a_number() {
+        let kind = |j: &str| serde_json::from_str::<OpKind>(j).unwrap();
+        assert!(matches!(kind(r#"{"op":"edit","item":"x"}"#), OpKind::Edit { due: None, .. }));
+        assert!(matches!(kind(r#"{"op":"edit","item":"x","due":null}"#), OpKind::Edit { due: Some(None), .. }));
+        assert!(matches!(kind(r#"{"op":"edit","item":"x","due":7}"#), OpKind::Edit { due: Some(Some(7)), .. }));
+    }
+
+    #[test]
+    fn an_item_without_due_reads_and_writes_as_before() {
+        let item = closed_item("a", CloseHow::Done, 1);
+        let mut json = serde_json::to_value(&item).unwrap();
+        assert!(json.get("due").is_none());
+        json.as_object_mut().unwrap().remove("closed");
+        let old: ActionItem = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(old.due, None);
+        json["due"] = 42.into();
+        let new: ActionItem = serde_json::from_value(json).unwrap();
+        assert_eq!(new.due, Some(42));
+        assert_eq!(serde_json::to_value(&new).unwrap()["due"], 42);
+    }
+
     fn closed_item(id: &str, how: CloseHow, at: u64) -> ActionItem {
         ActionItem {
             id: id.into(),
@@ -646,6 +695,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             closed: Some(Closed { how, by: CreatedBy::You, at }),
+            due: None,
         }
     }
 
