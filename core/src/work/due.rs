@@ -48,7 +48,12 @@ pub fn words(ms: u64) -> String {
 
 /// The line that tells a model what time it is, so it can turn "Thursday at 3" into text.
 pub fn now_line(now: u64) -> String {
-    format!("It is now {} (this machine's local time).", words(now))
+    let at = i64::try_from(now).ok().and_then(DateTime::from_timestamp_millis).map(|t| t.with_timezone(&Local));
+    let (date, local) = match at {
+        Some(t) => (t.format("%A %-d %b %Y at %H:%M").to_string(), t.format("%Y-%m-%dT%H:%M").to_string()),
+        None => Default::default(),
+    };
+    format!("It is now {date} ({local}, this machine's local time).")
 }
 
 /// A due time has to be after `now`.
@@ -123,8 +128,10 @@ mod tests {
     #[test]
     fn the_now_line_says_the_local_time() {
         let l = now_line(1_797_606_000_000);
-        assert!(l.starts_with("It is now ") && l.ends_with(" (this machine's local time)."), "{l}");
-        assert!(l.contains(&words(1_797_606_000_000)));
+        assert!(l.starts_with("It is now ") && l.ends_with(", this machine's local time)."), "{l}");
+        // The model has to write YYYY-MM-DD, so the line carries the full local date and time.
+        let local = DateTime::from_timestamp_millis(1_797_606_000_000).unwrap().with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string();
+        assert!(l.contains(&local), "{l}");
     }
 
     #[test]
