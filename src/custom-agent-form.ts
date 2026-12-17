@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { CUSTOM_KINDS } from "./agent-picker";
 import { harnessLabel } from "./harness";
 import { pending } from "./pending";
+import { showToast } from "./toast";
 import type { Harness, SavedCustomAgent } from "./types";
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className: string, text?: string): HTMLElementTagNameMap[K] {
@@ -105,7 +106,10 @@ export function openCustomAgentForm(): Promise<SavedCustomAgent | null> {
       try {
         const saved = await pending.run("custom-agent-save", () => invoke<SavedCustomAgent>("save_custom_agent", { command: text, kind: kind.value as Harness }));
         saving = false;
-        if (saved) finish(saved);
+        if (saved) {
+          if (saved.note) showToast(saved.note, 8000);
+          finish(saved);
+        }
       } catch (e) {
         saving = false;
         error.textContent = e instanceof Error ? e.message : String(e);

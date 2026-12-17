@@ -352,7 +352,7 @@ pub fn derive<'a>(i: &DeriveInput<'a>) -> Card {
         machine: None,
         machine_address: None, machine_platform: None,
         terminal: None,
-        stale: false, model: None, branch: None, brain: false, native: false, shell, usage: None, limits: None, status_line: None, live: false, transcript_size: None
+        stale: false, model: None, branch: None, brain: false, native: false, shell, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: r.config_dir.clone()
     }
 }
 
@@ -379,6 +379,7 @@ use crate::events::HookEvent;
             entrypoint: "cli".into(),
             messaging_socket_path: None,
             tty: None,
+            config_dir: None,
         }
     }
 

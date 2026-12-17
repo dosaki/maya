@@ -41,6 +41,9 @@ pub struct RemoteBoard {
     /// said: it announced `CAP_CUSTOM_AGENTS`; `None` for an older Maya,
     /// which would start the built-in agent instead.
     pub custom_agents: Option<Vec<crate::custom_agent::CustomAgent>>,
+    /// Whether it announced `CAP_CUSTOM_RESUME`: it resumes with a custom
+    /// agent. An older Maya would resume from `~/.claude`.
+    pub custom_resume: bool,
 }
 
 /// Whether the assistant shown as `machine` is connected now.
@@ -64,6 +67,11 @@ pub fn commands_of(remotes: &[RemoteBoard], machine: &str) -> Option<Vec<crate::
 /// listed them; `None` when its Maya is too old to start one.
 pub fn custom_agents_of(remotes: &[RemoteBoard], machine: &str) -> Option<Vec<crate::custom_agent::CustomAgent>> {
     remotes.iter().find(|b| b.machine == machine).and_then(|b| b.custom_agents.clone())
+}
+
+/// Whether the assistant shown as `machine` resumes with a custom agent.
+pub fn custom_resume_of(remotes: &[RemoteBoard], machine: &str) -> bool {
+    remotes.iter().any(|b| b.machine == machine && b.custom_resume)
 }
 
 /// Local cards first, then each machine's cards with `machine` set and
@@ -178,11 +186,11 @@ mod tests {
     use crate::model::{Card, Harness, State};
 
     fn card(id: &str, name: &str) -> Card {
-        Card { session_id: id.into(), pid: 1, name: name.into(), cwd: "/x/p".into(), state: State::Idle, state_since: 0, snippet: "".into(), awaiting: None, has_inbox: true, harness: Harness::ClaudeCode, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None }
+        Card { session_id: id.into(), pid: 1, name: name.into(), cwd: "/x/p".into(), state: State::Idle, state_since: 0, snippet: "".into(), awaiting: None, has_inbox: true, harness: Harness::ClaudeCode, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: None }
     }
 
     fn board(machine: &str, hostname: &str, ids: &[&str], received_at: u64, connected: bool) -> RemoteBoard {
-        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None }
+        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None, custom_resume: false }
     }
 
     #[test]
@@ -208,6 +216,14 @@ mod tests {
         assert_eq!(custom_agents_of(&boards, "old"), None);
         assert_eq!(custom_agents_of(&boards, "new"), Some(vec![max]));
         assert_eq!(custom_agents_of(&boards, "nope"), None);
+    }
+
+    #[test]
+    fn custom_resume_of_reads_the_machines_board() {
+        let boards = vec![board("old", "h", &[], 0, true), RemoteBoard { custom_resume: true, ..board("new", "h", &[], 0, true) }];
+        assert!(!custom_resume_of(&boards, "old"));
+        assert!(custom_resume_of(&boards, "new"));
+        assert!(!custom_resume_of(&boards, "nope"));
     }
 
     #[test]
@@ -331,7 +347,7 @@ mod tests {
 
     #[test]
     fn remembered_rows_put_this_machine_first_and_mark_an_away_assistant_waiting() {
-        let was = |id: &str| crate::remembered::Remembered { agent: Harness::ClaudeCode, session_id: id.into(), dir: "/x".into(), name: id.into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false };
+        let was = |id: &str| crate::remembered::Remembered { agent: Harness::ClaudeCode, session_id: id.into(), dir: "/x".into(), name: id.into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false, config_dir: None };
         let mut laptop = board("laptop", "laptop", &[], 1, false);
         laptop.remembered = Some(vec![was("r1")]);
         let mut pi = board("pi", "pi", &[], 1, true);

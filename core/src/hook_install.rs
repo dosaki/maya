@@ -359,8 +359,26 @@ pub fn copy_hook_binary(claude_dir: &Path, source: &Path) -> Result<PathBuf, Str
 pub fn install_with(claude_dir: &Path, source: &Path) -> Result<(), String> {
     let settings = read_settings(claude_dir, "settings.json")?;
     copy_hook_binary(claude_dir, source)?;
-    let command = format!("\"$HOME/{HOOK_MARKER}\"");
-    write_settings_with_backup(claude_dir, "settings.json", &install(settings, &command))
+    write_settings_with_backup(claude_dir, "settings.json", &install(settings, &hook_command()))
+}
+
+/// The command the app's hooks run on this platform: the hook script on
+/// macOS, the hook binary on Linux and Windows. Both live in `~/.claude/maya`.
+pub fn hook_command() -> String {
+    #[cfg(target_os = "macos")]
+    let marker = SCRIPT_MARKER;
+    #[cfg(not(target_os = "macos"))]
+    let marker = HOOK_MARKER;
+    format!("\"$HOME/{marker}\"")
+}
+
+/// Points another config folder's hooks at the same command as `~/.claude`,
+/// creating the folder if it is missing. The script or binary stays in
+/// `~/.claude/maya`, and so do the events it writes.
+pub fn install_in_folder(folder: &Path) -> Result<(), String> {
+    let settings = read_settings(folder, "settings.json")?;
+    std::fs::create_dir_all(folder).map_err(|e| format!("cannot create {}: {e}", folder.display()))?;
+    write_settings_with_backup(folder, "settings.json", &install(settings, &hook_command()))
 }
 
 pub fn remove_from(claude_dir: &Path) -> Result<(), String> {
@@ -372,9 +390,30 @@ pub fn status(claude_dir: &Path) -> Result<bool, String> {
     Ok(is_installed(&read_settings(claude_dir, "settings.json")?))
 }
 
+/// The custom folders that lack Maya's hooks while `claude_dir` has them:
+/// agents saved before hooks reached their folders. Empty when `claude_dir`
+/// has no hooks (the user never installed them), so nothing is added unasked.
+pub fn folders_missing_hooks(claude_dir: &Path, folders: &[PathBuf]) -> Vec<PathBuf> {
+    if status(claude_dir) != Ok(true) {
+        return Vec::new();
+    }
+    folders.iter().filter(|f| status(f) != Ok(true)).cloned().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folders_missing_hooks_wait_for_the_claude_dir_to_have_them() {
+        let t = tempfile::tempdir().unwrap();
+        let (claude, with, without) = (t.path().join(".claude"), t.path().join("with"), t.path().join("without"));
+        let folders = [with.clone(), without.clone()];
+        install_in_folder(&with).unwrap();
+        assert!(folders_missing_hooks(&claude, &folders).is_empty(), "no hooks in the claude dir: nothing to copy");
+        install_in_folder(&claude).unwrap();
+        assert_eq!(folders_missing_hooks(&claude, &folders), [without]);
+    }
 
     #[cfg(windows)]
     #[test]
@@ -656,6 +695,36 @@ mod tests {
         let log = std::fs::read_to_string(maya.join("events.jsonl")).unwrap();
         let ids: Vec<String> = log.lines().map(|l| serde_json::from_str::<Value>(l).unwrap()["session_id"].as_str().unwrap().to_string()).collect();
         assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn hooks_go_into_a_folder_that_has_no_settings_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("max");
+        install_in_folder(&folder).unwrap();
+        let settings = read_settings(&folder, "settings.json").unwrap();
+        assert!(is_installed(&settings));
+        for (_, groups) in settings["hooks"].as_object().unwrap() {
+            assert_eq!(groups[0]["hooks"][0]["command"], hook_command());
+        }
+        assert!(!folder.join("maya").exists());
+    }
+
+    #[test]
+    fn hooks_in_a_config_folder_keep_its_settings_and_point_at_mayas_own_hook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = json!({"type": "command", "command": "echo mine"});
+        let before = json!({"model": "opus", "hooks": {"Stop": [{"hooks": [user.clone()]}]}});
+        std::fs::write(tmp.path().join("settings.json"), serde_json::to_string(&before).unwrap()).unwrap();
+        install_in_folder(tmp.path()).unwrap();
+        let settings = read_settings(tmp.path(), "settings.json").unwrap();
+        assert_eq!(settings["model"], "opus");
+        assert!(is_installed(&settings));
+        assert!(settings["hooks"]["Stop"].as_array().unwrap().iter().any(|g| g["hooks"][0] == user));
+        let backups = std::fs::read_dir(tmp.path()).unwrap().filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("settings.json.maya-backup-")).count();
+        assert_eq!(backups, 1);
+        assert!(!tmp.path().join("maya").exists());
     }
 
     #[test]

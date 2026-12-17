@@ -140,13 +140,18 @@ run (`src/newsession.ts`, `src/resume.ts`, `src/settings.ts`,
     `CLAUDE_CONFIG_DIR` and exits. That works for any alias of the form
     `VAR=… claude`. The folder is saved with the agent. If none is found,
     the agent uses `~/.claude`.
-  - **Until PR 1b**, starting a session with a custom Claude agent whose
-    folder is not `~/.claude` shows a note: "Sessions started with
+  - **Until PR 1b** (0.72.0), starting a session with a custom Claude agent
+    whose folder is not `~/.claude` showed a note: "Sessions started with
     claude-max won't show on the board yet."
-  - **PR 1b** makes Maya watch every Claude config folder her custom
-    agents use: she reads each one's session registry and transcripts,
-    installs her hooks in each, lists their sessions in Resume and resumes
-    them with the custom command, and remembers them across restarts.
+  - **PR 1b** (built in 0.73.0) makes Maya watch every Claude config folder
+    her custom agents use: she reads each one's session registry and
+    transcripts, installs her hooks in each, lists their sessions in Resume
+    and resumes them with the custom command, and remembers them across
+    restarts.
+  - **PR 1b rulings.** Maya's status line stays in `~/.claude`, so cards
+    from other folders show no account limits. The `maya` CLI's
+    `hooks install` stays `~/.claude` only. The file watcher is not
+    extended: hook events land in `~/.claude/maya`, plus the 5 s tick.
   - Routines do not need any of this: Maya reads their output directly.
 
 ### 2. What a routine is, and when it runs

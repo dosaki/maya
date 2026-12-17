@@ -21,6 +21,7 @@ const base = {
   machine: "",
   agents: [{ harness: "claude-code" as const, models: [], efforts: [], modes: [] }],
   agent: "claude-code" as const,
+  customAgents: [],
   agentReady: true,
   terminals: null,
   terminal: null,
@@ -140,6 +141,54 @@ describe("resume flow", () => {
     localStorage.clear();
   });
   afterEach(() => closeResume());
+
+  describe("custom agents", () => {
+    const max = { id: "agent-1", command: "claude-max", kind: "claude-code" };
+    const claude = { harness: "claude-code", models: [], efforts: [], modes: [] };
+    const setup = (reply: Record<string, unknown>) =>
+      invoke.mockImplementation((cmd: string) => {
+        if (cmd === "list_machines") return Promise.resolve([]);
+        if (cmd === "get_config") return Promise.resolve({ agent: null });
+        if (cmd === "list_agents") return Promise.resolve({ agents: [claude], names: true, ...reply });
+        if (cmd === "list_project_dirs") return Promise.resolve(["maya"]);
+        if (cmd === "list_resumable_sessions") return Promise.resolve([{ id: "a1", title: "T", lastActiveMs: 1, running: false }]);
+        if (cmd === "resume_session") return Promise.resolve();
+        return Promise.reject(new Error("unexpected " + cmd));
+      });
+    const agentOptions = () => [...document.querySelectorAll<HTMLOptionElement>("select[name=agent] option")].map((o) => o.textContent);
+
+    it("the agent list offers the machine's custom agents after the built-in ones", async () => {
+      setup({ custom: [max], customResume: true });
+      await openResume();
+      await flush();
+      expect(agentOptions()).toEqual(["Claude Code", "claude-max · Claude Code"]);
+    });
+
+    it("picking a custom agent lists and resumes with it", async () => {
+      setup({ custom: [max], customResume: true });
+      await openResume();
+      await flush();
+      const dir = document.querySelector<HTMLSelectElement>("select[name=dir]")!;
+      dir.value = "maya";
+      dir.dispatchEvent(new Event("change"));
+      await flush();
+      const agent = document.querySelector<HTMLSelectElement>("select[name=agent]")!;
+      agent.value = "custom:agent-1";
+      agent.dispatchEvent(new Event("change"));
+      await flush();
+      expect(invoke).toHaveBeenCalledWith("list_resumable_sessions", { dir: "maya", machine: "", agent: "claude-code", custom: "agent-1" });
+      document.querySelector<HTMLButtonElement>("button[data-action=resume]")!.click();
+      await flush();
+      expect(invoke).toHaveBeenCalledWith("resume_session", { dir: "maya", sessionId: "a1", machine: "", agent: "claude-code", custom: "agent-1" });
+    });
+
+    it("a machine that cannot resume with custom agents offers none", async () => {
+      setup({ custom: [max] });
+      await openResume();
+      await flush();
+      expect(document.querySelector("select[name=agent]")).toBeNull();
+    });
+  });
 
   it("resumes in the picked terminal, and sends none when the machine lists none", async () => {
     const reply = (terminals?: unknown) => (cmd: string, args: { dir?: string }) => {

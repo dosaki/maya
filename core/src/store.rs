@@ -12,7 +12,7 @@ use crate::state::{derive, DeriveInput, Prose};
 use crate::transcript::TailCache;
 use crate::usage::{AccountLimits, SessionUsage};
 use crate::procs::Snapshot;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -592,8 +592,31 @@ impl Store {
         crate::resume::AgentDirs { claude: self.claude_dir.clone(), codex: self.codex_dir.clone(), agy: self.agy_dir.clone(), grok: self.grok_dir.clone(), kiro: self.kiro_dir.clone() }
     }
 
+    /// The config folders of the custom Claude agents the board reads besides `~/.claude`.
+    pub fn config_dirs(&self) -> Vec<PathBuf> {
+        crate::custom_agent::config_dirs(&self.config.custom_agents, &self.claude_dir)
+    }
+
+    /// Claude Code's own folder for a session or card: the config folder it
+    /// ran in, or `~/.claude` for `None`. Maya's files stay in `~/.claude/maya`.
+    pub fn claude_dir_of(&self, config_dir: Option<&str>) -> PathBuf {
+        config_dir.map_or_else(|| self.claude_dir.clone(), PathBuf::from)
+    }
+
+    /// Live sessions of `~/.claude`, then of each custom config folder. An id
+    /// seen in an earlier folder is not listed again.
     fn registry(&self) -> Vec<RegistrySession> {
-        registry::list(&self.claude_dir.join("sessions"), &*self.alive)
+        let mut out = registry::list(&self.claude_dir.join("sessions"), &*self.alive);
+        for dir in self.config_dirs() {
+            let tag = dir.to_string_lossy().into_owned();
+            for mut s in registry::list(&dir.join("sessions"), &*self.alive) {
+                if !out.iter().any(|o| o.session_id == s.session_id) {
+                    s.config_dir = Some(tag.clone());
+                    out.push(s);
+                }
+            }
+        }
+        out
     }
 
     /// Ids of every live session, any harness.
@@ -617,7 +640,7 @@ impl Store {
     pub fn transcript_path_for(&self, s: &RegistrySession) -> PathBuf {
         match self.events.transcript_path_for(&s.session_id) {
             Some(p) => PathBuf::from(p),
-            None => registry::transcript_path(&self.claude_dir, s),
+            None => registry::transcript_path(&self.claude_dir_of(s.config_dir.as_deref()), s),
         }
     }
 
@@ -828,9 +851,9 @@ impl Store {
         }
     }
 
-    /// True when the user's settings pick a 1M-context model by default.
-    fn default_window_is_1m(&self) -> bool {
-        std::fs::read_to_string(self.claude_dir.join("settings.json")).map(|t| crate::context::default_is_1m(&t)).unwrap_or(false)
+    /// True when the settings in `claude_dir` pick a 1M-context model by default.
+    fn default_window_is_1m(claude_dir: &Path) -> bool {
+        std::fs::read_to_string(claude_dir.join("settings.json")).map(|t| crate::context::default_is_1m(&t)).unwrap_or(false)
     }
 
     /// What reads the processes and OpenCode's server for a refresh,
@@ -883,7 +906,8 @@ impl Store {
         if self.events.file_len() > self.compact_threshold_bytes || self.codex_events.file_len() > self.compact_threshold_bytes {
             self.compact_events();
         }
-        let default_1m = self.default_window_is_1m();
+        let default_1m = Self::default_window_is_1m(&self.claude_dir);
+        let mut default_1m_of: HashMap<String, bool> = HashMap::new();
         let _ = self.events.read_new();
         let _ = self.codex_events.read_new();
         self.refresh_foreign(&outside.procs);
@@ -921,7 +945,13 @@ impl Store {
             // The recorded context is what Claude Code's own status line shows; Maya's guess fills in without one.
             card.context = match rec.as_ref().and_then(|r| r.context_used_percent.zip(r.context_window_size)) {
                 Some((percent, window)) => Some(crate::context::ContextUsage { used: window.saturating_mul(percent.into()) / 100, window, percent }),
-                None => tail.context_tokens.map(|used| crate::context::usage(tail.model.as_deref().unwrap_or(""), used, default_1m)),
+                None => {
+                    let default_1m = match &s.config_dir {
+                        None => default_1m,
+                        Some(d) => *default_1m_of.entry(d.clone()).or_insert_with(|| Self::default_window_is_1m(Path::new(d))),
+                    };
+                    tail.context_tokens.map(|used| crate::context::usage(tail.model.as_deref().unwrap_or(""), used, default_1m))
+                }
             };
             let mut usage = crate::usage::session_usage_of(&totals);
             let counted = !totals.priced.is_empty() || !totals.unpriced.is_empty();
@@ -940,7 +970,8 @@ impl Store {
         // One machine is one account: the newest reading on disk, a session that
         // ended included, is every Claude Code card's limits.
         let limits = self.recorded.limits(crate::statusline::account_email(&self.claude_dir));
-        for card in &mut cards {
+        // Another config folder is another account, whose limits are not read.
+        for card in cards.iter_mut().filter(|c| c.config_dir.is_none()) {
             card.limits = limits.clone();
         }
         let timeout = self.config.completed_timeout_ms();
@@ -1978,6 +2009,78 @@ mod tests {
         assert_eq!(cost.models, vec!["claude-opus-5-5".to_string()]);
         assert!(card.limits.is_none());
         assert!(card.status_line.is_none());
+    }
+
+    /// A store over `<tmp>/.claude` with a custom Claude agent whose config folder is `<tmp>/max`.
+    fn store_with_max_agent(dir: &Path) -> (PathBuf, PathBuf, Store) {
+        let (claude, max) = (dir.join(".claude"), dir.join("max"));
+        std::fs::create_dir_all(&claude).unwrap();
+        let mut store = Store::new(claude.clone()).with_alive(|_| true);
+        store.config.custom_agents.push(crate::custom_agent::CustomAgent { id: "agent-1".into(), command: "claude-max".into(), kind: Harness::ClaudeCode, config_dir: Some(max.to_string_lossy().into_owned()) });
+        (claude, max, store)
+    }
+
+    #[test]
+    fn refresh_builds_cards_from_a_custom_agents_config_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (claude, max, mut store) = store_with_max_agent(dir.path());
+        claude_session(&claude, 7, SID_A, &[assistant_line("claude-opus-5-5", 1, 1)]);
+        claude_session(&max, 8, SID_B, &[assistant_line("claude-sonnet-5", 1, 1)]);
+        crate::statusline::write_recorded(&claude.join("maya"), &recording(SID_A, "a", 1_000)).unwrap();
+        let cards = store.refresh(2_000);
+        assert_eq!(cards.len(), 2);
+        let home = cards.iter().find(|c| c.session_id == SID_A).unwrap();
+        assert_eq!((home.config_dir.clone(), home.limits.is_some()), (None, true));
+        let other = cards.iter().find(|c| c.session_id == SID_B).unwrap();
+        assert_eq!(other.config_dir.as_deref(), Some(max.to_string_lossy().as_ref()));
+        assert_eq!(other.model.as_deref(), Some("claude-sonnet-5"), "read from the max transcript");
+        assert_eq!(other.limits, None, "another account's limits are not shown");
+    }
+
+    #[test]
+    fn a_session_in_both_folders_is_one_card_from_the_claude_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let (claude, max, mut store) = store_with_max_agent(dir.path());
+        claude_session(&claude, 7, SID_A, &[assistant_line("claude-opus-5-5", 1, 1)]);
+        claude_session(&max, 9, SID_A, &[assistant_line("claude-sonnet-5", 1, 1)]);
+        let cards = store.refresh(2_000);
+        assert_eq!(cards.len(), 1);
+        assert_eq!((cards[0].pid, cards[0].config_dir.clone()), (7, None));
+    }
+
+    #[test]
+    fn a_missing_config_folder_lists_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (claude, max, mut store) = store_with_max_agent(dir.path());
+        assert!(!max.exists());
+        claude_session(&claude, 7, SID_A, &[assistant_line("claude-opus-5-5", 1, 1)]);
+        let cards = store.refresh(2_000);
+        assert_eq!(cards.iter().map(|c| c.session_id.as_str()).collect::<Vec<_>>(), [SID_A]);
+    }
+
+    #[test]
+    fn a_hidden_session_in_another_folder_stays_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let (claude, max, mut store) = store_with_max_agent(dir.path());
+        claude_session(&claude, 7, SID_A, &[]);
+        claude_session(&max, 8, SID_B, &[]);
+        store.start_remembering(1_000);
+        store.hide_session(Some(SID_B.into()));
+        let cards = store.refresh(2_000);
+        assert_eq!(cards.iter().map(|c| c.session_id.as_str()).collect::<Vec<_>>(), [SID_A]);
+        assert!(store.remembered_entry(Harness::ClaudeCode, SID_A).is_some());
+        assert!(store.remembered_entry(Harness::ClaudeCode, SID_B).is_none());
+    }
+
+    #[test]
+    fn claude_card_reads_a_custom_folders_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_claude, max, mut store) = store_with_max_agent(dir.path());
+        let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"From max."}]}}"#.to_string();
+        claude_session(&max, 8, SID_B, &[line]);
+        let card = store.claude_card(SID_B, 2_000).expect("a session of the max folder");
+        assert_eq!(card.snippet, "From max.");
+        assert_eq!(card.config_dir.as_deref(), Some(max.to_string_lossy().as_ref()));
     }
 
     #[test]

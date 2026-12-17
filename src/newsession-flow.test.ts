@@ -1104,24 +1104,6 @@ describe("New session custom agents", () => {
     expect("custom" in (call[1] as { options: Record<string, unknown> }).options).toBe(false);
   });
 
-  it("the board note shows for a custom Claude agent with its own config folder", async () => {
-    const plain = { id: "c3", command: "claude-work", kind: "claude-code" };
-    invoke.mockImplementation((cmd: string) => {
-      if (cmd === "list_machines") return Promise.resolve([]);
-      if (cmd === "list_project_dirs") return Promise.resolve(["a"]);
-      if (cmd === "list_agents") return Promise.resolve({ agents: [CLAUDE_AGENT], names: true, custom: [max, plain] });
-      return Promise.reject(new Error("unexpected " + cmd));
-    });
-    await openNewSession();
-    await flush();
-    const note = () => document.querySelector(".newsession__board-note")?.textContent ?? null;
-    expect(note()).toBeNull();
-    await pick("custom:c1");
-    expect(note()).toBe("Sessions started with claude-max won't show on the board yet.");
-    await pick("custom:c3");
-    expect(note()).toBeNull();
-  });
-
   it("cancelling the Custom form goes back to the previous agent", async () => {
     invoke.mockImplementation((cmd: string) => {
       if (cmd === "list_machines") return Promise.resolve([]);
@@ -1156,7 +1138,7 @@ describe("New session custom agents", () => {
     await openNewSession();
     await flush();
     expect(picked()).toBe("custom:c1");
-    expect(document.querySelector(".newsession__board-note")?.textContent).toBe("Sessions started with claude-max won't show on the board yet.");
+    expect(document.querySelector(".newsession__board-note")).toBeNull();
   });
 
   it("opens on the brain's kind when this machine does not list its custom agent", async () => {

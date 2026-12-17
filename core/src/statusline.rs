@@ -702,6 +702,12 @@ mod tests {
         let mut second = recorded_from(&fixture(), "second", 5).unwrap();
         second.total_cost_usd = Some(9.0);
         write_recorded(&maya, &second).unwrap();
+        // The rewrite is the same size, and Linux stamps mtimes per clock
+        // tick, so it could keep the first write's mtime: date it later, as
+        // a real later write would be.
+        let path = maya.join(format!("usage-{SID}.json"));
+        let later = std::fs::metadata(&path).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(later).unwrap();
         std::fs::write(maya.join(format!("usage-{broken}.json")), "not json").unwrap();
         cache.scan(&maya, NOW);
         assert_eq!((cache.get(SID), read_at(&cache), cache.reads), (Some(second), Some(5), 4));

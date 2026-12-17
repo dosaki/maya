@@ -1,3 +1,14 @@
+# 0.73.0
+
+## New
+
+- Sessions of a custom Claude agent that uses its own config folder (like `claude-max`, an alias that sets `CLAUDE_CONFIG_DIR`) now show on the board like any other session.
+- The Resume dialog offers your custom agents after the built-in ones. Pick one and Maya lists its sessions and reopens them with the same command. This works from your phone too, and on another machine, if Maya there is new enough; an older one refuses instead of reopening the wrong account's session.
+- Sessions that were running when Maya stopped come back with their own custom agent. If no custom agent uses that folder any more, Maya says so instead of reopening the session under your default account.
+- When Maya's brain runs on a custom agent and you ask her to resume a session on this machine, she resumes it with that agent.
+- Installing Maya's hooks in Settings also installs them in those agents' config folders. Saving a new such agent adds them there too when your main folder has them; if that fails, Maya tells you. Removing the hook in Settings removes it from those folders too. When Maya starts and your main folder has her hooks, she adds them to any of those folders that lack them, so agents you saved in 0.72.0 get them too.
+- Cards of those sessions show no account limits, because Maya's status line reads only your main account.
+
 # 0.72.0
 
 ## New

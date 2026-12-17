@@ -1,4 +1,5 @@
 use crate::launch::shell_single_quote;
+use crate::program::Program;
 use crate::state::truncate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,6 +62,14 @@ pub struct AgentDirs {
     pub agy: PathBuf,
     pub grok: PathBuf,
     pub kiro: PathBuf,
+}
+
+impl AgentDirs {
+    /// The same folders with Claude Code's own folder replaced: a custom agent's config folder.
+    pub fn with_claude(mut self, claude: PathBuf) -> AgentDirs {
+        self.claude = claude;
+        self
+    }
 }
 
 fn store_for(claude_dir: &Path, dir: &str) -> PathBuf {
@@ -212,17 +221,18 @@ pub fn plain_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// The shell line that resumes `id` inside `dir` with `agent`.
-pub fn resume_command(agent: Harness, dir: &Path, id: &str) -> String {
+/// The shell line that resumes `id` inside `dir` with `agent`, started as `program`.
+pub fn resume_command(agent: Harness, dir: &Path, id: &str, program: &Program) -> String {
     let d = shell_single_quote(&dir.to_string_lossy());
     let i = shell_single_quote(id);
+    let p = program.shell_line(agent);
     match agent {
-        Harness::ClaudeCode => format!("cd {d} && claude --resume {i}"),
-        Harness::Codex => format!("cd {d} && codex resume {i}"),
-        Harness::Antigravity => format!("cd {d} && agy --conversation {i}"),
-        Harness::Grok => format!("cd {d} && grok -r {i}"),
-        Harness::Kiro => format!("cd {d} && kiro-cli chat --resume-id {i}"),
-        Harness::OpenCode => format!("cd {d} && opencode --session {i}"),
+        Harness::ClaudeCode => format!("cd {d} && {p} --resume {i}"),
+        Harness::Codex => format!("cd {d} && {p} resume {i}"),
+        Harness::Antigravity => format!("cd {d} && {p} --conversation {i}"),
+        Harness::Grok => format!("cd {d} && {p} -r {i}"),
+        Harness::Kiro => format!("cd {d} && {p} --resume-id {i}"),
+        Harness::OpenCode => format!("cd {d} && {p} --session {i}"),
         Harness::Other => format!("cd {d} && echo 'Maya does not know that agent.'"),
     }
 }
@@ -362,15 +372,28 @@ mod tests {
         assert!(list_sessions(Harness::Kiro, &d, "/p/nowhere", &[]).is_empty());
     }
 
+    fn bin(agent: Harness) -> Program {
+        Program::Binary(crate::launch::binary_name(agent).into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_custom_agent_resumes_through_its_shell_command() {
+        let p = Program::Shell { shell: "/bin/zsh".into(), command: "claude-max".into() };
+        assert_eq!(resume_command(Harness::ClaudeCode, Path::new("/r/a"), "abc", &p), "cd '/r/a' && '/bin/zsh' -ic 'claude-max \"$@\"' maya-agent --resume 'abc'");
+        let k = Program::Shell { shell: "/bin/zsh".into(), command: "kiro-work".into() };
+        assert!(resume_command(Harness::Kiro, Path::new("/r/a"), "abc", &k).ends_with("maya-agent chat --resume-id 'abc'"));
+    }
+
     #[test]
     fn resume_commands_per_agent_quote_folder_and_id() {
         let dir = Path::new("/Users/x/dev/it's");
-        assert_eq!(resume_command(Harness::ClaudeCode, dir, "abc-123"), "cd '/Users/x/dev/it'\\''s' && claude --resume 'abc-123'");
-        assert_eq!(resume_command(Harness::Codex, dir, "abc-123"), "cd '/Users/x/dev/it'\\''s' && codex resume 'abc-123'");
-        assert_eq!(resume_command(Harness::Antigravity, dir, "abc-123"), "cd '/Users/x/dev/it'\\''s' && agy --conversation 'abc-123'");
-        assert_eq!(resume_command(Harness::Grok, dir, "abc-123"), "cd '/Users/x/dev/it'\\''s' && grok -r 'abc-123'");
-        assert_eq!(resume_command(Harness::Kiro, dir, "abc-123"), "cd '/Users/x/dev/it'\\''s' && kiro-cli chat --resume-id 'abc-123'");
-        assert_eq!(resume_command(Harness::OpenCode, dir, "ses_0a"), "cd '/Users/x/dev/it'\\''s' && opencode --session 'ses_0a'");
+        assert_eq!(resume_command(Harness::ClaudeCode, dir, "abc-123", &bin(Harness::ClaudeCode)), "cd '/Users/x/dev/it'\\''s' && claude --resume 'abc-123'");
+        assert_eq!(resume_command(Harness::Codex, dir, "abc-123", &bin(Harness::Codex)), "cd '/Users/x/dev/it'\\''s' && codex resume 'abc-123'");
+        assert_eq!(resume_command(Harness::Antigravity, dir, "abc-123", &bin(Harness::Antigravity)), "cd '/Users/x/dev/it'\\''s' && agy --conversation 'abc-123'");
+        assert_eq!(resume_command(Harness::Grok, dir, "abc-123", &bin(Harness::Grok)), "cd '/Users/x/dev/it'\\''s' && grok -r 'abc-123'");
+        assert_eq!(resume_command(Harness::Kiro, dir, "abc-123", &bin(Harness::Kiro)), "cd '/Users/x/dev/it'\\''s' && kiro-cli chat --resume-id 'abc-123'");
+        assert_eq!(resume_command(Harness::OpenCode, dir, "ses_0a", &bin(Harness::OpenCode)), "cd '/Users/x/dev/it'\\''s' && opencode --session 'ses_0a'");
     }
 
     #[test]

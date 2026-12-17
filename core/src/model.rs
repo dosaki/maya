@@ -182,6 +182,11 @@ pub struct Card {
     /// change the window needs to be sent on its own (see `last_sent`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_size: Option<u64>,
+    /// The config folder of the custom Claude agent the session runs on;
+    /// `None` for `~/.claude`. The path is normalised by component (no trailing
+    /// slash), so compare folders by component, not by string.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<String>,
 }
 
 #[cfg(test)]
@@ -216,6 +221,7 @@ impl Card {
             status_line: None,
             live: false,
             transcript_size: None,
+            config_dir: None,
         }
     }
 }
@@ -322,7 +328,7 @@ mod tests {
             machine: None,
             machine_address: None, machine_platform: None,
             terminal: None,
-            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None
+            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: None
         };
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["context"]["percent"], 62);

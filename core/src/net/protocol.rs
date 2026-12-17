@@ -49,6 +49,11 @@ pub const CAP_WORK: &str = "work";
 /// agents (`LaunchOptions::custom`), which its board lists. From a main in
 /// `welcome.caps`: it starts one on itself or relays one to a machine that can.
 pub const CAP_CUSTOM_AGENTS: &str = "custom-agents";
+/// From an assistant in `hello`: it resumes and lists sessions with one of its
+/// custom agents (`custom` in Resume and ListResumable). Without it, it would
+/// read `~/.claude` and ignore the custom agent. From a main in `welcome.caps`:
+/// it resumes with one on itself or relays one to a machine that can.
+pub const CAP_CUSTOM_RESUME: &str = "custom-resume";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -277,8 +282,18 @@ pub enum CommandKind {
         /// Where to open it; None uses the Settings choice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminal: Option<crate::config::NewSessionTerminal>,
+        /// The custom agent (its id) to resume with; None is the built-in agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom: Option<String>,
     },
-    ListResumable { dir: String, #[serde(default)] agent: crate::model::Harness },
+    ListResumable {
+        dir: String,
+        #[serde(default)]
+        agent: crate::model::Harness,
+        /// The custom agent (its id) whose sessions to list; None is the built-in agent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        custom: Option<String>,
+    },
     History { session: String },
     /// The slash commands the session's agent offers there: the machine-wide
     /// ones plus its project's.
@@ -428,7 +443,7 @@ mod tests {
     #[test]
     fn a_card_says_live_only_when_it_is() {
         use crate::model::{Card, Harness, State};
-        let card = Card { session_id: "s1".into(), pid: 1, name: "s1".into(), cwd: "/x".into(), state: State::Idle, state_since: 0, snippet: String::new(), awaiting: None, has_inbox: false, harness: Harness::Kiro, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None };
+        let card = Card { session_id: "s1".into(), pid: 1, name: "s1".into(), cwd: "/x".into(), state: State::Idle, state_since: 0, snippet: String::new(), awaiting: None, has_inbox: false, harness: Harness::Kiro, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: None };
         let plain = serde_json::to_string(&card).unwrap();
         assert!(!plain.contains("live"), "{plain}");
         assert!(!serde_json::from_str::<Card>(&plain).unwrap().live, "a card without the field is not live");
@@ -485,16 +500,38 @@ mod tests {
     #[test]
     fn resume_without_an_agent_means_claude_code() {
         let k: CommandKind = serde_json::from_str(r#"{"kind":"resume","dir":"maya","session":"abc"}"#).unwrap();
-        assert_eq!(k, CommandKind::Resume { dir: "maya".into(), session: "abc".into(), agent: crate::model::Harness::ClaudeCode, terminal: None });
+        assert_eq!(k, CommandKind::Resume { dir: "maya".into(), session: "abc".into(), agent: crate::model::Harness::ClaudeCode, terminal: None, custom: None });
         let k: CommandKind = serde_json::from_str(r#"{"kind":"list_resumable","dir":"maya","agent":"grok"}"#).unwrap();
-        assert_eq!(k, CommandKind::ListResumable { dir: "maya".into(), agent: crate::model::Harness::Grok });
+        assert_eq!(k, CommandKind::ListResumable { dir: "maya".into(), agent: crate::model::Harness::Grok, custom: None });
+    }
+
+    #[test]
+    fn a_resume_with_a_custom_agent_round_trips() {
+        let old: CommandKind = serde_json::from_str(r#"{"kind":"resume","dir":"d","session":"s"}"#).unwrap();
+        assert!(matches!(old, CommandKind::Resume { custom: None, .. }));
+        let new = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: None, custom: Some("agent-1".into()) };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""custom":"agent-1""#), "{text}");
+        assert_eq!(serde_json::from_str::<CommandKind>(&text).unwrap(), new);
+        let none = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: None, custom: None };
+        assert!(!serde_json::to_string(&none).unwrap().contains("custom"));
+
+        let old: CommandKind = serde_json::from_str(r#"{"kind":"list_resumable","dir":"d"}"#).unwrap();
+        assert!(matches!(old, CommandKind::ListResumable { custom: None, .. }));
+        let new = CommandKind::ListResumable { dir: "d".into(), agent: Default::default(), custom: Some("agent-1".into()) };
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""custom":"agent-1""#), "{text}");
+        assert_eq!(serde_json::from_str::<CommandKind>(&text).unwrap(), new);
+        let none = CommandKind::ListResumable { dir: "d".into(), agent: Default::default(), custom: None };
+        assert!(!serde_json::to_string(&none).unwrap().contains("custom"));
+        assert_eq!(CAP_CUSTOM_RESUME, "custom-resume");
     }
 
     #[test]
     fn a_resume_without_a_terminal_reads_as_before_and_one_with_it_round_trips() {
         let old: CommandKind = serde_json::from_str(r#"{"kind":"resume","dir":"d","session":"s"}"#).unwrap();
         assert!(matches!(old, CommandKind::Resume { terminal: None, .. }));
-        let new = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: Some(crate::config::NewSessionTerminal::Native) };
+        let new = CommandKind::Resume { dir: "d".into(), session: "s".into(), agent: Default::default(), terminal: Some(crate::config::NewSessionTerminal::Native), custom: None };
         let back: CommandKind = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back, new);
     }
@@ -559,7 +596,7 @@ mod tests {
     #[test]
     fn a_card_from_an_agent_this_maya_does_not_know_still_decodes() {
         use crate::model::{Card, Harness, State};
-        let card = Card { session_id: "s1".into(), pid: 1, name: "s1".into(), cwd: "/x".into(), state: State::Idle, state_since: 0, snippet: String::new(), awaiting: None, has_inbox: false, harness: Harness::Kiro, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None };
+        let card = Card { session_id: "s1".into(), pid: 1, name: "s1".into(), cwd: "/x".into(), state: State::Idle, state_since: 0, snippet: String::new(), awaiting: None, has_inbox: false, harness: Harness::Kiro, pr: None, context: None, machine: None, machine_address: None, machine_platform: None, terminal: None, stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: None };
         let text = encode(&Up::Board { cards: vec![card], dirs: vec![], agents: None, remembered: None, custom_agents: None }).replace("\"harness\":\"kiro\"", "\"harness\":\"future-agent\"");
         let Up::Board { cards, .. } = decode_up(&text).unwrap() else { panic!() };
         assert_eq!(cards[0].harness, Harness::Other);
@@ -768,7 +805,7 @@ mod tests {
     }
 
     fn was(id: &str) -> crate::remembered::Remembered {
-        crate::remembered::Remembered { agent: crate::model::Harness::ClaudeCode, session_id: id.into(), dir: "/Users/x/dev/calibre".into(), name: "calibre-88".into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false }
+        crate::remembered::Remembered { agent: crate::model::Harness::ClaudeCode, session_id: id.into(), dir: "/Users/x/dev/calibre".into(), name: "calibre-88".into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false, config_dir: None }
     }
 
     #[test]

@@ -114,7 +114,7 @@ use config::Config;
 use listener::VoiceState;
 use maya_core::agents;
 use maya_core::config::GitProvider;
-use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_start, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agents_reply, check_remote_agent, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, machines_of, remote_attachments, AgentsReply, MachineInfo, ROUTE_TIMEOUT};
 use model::{Card, Harness};
 use net::merge;
 use net::protocol::CommandKind;
@@ -345,6 +345,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_WORK.to_string());
         // A custom agent's start: on this machine, or relayed to one that can.
         caps.push(net::protocol::CAP_CUSTOM_AGENTS.to_string());
+        // A custom agent's resume: on this machine, or relayed to one that can.
+        caps.push(net::protocol::CAP_CUSTOM_RESUME.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -628,9 +630,8 @@ fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<S
     ca::check_command(&shell, &command, ca::SHELL_TIMEOUT)?;
     let claude = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
     let found = if kind == Harness::ClaudeCode { ca::probe_config_dir(&shell, &command, ca::SHELL_TIMEOUT) } else { None };
-    let note = ca::board_note(&command, found.as_deref(), &claude);
-    // A folder that is the Claude dir itself needs no note, and is not kept.
-    let config_dir = if note.is_some() { found } else { None };
+    // The Claude dir itself is not kept: the board reads it anyway.
+    let config_dir = ca::own_config_dir(found, &claude);
     let mut saved = None;
     let mut failed = None;
     update_config(&app, |c| match ca::add(c, &command, kind, config_dir, now_ms()) {
@@ -638,7 +639,18 @@ fn save_custom_agent(app: AppHandle, command: String, kind: Harness) -> Result<S
         Err(e) => failed = Some(e),
     })?;
     match (saved, failed) {
-        (Some(agent), _) => Ok(SavedCustomAgent { agent, note }),
+        (Some(agent), _) => {
+            // A folder of its own gets Maya's hooks when they are on in ~/.claude.
+            let note = ca::usable_config_dir(&agent, &claude).and_then(|dir| {
+                if !matches!(hook_install::status(&claude), Ok(true)) {
+                    return None;
+                }
+                hook_install::install_in_folder(&dir)
+                    .err()
+                    .map(|e| format!("Maya could not add her hooks to {}: {e}", dir.display()))
+            });
+            Ok(SavedCustomAgent { agent, note })
+        }
         (None, e) => Err(e.unwrap_or_else(|| "Could not save the agent.".to_string())),
     }
 }
@@ -1966,30 +1978,33 @@ fn is_local(machine: &Option<String>) -> bool {
 
 /// Past sessions of a project folder for `agent`, newest first, with running ones marked.
 #[tauri::command(async)]
-fn list_resumable_sessions(app: AppHandle, state: TauriState<AppState>, dir: String, machine: Option<String>, agent: Option<Harness>) -> Result<Vec<resume::ResumableSession>, String> {
+fn list_resumable_sessions(app: AppHandle, state: TauriState<AppState>, dir: String, machine: Option<String>, agent: Option<Harness>, custom: Option<String>) -> Result<Vec<resume::ResumableSession>, String> {
     let agent = agent.unwrap_or_default();
     if !is_local(&machine) {
         let machine = machine.unwrap();
-        check_remote_agent(agent, &merge::agents_of(&remote_boards(&state), &machine), &machine)?;
-        return route_data(&app, &machine, CommandKind::ListResumable { dir, agent });
+        let boards = remote_boards(&state);
+        check_remote_agent(agent, &merge::agents_of(&boards, &machine), &machine)?;
+        check_remote_resume(custom.as_deref(), &merge::custom_agents_of(&boards, &machine), merge::custom_resume_of(&boards, &machine), &machine)?;
+        return route_data(&app, &machine, CommandKind::ListResumable { dir, agent, custom });
     }
-    actions::list_resumable_sessions(&local(&state), agent, &dir)
+    actions::list_resumable_sessions(&local(&state), agent, custom.as_deref(), &dir)
 }
 
 /// Opens a terminal in the folder resuming the session with `agent`.
 /// Returns the Native terminal it runs in when it runs in one, for the page
 /// to open at once.
 #[tauri::command(async)]
-fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, session_id: String, machine: Option<String>, agent: Option<Harness>, terminal: Option<config::NewSessionTerminal>) -> Result<Option<u64>, String> {
+fn resume_session(app: AppHandle, state: TauriState<AppState>, dir: String, session_id: String, machine: Option<String>, agent: Option<Harness>, custom: Option<String>, terminal: Option<config::NewSessionTerminal>) -> Result<Option<u64>, String> {
     let agent = agent.unwrap_or_default();
     if !is_local(&machine) {
         let machine = machine.unwrap();
         let boards = remote_boards(&state);
         check_remote_agent(agent, &merge::agents_of(&boards, &machine), &machine)?;
+        check_remote_resume(custom.as_deref(), &merge::custom_agents_of(&boards, &machine), merge::custom_resume_of(&boards, &machine), &machine)?;
         check_remote_terminal(terminal, &merge::terminal_choices_of(&boards, &machine), merge::is_connected(&boards, &machine), &machine)?;
-        return route_done(&app, &machine, CommandKind::Resume { dir, session: session_id, agent, terminal }).map(|()| None);
+        return route_done(&app, &machine, CommandKind::Resume { dir, session: session_id, agent, terminal, custom }).map(|()| None);
     }
-    let (resumed, native_term) = native::route::opening(|| open_with_pick(terminal, || actions::resume_session(&local(&state), agent, &dir, &session_id)));
+    let (resumed, native_term) = native::route::opening(|| open_with_pick(terminal, || actions::resume_session(&local(&state), agent, custom.as_deref(), &dir, &session_id)));
     resumed.map(|()| native_term)
 }
 
@@ -2023,7 +2038,7 @@ fn list_agents(state: TauriState<AppState>, machine: Option<String>) -> AgentsRe
     let remote = if local { None } else { merge::agents_of(&boards, name) };
     let terminals = if local { Some(maya_core::terminal_choice::local(saved_new_session_terminal())) } else { merge::terminal_choices_of(&boards, name) };
     let custom = if local { state.store.lock().unwrap().config.custom_agents.clone() } else { merge::custom_agents_of(&boards, name).unwrap_or_default() };
-    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current, custom)
+    agents_reply(local, remote, !local && merge::worktrees_of(&boards, name), terminals, agents::current, custom, local || merge::custom_resume_of(&boards, name))
 }
 
 /// A session just started, and the Native terminal it runs in when it runs
@@ -2148,24 +2163,41 @@ fn remove_codex_hook() -> Result<bool, String> {
     maya_core::codex_hooks::remove_from(&maya_core::codex_hooks::dir())
 }
 
+/// `~/.claude` and every custom agent's config folder, read under the lock
+/// and returned so the file work runs outside it.
+fn hook_dirs(state: &AppState) -> (std::path::PathBuf, Vec<std::path::PathBuf>) {
+    let store = state.store.lock().unwrap();
+    (store.claude_dir().to_path_buf(), store.config_dirs())
+}
+
 #[tauri::command(async)]
 fn hook_status(state: TauriState<AppState>) -> Result<bool, String> {
-    let dir = state.store.lock().unwrap().claude_dir().to_path_buf();
-    hook_install::status(&dir)
+    let (dir, folders) = hook_dirs(&state);
+    if !hook_install::status(&dir)? {
+        return Ok(false);
+    }
+    // A custom folder with an unreadable settings.json counts as not installed.
+    Ok(folders.iter().all(|f| hook_install::status(f) == Ok(true)))
 }
 
 #[tauri::command(async)]
 fn install_hook(state: TauriState<AppState>) -> Result<bool, String> {
-    let dir = state.store.lock().unwrap().claude_dir().to_path_buf();
+    let (dir, folders) = hook_dirs(&state);
     hook_install::install_to(&dir)?;
-    hook_install::status(&dir)
+    for f in &folders {
+        hook_install::install_in_folder(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    hook_status(state)
 }
 
 #[tauri::command(async)]
 fn remove_hook(state: TauriState<AppState>) -> Result<bool, String> {
-    let dir = state.store.lock().unwrap().claude_dir().to_path_buf();
+    let (dir, folders) = hook_dirs(&state);
     hook_install::remove_from(&dir)?;
-    hook_install::status(&dir)
+    for f in folders.iter().filter(|f| f.join("settings.json").exists()) {
+        hook_install::remove_from(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    }
+    hook_status(state)
 }
 
 #[tauri::command(async)]
@@ -2628,6 +2660,17 @@ pub fn run() {
                 quit_guard::guard_terminate(app.handle());
                 quit_guard::watch_power_off();
             }
+            // Agents saved before hooks reached their folders get them now,
+            // when ~/.claude has them. File work, so off the setup thread.
+            let hooks_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                let (dir, folders) = hook_dirs(&hooks_handle.state::<AppState>());
+                for f in hook_install::folders_missing_hooks(&dir, &folders) {
+                    if let Err(e) = hook_install::install_in_folder(&f) {
+                        maya_core::log::line("hooks", format!("could not add Maya's hooks to {}: {e}", f.display()));
+                    }
+                }
+            });
             // Starts the agents' first listing, so the start form finds it ready.
             let _ = agents::snapshot();
             let handle = app.handle().clone();
@@ -2830,7 +2873,7 @@ mod route_tests {
             machine: Some("laptop".into()),
             machine_address: None, machine_platform: None,
             terminal: None,
-            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None };
+            stale: false, model: None, branch: None, brain: false, native: false, shell: false, usage: None, limits: None, status_line: None, live: false, transcript_size: None, config_dir: None };
         assert_eq!(pr_link(&card(" https://github.com/o/r/pull/7 ")), Ok("https://github.com/o/r/pull/7".to_string()));
         assert_eq!(pr_link(&card("file:///Applications/Calculator.app")).unwrap_err(), "That pull request's link is not a web address.");
         assert_eq!(pr_link(&card("/Applications/Calculator.app")).unwrap_err(), "That pull request's link is not a web address.");
@@ -3008,14 +3051,14 @@ mod route_tests {
 
     #[test]
     fn an_older_remote_offers_claude_and_no_name() {
-        let r = agents_reply(false, None, false, None, || panic!("not local"), vec![]);
+        let r = agents_reply(false, None, false, None, || panic!("not local"), vec![], false);
         assert_eq!(r.agents, vec![maya_core::agents::claude()]);
         assert!(!r.names);
-        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"), vec![]);
+        let r = agents_reply(false, Some(vec![maya_core::agents::claude(), maya_core::agents::info_for(Harness::Grok, None)]), false, None, || panic!("not local"), vec![], false);
         assert_eq!(r.agents.len(), 2);
         assert!(r.names);
-        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()], vec![]).names);
-        assert!(agents_reply(false, None, true, None, || panic!("not local"), vec![]).worktrees);
+        assert!(agents_reply(true, None, false, None, || vec![maya_core::agents::claude()], vec![], false).names);
+        assert!(agents_reply(false, None, true, None, || panic!("not local"), vec![], false).worktrees);
     }
 
     #[test]

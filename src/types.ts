@@ -34,10 +34,10 @@ export interface CustomAgent {
   configDir?: string;
 }
 
-/** What `save_custom_agent` returns: the agent, and a note when its sessions will not show on the board. */
+/** What `save_custom_agent` returns: the agent, and a note when Maya could not add her hooks to its config folder. */
 export interface SavedCustomAgent {
   agent: CustomAgent;
-  note?: string;
+  note?: string | null;
 }
 
 export type GitProvider = "github" | "gitlab";

@@ -52,6 +52,9 @@ pub struct AgentsReply {
     /// The machine's custom agents; an older Maya sends none, and cannot start one.
     #[serde(default)]
     pub custom: Vec<CustomAgent>,
+    /// Whether the machine resumes with a custom agent; an older Maya does not.
+    #[serde(default)]
+    pub custom_resume: bool,
 }
 
 /// Reads and base64-encodes local files for a remote reply's attachments;
@@ -82,14 +85,15 @@ pub fn remote_attachments(paths: &[String]) -> Result<Vec<Attachment>, String> {
 /// Claude Code and ignores a name. Locally, `local_list` is asked and a
 /// worktree is always possible; a remote says so in `remote_worktrees`.
 /// `custom` is the machine's custom agents: the config's locally, the
-/// board's for a remote (empty for an older Maya).
-pub fn agents_reply(local: bool, remote: Option<Vec<AgentInfo>>, remote_worktrees: bool, terminals: Option<TerminalChoices>, local_list: impl FnOnce() -> Vec<AgentInfo>, custom: Vec<CustomAgent>) -> AgentsReply {
+/// board's for a remote (empty for an older Maya). `custom_resume` is true
+/// locally and the cap's presence for a remote.
+pub fn agents_reply(local: bool, remote: Option<Vec<AgentInfo>>, remote_worktrees: bool, terminals: Option<TerminalChoices>, local_list: impl FnOnce() -> Vec<AgentInfo>, custom: Vec<CustomAgent>, custom_resume: bool) -> AgentsReply {
     if local {
-        return AgentsReply { agents: local_list(), names: true, worktrees: true, terminals, custom };
+        return AgentsReply { agents: local_list(), names: true, worktrees: true, terminals, custom, custom_resume };
     }
     match remote {
-        Some(agents) => AgentsReply { agents, names: true, worktrees: remote_worktrees, terminals, custom },
-        None => AgentsReply { agents: vec![agents::claude()], names: false, worktrees: remote_worktrees, terminals, custom },
+        Some(agents) => AgentsReply { agents, names: true, worktrees: remote_worktrees, terminals, custom, custom_resume },
+        None => AgentsReply { agents: vec![agents::claude()], names: false, worktrees: remote_worktrees, terminals, custom, custom_resume },
     }
 }
 
@@ -111,6 +115,17 @@ pub fn check_remote_custom(custom: Option<&str>, remote: &Option<Vec<CustomAgent
         Some(list) if !list.iter().any(|a| a.id == id) => Err(format!("That custom agent is not on {machine}.")),
         Some(_) => Ok(()),
     }
+}
+
+/// An older Maya ignores `custom` in a Resume and reads `~/.claude`: refuse instead.
+pub fn check_remote_resume(custom: Option<&str>, remote_custom: &Option<Vec<CustomAgent>>, can: bool, machine: &str) -> Result<(), String> {
+    if custom.is_none() {
+        return Ok(());
+    }
+    if !can {
+        return Err(format!("{machine} runs an older Maya that cannot resume with custom agents."));
+    }
+    check_remote_custom(custom, remote_custom, machine)
 }
 
 /// An older Maya ignores the agent and starts Claude Code: refuse instead.
@@ -200,8 +215,8 @@ mod tests {
         use crate::launch::LaunchOptions;
         assert_eq!(target_of(&CommandKind::Reply { session: "s1".into(), text: "hi".into(), attachments: vec![] }), Target::Session("s1".into()));
         assert_eq!(target_of(&CommandKind::History { session: "s2".into() }), Target::Session("s2".into()));
-        assert_eq!(target_of(&CommandKind::ListResumable { dir: "/d".into(), agent: Harness::Codex }), Target::Machine);
-        assert_eq!(agent_of(&CommandKind::ListResumable { dir: "/d".into(), agent: Harness::Codex }), Some(Harness::Codex));
+        assert_eq!(target_of(&CommandKind::ListResumable { dir: "/d".into(), agent: Harness::Codex, custom: None }), Target::Machine);
+        assert_eq!(agent_of(&CommandKind::ListResumable { dir: "/d".into(), agent: Harness::Codex, custom: None }), Some(Harness::Codex));
         let options = LaunchOptions { agent: Harness::Kiro, ..Default::default() };
         assert_eq!(agent_of(&CommandKind::Start { dir: None, prompt: "go".into(), options }), Some(Harness::Kiro));
         assert_eq!(agent_of(&CommandKind::Compact { session: "s1".into() }), None);
@@ -276,17 +291,17 @@ mod tests {
 
     #[test]
     fn an_older_remote_starts_claude_code_only_and_ignores_names() {
-        let reply = agents_reply(false, None, false, None, Vec::new, vec![]);
+        let reply = agents_reply(false, None, false, None, Vec::new, vec![], false);
         assert_eq!(reply.agents.len(), 1);
         assert_eq!(reply.agents[0].harness, Harness::ClaudeCode);
         assert!(!reply.names);
         assert!(!reply.worktrees);
-        let reply = agents_reply(false, Some(vec![agent(Harness::Codex)]), false, None, Vec::new, vec![]);
+        let reply = agents_reply(false, Some(vec![agent(Harness::Codex)]), false, None, Vec::new, vec![], false);
         assert_eq!(reply.agents[0].harness, Harness::Codex);
         assert!(reply.names);
         assert!(!reply.worktrees);
-        assert!(agents_reply(false, Some(vec![agent(Harness::Codex)]), true, None, Vec::new, vec![]).worktrees);
-        let reply = agents_reply(true, None, false, None, || vec![agent(Harness::Kiro)], vec![]);
+        assert!(agents_reply(false, Some(vec![agent(Harness::Codex)]), true, None, Vec::new, vec![], false).worktrees);
+        let reply = agents_reply(true, None, false, None, || vec![agent(Harness::Kiro)], vec![], false);
         assert_eq!(reply.agents[0].harness, Harness::Kiro);
         assert!(reply.names);
         assert!(reply.worktrees);
@@ -314,7 +329,7 @@ mod tests {
     #[test]
     fn check_remote_commands_refuses_only_a_connected_older_maya() {
         use super::super::merge::RemoteBoard;
-        let board = |machine: &str, connected: bool, commands: Option<Vec<crate::commands::AgentCommands>>| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands, received_at: 0, connected, custom_agents: None };
+        let board = |machine: &str, connected: bool, commands: Option<Vec<crate::commands::AgentCommands>>| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands, received_at: 0, connected, custom_agents: None, custom_resume: false };
         let boards = vec![board("old", true, None), board("away", false, None), board("new", true, Some(vec![]))];
         assert_eq!(check_remote_commands(&boards, "old"), Err(NO_COMMANDS.into()));
         assert_eq!(check_remote_commands(&boards, "away"), Ok(()), "not connected: routing says so");
@@ -330,7 +345,7 @@ mod tests {
     #[test]
     fn a_local_agents_reply_carries_this_machine_s_terminals() {
         let t = crate::terminal_choice::describe("macos", crate::config::NewSessionTerminal::Iterm);
-        assert_eq!(agents_reply(true, None, false, Some(t.clone()), Vec::new, vec![]).terminals, Some(t));
+        assert_eq!(agents_reply(true, None, false, Some(t.clone()), Vec::new, vec![], false).terminals, Some(t));
     }
 
     #[test]
@@ -377,13 +392,32 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_resume_needs_the_assistant_to_say_it_can() {
+        assert_eq!(check_remote_resume(Some("agent-1"), &Some(vec![max()]), false, "laptop").unwrap_err(), "laptop runs an older Maya that cannot resume with custom agents.");
+        assert!(check_remote_resume(Some("agent-1"), &Some(vec![max()]), true, "laptop").is_ok());
+        assert_eq!(check_remote_resume(Some("agent-9"), &Some(vec![max()]), true, "laptop").unwrap_err(), "That custom agent is not on laptop.");
+        assert!(check_remote_resume(None, &None, false, "laptop").is_ok());
+        assert!(check_remote_resume(None, &Some(vec![]), true, "laptop").is_ok());
+    }
+
+    #[test]
+    fn agents_reply_carries_the_custom_resume_flag() {
+        assert!(agents_reply(true, None, false, None, Vec::new, vec![], true).custom_resume);
+        assert!(!agents_reply(false, None, false, None, Vec::new, vec![], false).custom_resume);
+        let reply: AgentsReply = serde_json::from_str(r#"{"agents":[],"names":true}"#).unwrap();
+        assert!(!reply.custom_resume, "an older main resumes with none");
+        let text = serde_json::to_string(&agents_reply(true, None, false, None, Vec::new, vec![], true)).unwrap();
+        assert!(text.contains(r#""customResume":true"#), "{text}");
+    }
+
+    #[test]
     fn agents_reply_carries_the_custom_agents() {
-        assert_eq!(agents_reply(true, None, false, None, Vec::new, vec![max()]).custom, vec![max()]);
-        assert_eq!(agents_reply(false, Some(vec![agent(Harness::Codex)]), false, None, Vec::new, vec![max()]).custom, vec![max()]);
-        assert_eq!(agents_reply(false, None, false, None, Vec::new, vec![]).custom, vec![]);
+        assert_eq!(agents_reply(true, None, false, None, Vec::new, vec![max()], true).custom, vec![max()]);
+        assert_eq!(agents_reply(false, Some(vec![agent(Harness::Codex)]), false, None, Vec::new, vec![max()], true).custom, vec![max()]);
+        assert_eq!(agents_reply(false, None, false, None, Vec::new, vec![], false).custom, vec![]);
         let reply: AgentsReply = serde_json::from_str(r#"{"agents":[],"names":true}"#).unwrap();
         assert_eq!(reply.custom, vec![], "an older main lists none");
-        let text = serde_json::to_string(&agents_reply(true, None, false, None, Vec::new, vec![max()])).unwrap();
+        let text = serde_json::to_string(&agents_reply(true, None, false, None, Vec::new, vec![max()], true)).unwrap();
         assert!(text.contains(r#""custom":[{"id":"agent-1","command":"claude-max","kind":"claude-code"}]"#), "{text}");
     }
 
