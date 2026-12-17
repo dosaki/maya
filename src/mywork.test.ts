@@ -456,12 +456,36 @@ describe("renderMyWork", () => {
   it("snooze sends work_due with the chosen time", async () => {
     const d = deps();
     renderMyWork(root, view({ actions: [item("a", { due: NOW - 1000 })] }), [], NOW, d);
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
     row("action:a").querySelector<HTMLButtonElement>("[data-snooze='1h']")!.click();
     expect(d.invoke).toHaveBeenCalledWith("work_due", { id: "a", due: NOW + 3_600_000 });
     await flush();
     row("action:a").querySelector<HTMLButtonElement>("[data-snooze=tomorrow]")!.click();
     const t = new Date(NOW);
     expect(d.invoke).toHaveBeenLastCalledWith("work_due", { id: "a", due: new Date(t.getFullYear(), t.getMonth(), t.getDate() + 1, 9, 0).getTime() });
+    vi.restoreAllMocks();
+  });
+
+  it("snooze counts from the click, not from the last paint", () => {
+    const d = deps();
+    renderMyWork(root, view({ actions: [item("a", { due: NOW - 1000 })] }), [], NOW, d);
+    const later = NOW + 3 * 3_600_000;
+    const spy = vi.spyOn(Date, "now").mockReturnValue(later);
+    try {
+      row("action:a").querySelector<HTMLButtonElement>("[data-snooze='15m']")!.click();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(d.invoke).toHaveBeenCalledWith("work_due", { id: "a", due: later + 15 * 60_000 });
+  });
+
+  it("saving an untouched due time sends the stored one, seconds and all", async () => {
+    const d = deps();
+    const due = new Date(2026, 11, 18, 15, 0, 42, 500).getTime();
+    renderMyWork(root, view({ actions: [item("a", { due })] }), [], NOW, d);
+    row("action:a").querySelector<HTMLButtonElement>("[aria-label=Edit]")!.click();
+    row("action:a").querySelector<HTMLButtonElement>("[data-action=todo-save]")!.click();
+    expect(d.invoke).toHaveBeenCalledWith("work_edit", expect.objectContaining({ id: "a", due }));
   });
 
   it("the edit form sets and clears the due time", async () => {

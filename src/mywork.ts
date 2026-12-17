@@ -751,7 +751,11 @@ async function addItem(root: HTMLElement, page: Page): Promise<void> {
 }
 
 async function saveEdit(root: HTMLElement, page: Page, r: TodoRow, form: Element): Promise<void> {
-  const args = { id: r.actionId, title: field(form, "title")?.trim() ?? "", detail: given(field(form, "detail")), link: given(field(form, "link")), due: fromInputValue(field(form, "due") ?? "") };
+  const typed = field(form, "due") ?? "";
+  // The box shows minutes; an untouched one keeps the stored time, seconds and all, so the reminder is not fired again.
+  const stored = page.view?.snapshot.actions.find((a) => a.id === r.actionId)?.due ?? null;
+  const due = stored != null && typed === toInputValue(stored) ? stored : fromInputValue(typed);
+  const args = { id: r.actionId, title: field(form, "title")?.trim() ?? "", detail: given(field(form, "detail")), link: given(field(form, "link")), due };
   if (await run(root, page, r.key, `work-save:${r.key}`, "work_edit", args)) {
     page.ui.editing = null;
     paint(root, page);
@@ -802,7 +806,7 @@ function onClick(root: HTMLElement, page: Page, target: Element): void {
       if (r.actionId) void run(root, page, r.key, waiting, "work_close", { id: r.actionId, how: "done" }, { overlay: [r.actionId, "done"] });
       return;
     case "todo-snooze": {
-      const choice = snoozeChoices(page.now).find((c) => c.key === control.dataset.snooze);
+      const choice = snoozeChoices(Date.now()).find((c) => c.key === control.dataset.snooze);
       if (r.actionId && choice) void run(root, page, r.key, waiting, "work_due", { id: r.actionId, due: choice.due });
       return;
     }
