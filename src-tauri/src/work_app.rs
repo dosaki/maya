@@ -318,7 +318,7 @@ fn handover_ops(file: &WorkFile) -> Vec<Op> {
             id: i.id.clone(),
             at: i.created_at,
             by: i.created_by.clone(),
-            kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone(), title_by: (i.title_by != i.created_by).then(|| i.title_by.clone()), due: None },
+            kind: OpKind::Add { title: i.title.clone(), detail: i.detail.clone(), link: i.link.clone(), source: i.source.clone(), title_by: (i.title_by != i.created_by).then(|| i.title_by.clone()), due: i.due },
             origin: None,
         })
         .collect()
@@ -1234,7 +1234,7 @@ mod tests {
             created_at,
             updated_at: created_at,
             closed: closed.then(|| maya_core::work::action::Closed { how: maya_core::work::action::CloseHow::Done, by: CreatedBy::You, at: created_at + 1 }),
-            due: None,
+            due: Some(created_at * 1_000),
         }
     }
 
@@ -1244,12 +1244,13 @@ mod tests {
         let ops = handover_ops(&file);
         assert_eq!(ops.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["early", "late"], "open items, oldest first, by their own ids");
         let item = &file.items[2];
-        assert_eq!(ops[0], Op { id: "early".into(), at: 10, by: item.created_by.clone(), kind: OpKind::Add { title: "First".into(), detail: item.detail.clone(), link: item.link.clone(), source: item.source.clone(), title_by: None, due: None }, origin: None });
+        assert_eq!(ops[0], Op { id: "early".into(), at: 10, by: item.created_by.clone(), kind: OpKind::Add { title: "First".into(), detail: item.detail.clone(), link: item.link.clone(), source: item.source.clone(), title_by: None, due: Some(10_000) }, origin: None });
         // The main applies it once, and a repeat finds the same item.
         let mut main = WorkFile::default();
         let first = maya_core::work::action::apply(&mut main, &ops[0], 99).unwrap();
         assert_eq!(maya_core::work::action::apply(&mut main, &ops[0], 100).unwrap(), first);
         assert_eq!((first.id.as_str(), first.created_by.clone(), first.source.clone()), ("early", item.created_by.clone(), item.source.clone()));
+        assert_eq!(first.due, Some(10_000), "the due time survives the hand-over");
         // A main's copy is not handed back.
         assert!(handover_ops(&WorkFile { mirrored: true, ..file }).is_empty());
     }
