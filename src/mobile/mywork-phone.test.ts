@@ -163,7 +163,9 @@ describe("My Work on the phone", () => {
   it("snooze on the phone sends work_due", async () => {
     const d = deps();
     renderMyWork(root, view({ actions: [item("a", { due: NOW - 1000 })] }), [], NOW, d, { layout: "phone" });
+    const spy = vi.spyOn(Date, "now").mockReturnValue(NOW);
     root.querySelector<HTMLButtonElement>("[data-snooze='15m']")!.click();
+    spy.mockRestore();
     await flush();
     expect(d.invoke).toHaveBeenCalledWith("work_due", { id: "a", due: NOW + 15 * 60_000 });
   });
