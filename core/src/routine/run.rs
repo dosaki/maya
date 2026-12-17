@@ -7,7 +7,7 @@ use crate::launch::{clean_env, final_text};
 use crate::model::Harness;
 use crate::program::{kill_tree, own_session, Program};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -215,30 +215,75 @@ fn limit_text(limit: Duration) -> String {
     format!("{minutes} minute{}", if minutes == 1 { "" } else { "s" })
 }
 
+/// Makes `dir` and the folders above it, and leaves `dir` readable by its
+/// owner only on Unix.
+fn private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Creates (or empties) the log, readable by its owner only on Unix.
+fn create_log(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let f = options.open(path)?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
+}
+
+/// Once the agent has exited: ends what it left running in its process
+/// group. Only for a child `run` made lead a session (and group) of its own:
+/// any other child's group may be Maya's.
+fn end_group(child: &std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: signals the run's own process group, which the agent led.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    #[cfg(not(unix))]
+    let _ = child;
+}
+
 /// Runs the agent once, unattended, in `spec.cwd`: its output (stdout and
 /// stderr) goes to `spec.log`. At the time limit, or when `stop` is set, the
-/// agent and everything it started are killed. Creates the work folder and
-/// the log's folder.
+/// agent and everything it started are killed; when it exits, what it left
+/// in its process group is. Creates the work folder, and the log's folder
+/// and the one above it (`<id>/logs/`, `<id>/`) private to the user.
 pub fn run(spec: &RunSpec, stop: &AtomicBool) -> Finished {
     let failed = |e: String| Finished::ended(Outcome::Failed, Some(e));
     let a = match args(spec.agent, spec.model.as_deref(), &spec.name, &spec.prompt, spec.mcp.as_ref()) {
         Ok(a) => a,
         Err(e) => return failed(e),
     };
+    if let Some(logs) = spec.log.parent() {
+        for dir in [logs.parent(), Some(logs)].into_iter().flatten().filter(|d| !d.as_os_str().is_empty()) {
+            if let Err(e) = private_dir(dir) {
+                return failed(format!("Could not create {}: {e}", dir.display()));
+            }
+        }
+    }
     if let Err(e) = std::fs::create_dir_all(&spec.cwd) {
         return failed(format!("Could not create {}: {e}", spec.cwd.display()));
     }
-    if let Some(dir) = spec.log.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            return failed(format!("Could not create {}: {e}", dir.display()));
-        }
-    }
-    let (out, err) = match std::fs::File::create(&spec.log).and_then(|f| Ok((f.try_clone()?, f))) {
+    let (out, err) = match create_log(&spec.log).and_then(|f| Ok((f.try_clone()?, f))) {
         Ok(files) => files,
         Err(e) => return failed(format!("Could not write the log {}: {e}", spec.log.display())),
     };
     let mut cmd = spec.program.command();
-    // A shell program already leads a session of its own.
+    // A shell program already leads a session of its own; a binary is made to,
+    // so that `kill_tree` and `end_group` reach what it starts.
     if matches!(spec.program, Program::Binary(_)) {
         own_session(&mut cmd);
     }
@@ -261,20 +306,21 @@ pub fn run(spec: &RunSpec, stop: &AtomicBool) -> Finished {
         });
     }
     let deadline = Instant::now() + spec.limit;
+    let read_log = || String::from_utf8_lossy(&std::fs::read(&spec.log).unwrap_or_default()).into_owned();
+    // Ended early: keeps what the agent reported so far (a summary, a cost).
+    let cut_short = |child: &mut std::process::Child, outcome: Outcome, error: Option<String>| {
+        kill_tree(child);
+        let (summary, cost_usd, _) = outcome_of(spec.agent, spec.program.after_start(&read_log()));
+        Finished { summary, cost_usd, ..Finished::ended(outcome, error) }
+    };
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                spec.program.end_leftovers(&child);
+                end_group(&child);
                 break status;
             }
-            Ok(None) if stop.load(Ordering::SeqCst) => {
-                kill_tree(&mut child);
-                return Finished::ended(Outcome::Stopped, None);
-            }
-            Ok(None) if Instant::now() >= deadline => {
-                kill_tree(&mut child);
-                return Finished::ended(Outcome::TimedOut, Some(format!("It ran past its time limit of {}.", limit_text(spec.limit))));
-            }
+            Ok(None) if stop.load(Ordering::SeqCst) => return cut_short(&mut child, Outcome::Stopped, None),
+            Ok(None) if Instant::now() >= deadline => return cut_short(&mut child, Outcome::TimedOut, Some(format!("It ran past its time limit of {}.", limit_text(spec.limit)))),
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => {
                 kill_tree(&mut child);
@@ -282,15 +328,16 @@ pub fn run(spec: &RunSpec, stop: &AtomicBool) -> Finished {
             }
         }
     };
-    let log = String::from_utf8_lossy(&std::fs::read(&spec.log).unwrap_or_default()).into_owned();
+    let log = read_log();
     let (summary, cost_usd, result) = outcome_of(spec.agent, spec.program.after_start(&log));
     let last_line = log.lines().rev().map(str::trim).find(|l| !l.is_empty() && !crate::program::is_shell_noise(l));
+    // A plain last line is the agent's own message (such as "not signed in"); a JSON one is protocol.
+    let plain_line = last_line.filter(|l| !l.starts_with('{'));
     let error = match (status.success(), result) {
         (true, Ok(())) => return Finished { outcome: Outcome::Done, summary, cost_usd, error: None },
         (true, Err(e)) => e,
-        // The agent's error, unless it ended with a plain line of its own (such as "not signed in").
-        (false, Err(e)) if last_line.is_none_or(|l| l.starts_with('{')) => e,
-        (false, _) => last_line.map(str::to_string).unwrap_or_else(|| format!("The agent ended with {status}.")),
+        (false, Err(e)) if plain_line.is_none() && last_line.is_some() => e,
+        (false, _) => plain_line.map(str::to_string).unwrap_or_else(|| format!("The agent ended with {status}.")),
     };
     Finished { outcome: Outcome::Failed, summary: None, cost_usd, error: Some(clip(&error)) }
 }
@@ -467,6 +514,81 @@ mod tests {
             s.env.push(("HOME".into(), d.path().to_string_lossy().into_owned()));
             let f = run(&s, &AtomicBool::new(false));
             assert_eq!(f, Finished { outcome: Outcome::Done, summary: Some("Shell ok.".into()), cost_usd: None, error: None });
+        }
+
+        #[test]
+        fn a_finished_run_leaves_nothing_behind() {
+            let d = tempfile::tempdir().unwrap();
+            let s = spec(d.path(), "#!/bin/sh\nsleep 60 &\necho $! > \"$PIDFILE\"\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"Ok.\"}'\nexit 0\n", Duration::from_secs(30));
+            let f = run(&s, &AtomicBool::new(false));
+            assert_eq!(f.outcome, Outcome::Done);
+            let pid: i32 = std::fs::read_to_string(d.path().join("pid")).unwrap().trim().parse().unwrap();
+            assert!(gone(pid), "the background sleep {pid} outlived the run");
+        }
+
+        #[test]
+        fn the_log_and_its_folders_are_private() {
+            use std::os::unix::fs::PermissionsExt;
+            let d = tempfile::tempdir().unwrap();
+            let s = spec(d.path(), "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"Ok.\"}'\n", Duration::from_secs(30));
+            run(&s, &AtomicBool::new(false));
+            let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            let logs = s.log.parent().unwrap();
+            assert_eq!(mode(&s.log), 0o600);
+            assert_eq!(mode(logs), 0o700);
+            assert_eq!(mode(logs.parent().unwrap()), 0o700);
+        }
+
+        #[test]
+        fn a_failing_exit_after_a_json_line_names_the_status() {
+            let d = tempfile::tempdir().unwrap();
+            let s = spec(d.path(), "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"Ok.\"}'\nexit 2\n", Duration::from_secs(30));
+            let f = run(&s, &AtomicBool::new(false));
+            assert_eq!(f.outcome, Outcome::Failed);
+            assert_eq!(f.error.as_deref(), Some("The agent ended with exit status: 2."));
+        }
+
+        #[test]
+        fn a_stopped_run_keeps_what_the_agent_reported() {
+            let d = tempfile::tempdir().unwrap();
+            let s = spec(d.path(), "#!/bin/sh\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"Half done.\",\"total_cost_usd\":0.1}'\nsleep 30\n", Duration::from_secs(60));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (flag, log) = (stop.clone(), s.log.clone());
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while !std::fs::read_to_string(&log).unwrap_or_default().contains("Half done") && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                flag.store(true, Ordering::SeqCst);
+            });
+            let f = run(&s, &stop);
+            assert_eq!(f, Finished { outcome: Outcome::Stopped, summary: Some("Half done.".into()), cost_usd: Some(0.1), error: None });
+        }
+
+        #[test]
+        fn the_agent_gets_its_args_and_not_the_parents_claude_session() {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "routine::run::tests::fake_agent::scrubbed_run_in_a_child", "--ignored", "--test-threads=1"]);
+            cmd.env("CLAUDECODE", "1").env("CLAUDE_CODE_ENTRYPOINT", "cli").env("ANTHROPIC_API_KEY", "sk-test");
+            let out = cmd.output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+        }
+
+        /// Run only by `the_agent_gets_its_args_and_not_the_parents_claude_session`,
+        /// with a Claude session's variables set in its own environment.
+        #[test]
+        #[ignore = "run by the_agent_gets_its_args_and_not_the_parents_claude_session"]
+        fn scrubbed_run_in_a_child() {
+            assert_eq!(std::env::var("CLAUDECODE").as_deref(), Ok("1"), "the parent test sets it");
+            let d = tempfile::tempdir().unwrap();
+            let s = spec(d.path(), "#!/bin/sh\necho \"claudecode=${CLAUDECODE:-unset} entry=${CLAUDE_CODE_ENTRYPOINT:-unset} key=${ANTHROPIC_API_KEY:-unset}\"\necho \"args=$*\"\necho '{\"type\":\"result\",\"is_error\":false,\"result\":\"Ok.\"}'\n", Duration::from_secs(30));
+            assert_eq!(run(&s, &AtomicBool::new(false)).outcome, Outcome::Done);
+            let log = std::fs::read_to_string(&s.log).unwrap();
+            assert!(log.contains("claudecode=unset entry=unset key=unset"), "{log}");
+            let args = log.lines().find(|l| l.starts_with("args=")).unwrap();
+            assert!(args.starts_with("args=-p --output-format stream-json"), "{args}");
+            assert!(args.contains("--mcp-config {\"mcpServers\""), "{args}");
         }
 
         #[test]
