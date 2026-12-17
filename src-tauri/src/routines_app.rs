@@ -30,6 +30,10 @@ const CHECK_EVERY: Duration = Duration::from_secs(15);
 const NOTES_PER_TICK: usize = 50;
 /// Banners a run's notes raise at most; the rest are kept on its record.
 const BANNERS_PER_RUN: u32 = 5;
+/// Questions a run asks at most; the rest are kept on its record as "Asked: …".
+const QUESTIONS_PER_RUN: u32 = 5;
+/// Notes a run's record keeps at most; later ones are dropped.
+const NOTES_PER_RUN: usize = 50;
 /// How much of a run's log the Routines tab is sent.
 const LOG_TAIL: u64 = 256 * 1024;
 /// How long a quitting Maya waits for its runs to end.
@@ -42,6 +46,8 @@ pub struct Live {
     pub stop: Arc<AtomicBool>,
     /// Banners its notes raised so far.
     banners: u32,
+    /// Questions it asked so far.
+    questions: u32,
 }
 
 /// What a note from a run asks the app to do once the lock is released.
@@ -385,7 +391,7 @@ impl RoutineService {
         runs.push(record.clone());
         routine::save_runs(&self.dir, id, &runs).map_err(|e| format!("Could not save {}'s runs: {e}", r.name))?;
         let stop = Arc::new(AtomicBool::new(false));
-        self.running.insert(id.to_string(), Live { run: record.id.clone(), started: now, stop: stop.clone(), banners: 0 });
+        self.running.insert(id.to_string(), Live { run: record.id.clone(), started: now, stop: stop.clone(), banners: 0, questions: 0 });
         let prompt = run::prompt(&r, answered.as_ref().map(|(q, a)| (q.as_str(), a.as_str())));
         Ok(Begun::Run(Box::new(Start { routine: r, record, stop, program, prompt })))
     }
@@ -412,6 +418,7 @@ impl RoutineService {
             Some(old) => {
                 let mut notes = std::mem::take(&mut old.notes);
                 notes.append(&mut record.notes);
+                notes.truncate(NOTES_PER_RUN);
                 record.notes = notes;
                 *old = record.clone();
             }
@@ -443,10 +450,13 @@ impl RoutineService {
         banner
     }
 
-    /// Adds `text` to the run's record.
+    /// Adds `text` to the run's record, unless it has `NOTES_PER_RUN` already.
     fn add_note(&self, id: &str, run: &str, text: String) {
         let mut runs = routine::load_runs(&self.dir, id);
         let Some(record) = runs.iter_mut().find(|x| x.id == run) else { return };
+        if record.notes.len() >= NOTES_PER_RUN {
+            return;
+        }
         record.notes.push(text);
         if let Err(e) = routine::save_runs(&self.dir, id, &runs) {
             log::line("routines", format!("could not save a note on {id}'s run: {e}"));
@@ -456,8 +466,9 @@ impl RoutineService {
     /// Takes a note a run's tools sent. One whose routine is unknown, or
     /// whose run isn't the routine's live one, is dropped. A run raises at
     /// most `BANNERS_PER_RUN` banners; past that a notify is only kept on
-    /// its record and a question waits with no banner. A question is kept
-    /// as asked at `now`.
+    /// its record and a question waits with no banner. A run asks at most
+    /// `QUESTIONS_PER_RUN` questions; past that one is only kept on its
+    /// record. A question is kept as asked at `now`.
     pub fn note(&mut self, n: Note, now: u64) -> Effect {
         let Some(name) = self.routine(&n.routine).map(|r| r.name.clone()) else { return Effect::Nothing };
         let Some(live) = self.running.get_mut(&n.routine).filter(|l| l.run == n.run) else { return Effect::Nothing };
@@ -480,8 +491,13 @@ impl RoutineService {
                 self.add_note(&n.routine, &n.run, text);
                 effect
             }
-            // Past the cap the question still waits, with no banner.
+            NoteKind::AskUser { question, .. } if live.questions >= QUESTIONS_PER_RUN => {
+                self.add_note(&n.routine, &n.run, format!("Asked: {question}"));
+                Effect::Nothing
+            }
+            // Past the banner cap the question still waits, with no banner.
             NoteKind::AskUser { question, options } => {
+                live.questions += 1;
                 let effect = if banner { raise(format!("{name} asks"), question.clone(), None) } else { Effect::Nothing };
                 self.waiting.push(Question { id: n.id, routine: n.routine, run: n.run, question, options, at: now });
                 self.save_waiting();
@@ -1213,6 +1229,33 @@ mod tests {
         // The record keeps them when the run ends.
         s.finished(&r.id, ended(&start, Outcome::Done, None, t0() + MIN));
         assert_eq!(s.history(&r.id)[0].notes.len(), 4);
+    }
+
+    #[test]
+    fn a_run_asks_at_most_5_questions_and_keeps_at_most_50_notes() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        let start = started(&mut s, &r.id, t0());
+        for i in 1..=7 {
+            s.note(note(&format!("q{i}"), &r.id, &start.record.id, ask(&format!("Q{i}?"))), t0());
+        }
+        assert_eq!(s.waiting.iter().map(|q| q.question.as_str()).collect::<Vec<_>>(), ["Q1?", "Q2?", "Q3?", "Q4?", "Q5?"]);
+        assert_eq!(s.history(&r.id)[0].notes, ["Asked: Q6?", "Asked: Q7?"]);
+        for i in 0..60 {
+            s.note(note(&format!("t{i}"), &r.id, &start.record.id, NoteKind::TellMaya { text: format!("note {i}"), urgent: false }), t0());
+        }
+        let notes = s.history(&r.id)[0].notes.clone();
+        assert_eq!(notes.len(), 50);
+        assert_eq!((notes[2].as_str(), notes[49].as_str()), ("note 0", "note 47"), "the first 50 are kept");
+        // The run's own notes when it ends don't take it past 50.
+        let mut done = ended(&start, Outcome::Done, None, t0() + MIN);
+        done.notes = vec!["late note".into()];
+        s.finished(&r.id, done);
+        assert_eq!(s.history(&r.id)[0].notes, notes);
+        // The next run asks afresh.
+        let next = started(&mut s, &r.id, t0() + 2 * MIN);
+        s.note(note("q8", &r.id, &next.record.id, ask("Q8?")), t0());
+        assert_eq!(s.waiting.len(), 6);
     }
 
     #[test]

@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 pub const KEEP_RUNS: usize = 50;
 /// The time limit of a new routine, in minutes.
 pub const DEFAULT_LIMIT_MIN: u32 = 30;
+/// How long a routine's instructions may be, in characters.
+pub const INSTRUCTIONS_MAX: usize = 20_000;
 
 fn default_limit() -> u32 {
     DEFAULT_LIMIT_MIN
@@ -305,7 +307,8 @@ fn id_is_ours(id: &str) -> bool {
     id.is_empty() || id.strip_prefix("routine-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Why a routine can't be saved, in words for the user. The name is measured as given.
+/// Why a routine can't be saved, in words for the user. The name and the
+/// instructions are measured as given.
 pub fn validate(r: &Routine) -> Result<(), String> {
     if !id_is_ours(&r.id) {
         return Err("That routine id is not one Maya made.".into());
@@ -315,6 +318,12 @@ pub fn validate(r: &Routine) -> Result<(), String> {
     }
     if r.instructions.trim().is_empty() {
         return Err("A routine needs instructions.".into());
+    }
+    if r.instructions.chars().count() > INSTRUCTIONS_MAX {
+        return Err(format!("The instructions are longer than {INSTRUCTIONS_MAX} characters."));
+    }
+    if r.agent == Harness::Other {
+        return Err("Pick an agent.".into());
     }
     if chosen_folder(r).is_some_and(|f| !crate::config::expand_home(f).is_absolute()) {
         return Err("The folder must be a full path, like ~/dev/repo or /Users/you/dev/repo.".into());
@@ -391,6 +400,13 @@ mod tests {
         assert!(bad(&|r| r.name = "x".repeat(81)));
         assert!(!bad(&|r| r.name = "x".repeat(80)));
         assert!(bad(&|r| r.instructions = " \n".into()));
+        assert!(!bad(&|r| r.instructions = "é".repeat(20_000)));
+        let mut long = routine();
+        long.instructions = "é".repeat(20_001);
+        assert_eq!(validate(&long).err().as_deref(), Some("The instructions are longer than 20000 characters."));
+        let mut other = routine();
+        other.agent = Harness::Other;
+        assert_eq!(validate(&other).err().as_deref(), Some("Pick an agent."));
         assert!(bad(&|r| r.limit_min = 0));
         assert!(bad(&|r| r.limit_min = 721));
         assert!(!bad(&|r| r.limit_min = 720));
