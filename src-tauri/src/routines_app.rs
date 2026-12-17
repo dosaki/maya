@@ -121,15 +121,21 @@ fn agent_name(agent: Harness) -> String {
 
 /// What `run::run` needs for `start`: the routine's folder, the log, the
 /// time limit, `MAYA_ROUTINE`, `MAYA_RUN`, `MAYA_ROUTINE_NAME` and
-/// `MAYA_AGENT`, and Maya's tool server (`hook`) when it is installed.
-pub fn spec_for(dir: &Path, hook: Option<PathBuf>, start: &Start) -> RunSpec {
+/// `MAYA_AGENT`, and Maya's tool server (`hook`) when it is installed. A
+/// built-in agent also gets `user_path`, the user's own `PATH` (a custom
+/// agent's login shell sets its own).
+pub fn spec_for(dir: &Path, hook: Option<PathBuf>, user_path: Option<&str>, start: &Start) -> RunSpec {
     let r = &start.routine;
-    let env = vec![
+    let mut env = vec![
         ("MAYA_ROUTINE".to_string(), r.id.clone()),
         ("MAYA_RUN".to_string(), start.record.id.clone()),
         ("MAYA_ROUTINE_NAME".to_string(), r.name.clone()),
         ("MAYA_AGENT".to_string(), agent_name(r.agent)),
     ];
+    let mcp = hook.map(|command| McpServer { command, env: env.clone() });
+    if let (Program::Binary(_), Some(path)) = (&start.program, user_path) {
+        env.push(("PATH".to_string(), path.to_string()));
+    }
     RunSpec {
         agent: r.agent,
         program: start.program.clone(),
@@ -137,7 +143,7 @@ pub fn spec_for(dir: &Path, hook: Option<PathBuf>, start: &Start) -> RunSpec {
         name: r.name.clone(),
         prompt: start.prompt.clone(),
         cwd: routine::work_folder(dir, r),
-        mcp: hook.map(|command| McpServer { command, env: env.clone() }),
+        mcp,
         env,
         log: routine::log_path(dir, &r.id, &start.record.id),
         limit: Duration::from_secs(u64::from(r.limit_min) * 60),
@@ -635,11 +641,20 @@ fn launch(app: &AppHandle, begun: Begun, claude_dir: &Path) {
     };
     let dir = app.state::<AppState>().routines.lock().unwrap().dir.clone();
     let hook = crate::mcp_command(claude_dir);
-    let spec = spec_for(&dir, hook.exists().then_some(hook), &start);
+    let hook = hook.exists().then_some(hook);
     log::line("routines", format!("{} started run {}", start.routine.id, start.record.id));
     let handle = app.clone();
     let (id, record, stop) = (start.routine.id.clone(), start.record.clone(), start.stop.clone());
+    let (failed_id, failed_record) = (id.clone(), record.clone());
     let spawned = std::thread::Builder::new().name(format!("routine {id}")).spawn(move || {
+        // A Maya opened from the Dock has launchd's bare PATH. Asking the
+        // login shell for the user's can take seconds the first time, so on
+        // the run's own thread.
+        #[cfg(unix)]
+        let user_path = matches!(start.program, Program::Binary(_)).then(maya_core::user_path::get);
+        #[cfg(not(unix))]
+        let user_path = None;
+        let spec = spec_for(&dir, hook, user_path, &start);
         let f = run::run(&spec, &stop);
         let done = RunRecord { ended: Some(now_ms()), outcome: f.outcome, summary: f.summary, cost_usd: f.cost_usd, error: f.error, ..record };
         log::line("routines", format!("{id} run {} ended: {:?}", done.id, done.outcome));
@@ -650,8 +665,8 @@ fn launch(app: &AppHandle, begun: Begun, claude_dir: &Path) {
         failing(&handle, end.banner);
     });
     if let Err(e) = spawned {
-        let done = RunRecord { ended: Some(now_ms()), outcome: Outcome::Failed, error: Some(format!("Could not start the run: {e}")), ..start.record };
-        let banner = app.state::<AppState>().routines.lock().unwrap().finished(&start.routine.id, done);
+        let done = RunRecord { ended: Some(now_ms()), outcome: Outcome::Failed, error: Some(format!("Could not start the run: {e}")), ..failed_record };
+        let banner = app.state::<AppState>().routines.lock().unwrap().finished(&failed_id, done);
         failing(app, banner);
     }
 }
@@ -1152,7 +1167,7 @@ mod tests {
         let (_t, mut s) = service();
         let r = s.save_routine(Routine { agent: Harness::Codex, ..draft("Gmail check", every_15()) }, t0()).unwrap();
         let start = started(&mut s, &r.id, t0());
-        let spec = spec_for(&s.dir, Some("/h/.claude/maya/maya-hook".into()), &start);
+        let spec = spec_for(&s.dir, Some("/h/.claude/maya/maya-hook".into()), None, &start);
         let env: HashMap<_, _> = spec.env.iter().cloned().collect();
         assert_eq!(env["MAYA_ROUTINE"], r.id);
         assert_eq!(env["MAYA_RUN"], start.record.id);
@@ -1162,12 +1177,28 @@ mod tests {
         assert_eq!(spec.cwd, s.dir.join(&r.id).join("work"));
         assert!(spec.own_cwd, "Maya makes the routine's own folder");
         let chosen = Start { routine: Routine { folder: Some("~/dev/repo".into()), ..start.routine.clone() }, record: start.record.clone(), stop: start.stop.clone(), program: start.program.clone(), prompt: start.prompt.clone() };
-        let spec = spec_for(&s.dir, None, &chosen);
+        let spec = spec_for(&s.dir, None, None, &chosen);
         assert_eq!((spec.cwd, spec.own_cwd), (dirs::home_dir().unwrap().join("dev/repo"), false), "a chosen folder must be there");
-        let spec = spec_for(&s.dir, Some("/h/.claude/maya/maya-hook".into()), &start);
+        let spec = spec_for(&s.dir, Some("/h/.claude/maya/maya-hook".into()), None, &start);
         assert_eq!(spec.log, maya_core::routine::log_path(&s.dir, &r.id, &start.record.id));
         assert_eq!(spec.limit, std::time::Duration::from_secs(30 * 60));
-        assert!(spec_for(&s.dir, None, &start).mcp.is_none());
+        assert!(spec_for(&s.dir, None, None, &start).mcp.is_none());
+    }
+
+    #[test]
+    fn a_built_in_agent_gets_the_users_path() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        let start = started(&mut s, &r.id, t0());
+        assert!(matches!(start.program, Program::Binary(_)));
+        let spec = spec_for(&s.dir, Some("/h/maya-hook".into()), Some("/u/.local/bin:/usr/bin"), &start);
+        let path: Vec<_> = spec.env.iter().filter(|(k, _)| k == "PATH").map(|(_, v)| v.as_str()).collect();
+        assert_eq!(path, ["/u/.local/bin:/usr/bin"]);
+        assert!(spec.mcp.unwrap().env.iter().all(|(k, _)| k != "PATH"), "the tool server keeps the agent's own");
+        assert!(spec_for(&s.dir, None, None, &start).env.iter().all(|(k, _)| k != "PATH"));
+        // A custom agent's login shell sets its own.
+        let shell = Start { program: Program::Shell { shell: "/bin/zsh".into(), command: "claude-max".into() }, ..start };
+        assert!(spec_for(&s.dir, None, Some("/u/bin"), &shell).env.iter().all(|(k, _)| k != "PATH"));
     }
 
     #[test]
