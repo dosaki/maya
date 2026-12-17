@@ -549,7 +549,9 @@ impl RoutineService {
         runs
     }
 
-    pub fn view(&self, now: u64) -> RoutinesView {
+    /// The Routines tab's view. `hook` is whether maya-hook is installed:
+    /// without it no run is given Maya's tools.
+    pub fn view(&self, now: u64, hook: bool) -> RoutinesView {
         let routines = self
             .file
             .routines
@@ -563,7 +565,7 @@ impl RoutineService {
                     last,
                     running: self.running.get(&r.id).map(|l| LiveRun { run: l.run.clone(), started: l.started }),
                     failures: self.file.state.get(&r.id).map_or(0, |s| s.failures),
-                    reaches_maya: run::reaches_maya_by_itself(r.agent),
+                    reaches_maya: hook && run::reaches_maya_by_itself(r.agent),
                 }
             })
             .collect();
@@ -652,8 +654,16 @@ fn wrap_up(routines: &Mutex<RoutineService>, id: &str, record: RunRecord) -> Wra
 
 // ---- The app: the loop, the runs' threads, banners and the commands. ----
 
+/// Whether maya-hook is installed, as `launch` checks before passing it;
+/// the store lock is held only to read the claude folder.
+fn hook_installed(app: &AppHandle) -> bool {
+    let claude_dir = app.state::<AppState>().store.lock().unwrap().claude_dir().to_path_buf();
+    crate::mcp_command(&claude_dir).exists()
+}
+
 fn emit(app: &AppHandle) -> RoutinesView {
-    let view = app.state::<AppState>().routines.lock().unwrap().view(now_ms());
+    let hook = hook_installed(app);
+    let view = app.state::<AppState>().routines.lock().unwrap().view(now_ms(), hook);
     let _ = app.emit("routines", &view);
     view
 }
@@ -848,7 +858,8 @@ pub(crate) fn quit(app: &AppHandle) {
 
 #[tauri::command(async)]
 pub(crate) fn routines_view(app: AppHandle) -> RoutinesView {
-    app.state::<AppState>().routines.lock().unwrap().view(now_ms())
+    let hook = hook_installed(&app);
+    app.state::<AppState>().routines.lock().unwrap().view(now_ms(), hook)
 }
 
 #[tauri::command(async)]
@@ -1264,7 +1275,7 @@ mod tests {
         let now = maya_core::now_ms();
         let r = s.save_routine(draft("Gmail check", every_15()), now).unwrap();
         let grok = s.save_routine(Routine { agent: Harness::Grok, schedule: Schedule::Manual, ..draft("Grok", every_15()) }, now).unwrap();
-        let view = s.view(now);
+        let view = s.view(now, true);
         let row = &view.routines[0];
         assert_eq!(row.routine, r);
         assert_eq!(row.schedule_text, schedule::words(&r.schedule));
@@ -1272,22 +1283,24 @@ mod tests {
         assert!(row.next.is_some_and(|n| n > now && n <= now + 15 * MIN), "{:?}", row.next);
         assert_eq!((row.last.clone(), row.running.clone(), row.failures, row.reaches_maya), (None, None, 0, true));
         assert_eq!((view.routines[1].next, view.routines[1].reaches_maya), (None, false));
+        // With no maya-hook to pass, a Claude run gets no tools either.
+        assert!(!s.view(now, false).routines[0].reaches_maya);
 
         let start = started(&mut s, &r.id, now);
-        let row = s.view(now).routines[0].clone();
+        let row = s.view(now, true).routines[0].clone();
         assert_eq!(row.running, Some(LiveRun { run: start.record.id.clone(), started: now }));
         assert_eq!(row.last, None, "a live run isn't the last outcome");
         s.note(note("q1", &r.id, &start.record.id, ask("Pay?")), now);
         s.finished(&r.id, ended(&start, Outcome::Done, None, now + MIN));
-        let view = s.view(now + MIN);
+        let view = s.view(now + MIN, true);
         let row = &view.routines[0];
         assert_eq!(row.running, None);
         assert_eq!(row.last.as_ref().map(|l| (l.outcome, l.summary.as_deref())), Some((Outcome::Done, Some("All read."))));
         assert_eq!(view.waiting.len(), 1);
         s.set_enabled(&grok.id, false, now).unwrap();
         s.set_enabled(&r.id, false, now).unwrap();
-        assert_eq!(s.view(now).routines[0].next, None, "off: no next run");
-        let v = serde_json::to_value(s.view(now)).unwrap();
+        assert_eq!(s.view(now, true).routines[0].next, None, "off: no next run");
+        let v = serde_json::to_value(s.view(now, true)).unwrap();
         assert!(v["routines"][0]["scheduleText"].is_string() && v["routines"][0]["reachesMaya"].is_boolean(), "{v}");
     }
 
@@ -1297,13 +1310,13 @@ mod tests {
         let r = first.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
         let start = started(&mut first, &r.id, t0());
         first.note(note("q1", &r.id, &start.record.id, ask("Pay?")), t0());
-        assert!(first.view(t0()).scheduler);
+        assert!(first.view(t0(), true).scheduler);
 
         // A second Maya on the same machine: it shows the routines, and leaves them alone.
         let mut second = RoutineService::load(first.dir.clone());
         assert!(!second.claim(), "the first holds the lock");
         assert!(!second.claim(), "and still does");
-        let view = second.view(t0());
+        let view = second.view(t0(), true);
         assert!(!view.scheduler);
         assert_eq!(view.routines.len(), 1);
         assert_eq!(serde_json::to_value(&view).unwrap()["scheduler"], false);
@@ -1324,7 +1337,7 @@ mod tests {
         first.save_routine(Routine { name: "Mail".into(), ..r.clone() }, t0() + MIN).unwrap();
         drop(first);
         assert!(second.claim());
-        assert!(second.view(t0()).scheduler);
+        assert!(second.view(t0(), true).scheduler);
         assert_eq!(second.routine(&r.id).map(|x| x.name.as_str()), Some("Mail"));
         assert!(second.save_routine(draft("Slack check", every_15()), t0()).is_ok());
     }
