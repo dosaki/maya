@@ -2514,7 +2514,10 @@ pub fn run() {
     let chat = maya_core::brain::chat::ChatLog::load(store.claude_dir().join("maya").join("brain").join("chat.json"));
     let brain = brain_app::BrainState::new(store.claude_dir());
     let work = work_app::WorkService::load(store.claude_dir(), now_ms());
-    let routines = routines_app::RoutineService::load(maya_core::routine::dir(store.claude_dir()));
+    let mut routines = routines_app::RoutineService::load(maya_core::routine::dir(store.claude_dir()));
+    // Before the window asks: whether this Maya runs the routines (the
+    // routines' thread tries again while another Maya does).
+    routines.claim();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())

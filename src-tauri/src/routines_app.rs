@@ -75,6 +75,8 @@ pub struct RoutineRow {
 pub struct RoutinesView {
     pub routines: Vec<RoutineRow>,
     pub waiting: Vec<Question>,
+    /// This Maya runs the routines; false when another Maya on this machine does.
+    pub scheduler: bool,
 }
 
 /// A run `begin` let start: what its thread needs.
@@ -104,6 +106,9 @@ pub struct RoutineService {
     /// Why the routines can't be saved: `routines.json` couldn't be read,
     /// so saving would overwrite it.
     unreadable: Option<String>,
+    /// `scheduler.lock`, held while this Maya runs the routines: one Maya
+    /// on a machine does. None in the others, which change nothing.
+    scheduler: Option<std::fs::File>,
 }
 
 /// How a routine's agent starts: its custom agent's command, or its kind's
@@ -171,15 +176,34 @@ fn sentence(title: &str) -> String {
 }
 
 impl RoutineService {
-    /// Reads the routines and the questions waiting. A run still marked
-    /// running was cut short when the last Maya ended: it reads as stopped.
+    /// Reads the routines and the questions waiting. It runs none of them
+    /// until `claim` says this Maya runs the routines.
     pub fn load(dir: PathBuf) -> RoutineService {
         let (file, unreadable) = match RoutinesFile::load(&dir) {
             Ok(file) => (file, None),
             Err(_) => (RoutinesFile::default(), Some(format!("Maya couldn't read your routines file; fix or move {} and restart.", dir.join("routines.json").display()))),
         };
-        for r in &file.routines {
-            let mut runs = routine::load_runs(&dir, &r.id);
+        let waiting = routine::load_waiting(&dir);
+        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None }
+    }
+
+    /// Whether this Maya runs the routines, taking `scheduler.lock` when no
+    /// other Maya on this machine holds it. On taking it the routines are
+    /// read again (the Maya that had them may have changed them), and a run
+    /// still marked running was cut short when that Maya ended: it reads as
+    /// stopped.
+    pub fn claim(&mut self) -> bool {
+        if self.scheduler.is_some() {
+            return true;
+        }
+        if self.quitting {
+            return false;
+        }
+        let Some(lock) = scheduler_lock(&self.dir) else { return false };
+        let fresh = RoutineService::load(self.dir.clone());
+        (self.file, self.waiting, self.unreadable, self.scheduler) = (fresh.file, fresh.waiting, fresh.unreadable, Some(lock));
+        for r in &self.file.routines {
+            let mut runs = routine::load_runs(&self.dir, &r.id);
             let mut cut = false;
             for run in runs.iter_mut().filter(|x| x.outcome == Outcome::Running) {
                 run.outcome = Outcome::Stopped;
@@ -187,13 +211,20 @@ impl RoutineService {
                 cut = true;
             }
             if cut {
-                if let Err(e) = routine::save_runs(&dir, &r.id, &runs) {
+                if let Err(e) = routine::save_runs(&self.dir, &r.id, &runs) {
                     log::line("routines", format!("could not save {}'s runs: {e}", r.id));
                 }
             }
         }
-        let waiting = routine::load_waiting(&dir);
-        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable }
+        true
+    }
+
+    /// Err when another Maya on this machine runs the routines.
+    fn here(&self) -> Result<(), String> {
+        if self.scheduler.is_none() {
+            return Err(ELSEWHERE.into());
+        }
+        Ok(())
     }
 
     pub fn routine(&self, id: &str) -> Option<&Routine> {
@@ -202,6 +233,7 @@ impl RoutineService {
 
     /// Saves `file` and, once it is on disk, keeps it.
     fn commit(&mut self, file: RoutinesFile) -> Result<(), String> {
+        self.here()?;
         if let Some(why) = &self.unreadable {
             return Err(why.clone());
         }
@@ -285,9 +317,10 @@ impl RoutineService {
     /// The routines with a slot due now, each once: (id, late, skip). Skip
     /// is set when the routine is running. Their slots up to `now` are
     /// used up. A `since` in the future (the clock went back) becomes now.
-    /// Nothing is due while Maya quits, and no slot is used up.
+    /// Nothing is due while Maya quits or another Maya runs the routines,
+    /// and no slot is used up.
     pub fn due_now<Tz: chrono::TimeZone>(&mut self, now: u64, tz: &Tz) -> Vec<(String, bool, bool)> {
-        if self.quitting {
+        if self.quitting || self.scheduler.is_none() {
             return vec![];
         }
         let mut file = self.file.clone();
@@ -325,12 +358,14 @@ impl RoutineService {
     /// start: the run is recorded as failed with that reason, and counts
     /// towards the three failures. `r` is the routine as `program` was
     /// resolved from, so the run's agent and program agree. Err when the
-    /// routine is gone or running, or Maya is quitting.
+    /// routine is gone or running, Maya is quitting, or another Maya runs
+    /// the routines.
     pub fn begin(&mut self, r: &Routine, trigger: Trigger, late: bool, now: u64, answered: Option<(String, String)>, program: Result<Program, String>) -> Result<Begun, String> {
         let (r, id) = (r.clone(), r.id.as_str());
         if self.routine(id).is_none() {
             return Err(GONE.into());
         }
+        self.here()?;
         if self.quitting {
             return Err("Maya is quitting.".into());
         }
@@ -463,20 +498,21 @@ impl RoutineService {
         let q = self.waiting.iter().find(|q| q.id == question && q.routine == r.id).ok_or("That question is gone.")?.question.clone();
         let begun = self.begin(r, Trigger::Answer, false, now, Some((q, answer.to_string())), program)?;
         if matches!(begun, Begun::Run(_)) {
-            self.dismiss(question);
+            self.dismiss(question)?;
         }
         Ok(begun)
     }
 
-    /// Drops a question unanswered.
-    pub fn dismiss(&mut self, question: &str) -> bool {
+    /// Drops a question unanswered; whether it was there.
+    pub fn dismiss(&mut self, question: &str) -> Result<bool, String> {
+        self.here()?;
         let before = self.waiting.len();
         self.waiting.retain(|q| q.id != question);
         let gone = self.waiting.len() != before;
         if gone {
             self.save_waiting();
         }
-        gone
+        Ok(gone)
     }
 
     /// Tells the routine's run to stop.
@@ -515,11 +551,35 @@ impl RoutineService {
                 }
             })
             .collect();
-        RoutinesView { routines, waiting: self.waiting.clone() }
+        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some() }
     }
 }
 
 const GONE: &str = "That routine is gone.";
+const ELSEWHERE: &str = "Another Maya on this machine runs the routines.";
+
+/// `scheduler.lock` in `dir`, locked for this Maya; None when another Maya
+/// holds it (or it can't be opened, which is logged). The lock lasts as
+/// long as the file is open.
+fn scheduler_lock(dir: &Path) -> Option<std::fs::File> {
+    let path = dir.join("scheduler.lock");
+    let opened = std::fs::create_dir_all(dir).and_then(|_| std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path));
+    let file = match opened {
+        Ok(f) => f,
+        Err(e) => {
+            log::line("routines", format!("could not open {}: {e}", path.display()));
+            return None;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(std::fs::TryLockError::Error(e)) => {
+            log::line("routines", format!("could not lock {}: {e}", path.display()));
+            None
+        }
+    }
+}
 
 /// Removes a deleted routine's folder; called with no lock held.
 fn remove_folder(folder: Option<PathBuf>) {
@@ -532,9 +592,16 @@ fn remove_folder(folder: Option<PathBuf>) {
 }
 
 /// Claims up to `NOTES_PER_TICK` notes from the runs' tools and applies
-/// them; one effect per note.
+/// them; one effect per note. The inbox is left to the Maya that runs the
+/// routines.
 fn apply_notes(routines: &Mutex<RoutineService>) -> Vec<Effect> {
-    let inbox_dir = routines.lock().unwrap().dir.join("inbox");
+    let inbox_dir = {
+        let s = routines.lock().unwrap();
+        if s.scheduler.is_none() {
+            return vec![];
+        }
+        s.dir.join("inbox")
+    };
     let notes = inbox::claim_at_most(&inbox_dir, NOTES_PER_TICK);
     if notes.is_empty() {
         return vec![];
@@ -713,15 +780,35 @@ fn start_due(app: &AppHandle) {
     }
 }
 
+/// Every `CHECK_EVERY`, until it does: whether this Maya now runs the
+/// routines (the Maya that did may have quit).
+fn take_over(app: &AppHandle, told: &mut bool) {
+    let state = app.state::<AppState>();
+    let (claimed, was) = {
+        let mut s = state.routines.lock().unwrap();
+        let was = s.scheduler.is_some();
+        (s.claim(), was)
+    };
+    if claimed && !was {
+        log::line("routines", "this Maya runs this machine's routines");
+        emit(app);
+    } else if !claimed && !*told {
+        *told = true;
+        log::line("routines", "another Maya on this machine runs the routines");
+    }
+}
+
 /// The routines' thread: every second the runs' notes, every 15 s what is due.
 pub(crate) fn poll(app: &AppHandle) {
     let mut checked: Option<Instant> = None;
+    let mut told = false;
     loop {
-        take_notes(app);
         if checked.is_none_or(|t| t.elapsed() >= CHECK_EVERY) {
             checked = Some(Instant::now());
+            take_over(app, &mut told);
             start_due(app);
         }
+        take_notes(app);
         std::thread::sleep(POLL);
     }
 }
@@ -832,9 +919,10 @@ pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Resu
 }
 
 #[tauri::command(async)]
-pub(crate) fn routine_dismiss(app: AppHandle, id: String) {
-    app.state::<AppState>().routines.lock().unwrap().dismiss(&id);
+pub(crate) fn routine_dismiss(app: AppHandle, id: String) -> Result<(), String> {
+    app.state::<AppState>().routines.lock().unwrap().dismiss(&id)?;
     emit(&app);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -860,9 +948,11 @@ mod tests {
         Routine { id: String::new(), name: name.into(), instructions: "Check my mail.".into(), agent: Harness::ClaudeCode, custom: None, model: None, folder: None, schedule, limit_min: 30, enabled: true, created_at: 0 }
     }
 
+    /// A service that runs this machine's routines.
     fn service() -> (tempfile::TempDir, RoutineService) {
         let t = tempfile::tempdir().unwrap();
-        let s = RoutineService::load(t.path().join("routines"));
+        let mut s = RoutineService::load(t.path().join("routines"));
+        assert!(s.claim(), "no other Maya runs them");
         (t, s)
     }
 
@@ -1094,8 +1184,8 @@ mod tests {
         assert!(matches!(s.answer("q2", "Yes", &r, t0() + 4 * MIN, Err("gone".into())), Ok(Begun::Failed { .. })));
         assert_eq!(s.waiting.len(), 1);
         assert_eq!(maya_core::routine::load_waiting(&s.dir).len(), 1);
-        assert!(s.dismiss("q2"));
-        assert!(!s.dismiss("q2"));
+        assert_eq!(s.dismiss("q2"), Ok(true));
+        assert_eq!(s.dismiss("q2"), Ok(false));
         assert!(s.waiting.is_empty());
     }
 
@@ -1159,12 +1249,51 @@ mod tests {
     }
 
     #[test]
+    fn only_one_maya_on_a_machine_runs_the_routines() {
+        let (_t, mut first) = service();
+        let r = first.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        let start = started(&mut first, &r.id, t0());
+        first.note(note("q1", &r.id, &start.record.id, ask("Pay?")), t0());
+        assert!(first.view(t0()).scheduler);
+
+        // A second Maya on the same machine: it shows the routines, and leaves them alone.
+        let mut second = RoutineService::load(first.dir.clone());
+        assert!(!second.claim(), "the first holds the lock");
+        assert!(!second.claim(), "and still does");
+        let view = second.view(t0());
+        assert!(!view.scheduler);
+        assert_eq!(view.routines.len(), 1);
+        assert_eq!(serde_json::to_value(&view).unwrap()["scheduler"], false);
+        assert_eq!(second.history(&r.id)[0].outcome, Outcome::Running, "its live run is not marked stopped");
+        assert!(second.due_now(t0() + 60 * MIN, &Utc).is_empty());
+        let here = Err(ELSEWHERE.to_string());
+        assert_eq!(second.begin(&r, Trigger::RunNow, false, t0(), None, program()).err(), here.clone().err());
+        assert_eq!(second.save_routine(draft("Slack check", every_15()), t0()).err(), here.clone().err());
+        assert_eq!(second.set_enabled(&r.id, false, t0()).err(), here.clone().err());
+        assert_eq!(second.delete(&r.id).err(), here.clone().err());
+        assert_eq!(second.dismiss("q1"), here.clone());
+        assert_eq!(second.answer("q1", "Yes", &r, t0(), program()).err(), here.err());
+        let on_disk = RoutineService::load(first.dir.clone());
+        assert_eq!((on_disk.file, on_disk.waiting.len()), (first.file.clone(), 1), "nothing was written");
+
+        // The first Maya quits: the second takes over and reads the routines afresh.
+        first.finished(&r.id, ended(&start, Outcome::Done, None, t0() + MIN));
+        first.save_routine(Routine { name: "Mail".into(), ..r.clone() }, t0() + MIN).unwrap();
+        drop(first);
+        assert!(second.claim());
+        assert!(second.view(t0()).scheduler);
+        assert_eq!(second.routine(&r.id).map(|x| x.name.as_str()), Some("Mail"));
+        assert!(second.save_routine(draft("Slack check", every_15()), t0()).is_ok());
+    }
+
+    #[test]
     fn a_routines_file_that_cannot_be_read_is_never_overwritten() {
         let t = tempfile::tempdir().unwrap();
         let dir = t.path().join("routines");
         let file = dir.join("routines.json");
         std::fs::create_dir_all(&file).unwrap();
         let mut s = RoutineService::load(dir);
+        assert!(s.claim());
         let why = format!("Maya couldn't read your routines file; fix or move {} and restart.", file.display());
         assert_eq!(s.save_routine(draft("Gmail check", every_15()), t0()).err(), Some(why));
         assert!(s.file.routines.is_empty());
@@ -1176,7 +1305,11 @@ mod tests {
         let (_t, mut s) = service();
         let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
         started(&mut s, &r.id, t0());
-        let again = RoutineService::load(s.dir.clone());
+        let dir = s.dir.clone();
+        drop(s);
+        let mut again = RoutineService::load(dir);
+        assert_eq!(again.history(&r.id)[0].outcome, Outcome::Running, "only the Maya that runs the routines marks it");
+        assert!(again.claim());
         let history = again.history(&r.id);
         assert_eq!(history[0].outcome, Outcome::Stopped);
         assert!(history[0].error.is_some());

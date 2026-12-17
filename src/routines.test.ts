@@ -33,7 +33,7 @@ const record = (id: string, over: Partial<RunRecord> = {}): RunRecord => ({
 });
 const row = (r: Routine, over: Partial<RoutineRow> = {}): RoutineRow => ({ routine: r, scheduleText: "Every 15 min, 08:00-19:00 on weekdays", next: at(17, 12, 15), last: null, running: null, failures: 0, reachesMaya: false, ...over });
 const question = (id: string, over: Partial<RoutineQuestion> = {}): RoutineQuestion => ({ id, routine: "r1", run: "run-1", question: "Deploy now?", options: ["Yes", "No"], at: NOW - MIN, ...over });
-const view = (rows: RoutineRow[], waiting: RoutineQuestion[] = []): RoutinesView => ({ routines: rows, waiting });
+const view = (rows: RoutineRow[], waiting: RoutineQuestion[] = [], scheduler = true): RoutinesView => ({ routines: rows, waiting, scheduler });
 
 let root: HTMLElement;
 let invoke: ReturnType<typeof vi.fn>;
@@ -55,6 +55,14 @@ describe("renderRoutines", () => {
     expect(root.textContent).toContain("No routines yet. A routine runs an agent on a schedule on this machine.");
     btn("New routine").click();
     expect(openForm).toHaveBeenCalledWith(null);
+  });
+
+  it("says when another Maya on this machine runs the routines", () => {
+    renderRoutines(root, view([row(routine("r1"))]), NOW, deps());
+    expect(root.textContent).not.toContain("Another Maya");
+    renderRoutines(root, view([row(routine("r1"))], [], false), NOW, deps());
+    expect(root.querySelector(".routines__elsewhere")?.textContent).toBe("Another Maya on this machine runs these routines.");
+    expect(root.textContent).toContain("Routine r1");
   });
 
   it("lists waiting questions first, with their options", () => {

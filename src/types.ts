@@ -646,4 +646,6 @@ export interface RoutineRow {
 export interface RoutinesView {
   routines: RoutineRow[];
   waiting: RoutineQuestion[];
+  /** This Maya runs the routines; false when another Maya on this machine does. */
+  scheduler: boolean;
 }

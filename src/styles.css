@@ -1105,7 +1105,7 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 .routines__dot { color: var(--working, #3fb950); }
 .routines__dot--off { color: var(--muted); }
 .routines__title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
-.routines__agent, .routines__schedule, .routines__next, .routines__none, .routines__empty { color: var(--muted); font-size: 12px; }
+.routines__agent, .routines__schedule, .routines__next, .routines__none, .routines__empty, .routines__elsewhere { color: var(--muted); font-size: 12px; }
 .routines__facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; }
 .routines__running { color: var(--working, #3fb950); }
 .routines__last--failed, .routines__last--timedOut, .routines__failing { color: var(--danger, #f85149); }

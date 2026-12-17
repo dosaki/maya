@@ -185,6 +185,7 @@ function paint(root: HTMLElement, page: Page): void {
   const head = el("div", "routines__header");
   head.append(el("h2", "routines__title-main", "Routines"), button("New routine", "new", {}));
   fresh.append(head);
+  if (!page.view.scheduler) fresh.append(el("p", "routines__elsewhere", "Another Maya on this machine runs these routines."));
   if (page.view.waiting.length > 0) {
     const s = section(`Waiting for you (${page.view.waiting.length})`, "routines__waiting");
     for (const q of page.view.waiting) s.append(questionCard(page, q));
