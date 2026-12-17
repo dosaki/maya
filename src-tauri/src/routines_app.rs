@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -99,6 +99,8 @@ pub struct RoutineService {
     pub waiting: Vec<Question>,
     /// The run under way for each routine, by routine id.
     pub running: HashMap<String, Live>,
+    /// Maya is quitting: no run starts.
+    pub quitting: bool,
 }
 
 /// How a routine's agent starts: its custom agent's command, or its kind's
@@ -178,7 +180,7 @@ impl RoutineService {
             }
         }
         let waiting = routine::load_waiting(&dir);
-        RoutineService { dir, file, waiting, running: HashMap::new() }
+        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false }
     }
 
     pub fn routine(&self, id: &str) -> Option<&Routine> {
@@ -198,9 +200,11 @@ impl RoutineService {
         }
     }
 
-    fn next_id(&self) -> String {
-        let n = self.file.routines.iter().filter_map(|r| r.id.strip_prefix("routine-")?.parse::<u64>().ok()).max().unwrap_or(0);
-        format!("routine-{}", n + 1)
+    /// `routine-<now>`, one more on a clash with a routine or a folder
+    /// left by one, so an id is never used twice.
+    fn next_id(&self, now: u64) -> String {
+        let taken = |id: &str| self.routine(id).is_some() || self.dir.join(id).exists();
+        (now..).map(|n| format!("routine-{n}")).find(|id| !taken(id)).unwrap_or_default()
     }
 
     /// Adds a routine (an empty id) or changes one. A new one, one turned
@@ -209,7 +213,7 @@ impl RoutineService {
         routine::validate(&r)?;
         let mut file = self.file.clone();
         if r.id.is_empty() {
-            r.id = self.next_id();
+            r.id = self.next_id(now);
             r.created_at = now;
             file.state.insert(r.id.clone(), State { since: now, failures: 0 });
             file.routines.push(r.clone());
@@ -226,10 +230,11 @@ impl RoutineService {
         Ok(r)
     }
 
-    /// Removes a routine: its run is told to stop, its questions are
-    /// dropped, and its runs, logs and own work folder are removed. A
-    /// folder the user chose is left alone.
-    pub fn delete(&mut self, id: &str) -> Result<(), String> {
+    /// Removes a routine: its run is told to stop and its questions are
+    /// dropped. Returns its folder (runs, logs and its own work folder) for
+    /// the caller to remove with no lock held. A folder the user chose is
+    /// not it.
+    pub fn delete(&mut self, id: &str) -> Result<Option<PathBuf>, String> {
         let mut file = self.file.clone();
         let before = file.routines.len();
         file.routines.retain(|r| r.id != id);
@@ -245,18 +250,14 @@ impl RoutineService {
             self.waiting.retain(|q| q.routine != id);
             self.save_waiting();
         }
-        self.remove_folder(id);
-        Ok(())
+        Ok(self.leftover(id))
     }
 
-    /// `dir/<id>`: the runs, the logs and the default work folder.
-    fn remove_folder(&self, id: &str) {
+    /// `dir/<id>` (the runs, the logs and the default work folder) when the
+    /// routine is gone and the folder is there.
+    pub fn leftover(&self, id: &str) -> Option<PathBuf> {
         let folder = self.dir.join(id);
-        if routine_id(id) && folder.exists() {
-            if let Err(e) = std::fs::remove_dir_all(&folder) {
-                log::line("routines", format!("could not remove {}: {e}", folder.display()));
-            }
-        }
+        (routine_id(id) && self.routine(id).is_none() && folder.exists()).then_some(folder)
     }
 
     /// Turns a routine on or off; turned on, it counts slots from `now`.
@@ -268,7 +269,11 @@ impl RoutineService {
     /// The routines with a slot due now, each once: (id, late, skip). Skip
     /// is set when the routine is running. Their slots up to `now` are
     /// used up. A `since` in the future (the clock went back) becomes now.
+    /// Nothing is due while Maya quits, and no slot is used up.
     pub fn due_now<Tz: chrono::TimeZone>(&mut self, now: u64, tz: &Tz) -> Vec<(String, bool, bool)> {
+        if self.quitting {
+            return vec![];
+        }
         let mut file = self.file.clone();
         let mut due = Vec::new();
         for r in file.routines.iter().filter(|r| r.enabled) {
@@ -302,9 +307,17 @@ impl RoutineService {
     /// Starts a run of the routine: a running record on its history and
     /// the routine marked running. When `program` is Err the agent can't
     /// start: the run is recorded as failed with that reason, and counts
-    /// towards the three failures. Err when the routine is gone or running.
-    pub fn begin(&mut self, id: &str, trigger: Trigger, late: bool, now: u64, answered: Option<(String, String)>, program: Result<Program, String>) -> Result<Begun, String> {
-        let r = self.routine(id).cloned().ok_or(GONE)?;
+    /// towards the three failures. `r` is the routine as `program` was
+    /// resolved from, so the run's agent and program agree. Err when the
+    /// routine is gone or running, or Maya is quitting.
+    pub fn begin(&mut self, r: &Routine, trigger: Trigger, late: bool, now: u64, answered: Option<(String, String)>, program: Result<Program, String>) -> Result<Begun, String> {
+        let (r, id) = (r.clone(), r.id.as_str());
+        if self.routine(id).is_none() {
+            return Err(GONE.into());
+        }
+        if self.quitting {
+            return Err("Maya is quitting.".into());
+        }
         if self.running.contains_key(id) {
             return Err(format!("{} is already running.", r.name));
         }
@@ -327,14 +340,11 @@ impl RoutineService {
     }
 
     /// A run's thread has ended with `record`. Nothing is written when the
-    /// run is no longer the routine's live one (the routine was deleted);
-    /// a deleted routine's folder, which the run may have made again, is
-    /// removed. Some(banner body) on the third failure in a row.
+    /// run is no longer the routine's live one (the routine was deleted:
+    /// see `leftover` for the folder the run may have made again).
+    /// Some(banner body) on the third failure in a row.
     pub fn finished(&mut self, id: &str, record: RunRecord) -> Option<String> {
-        if self.routine(id).is_none() {
-            self.remove_folder(id);
-            return None;
-        }
+        self.routine(id)?;
         if self.running.get(id).is_none_or(|live| live.run != record.id) {
             return None;
         }
@@ -360,7 +370,9 @@ impl RoutineService {
             log::line("routines", format!("could not save {name}'s runs: {e}"));
         }
         let mut file = self.file.clone();
-        let state = file.state.entry(id.to_string()).or_default();
+        // As in `due_now`: a routine with no state counts slots from now.
+        let now = record.ended.unwrap_or(record.started);
+        let state = file.state.entry(id.to_string()).or_insert(State { since: now, failures: 0 });
         let mut banner = None;
         match record.outcome {
             Outcome::Failed | Outcome::TimedOut => {
@@ -392,8 +404,9 @@ impl RoutineService {
 
     /// Takes a note a run's tools sent. One whose routine is unknown, or
     /// whose run isn't the routine's live one, is dropped. A run raises at
-    /// most `BANNERS_PER_RUN` banners; past that its notes are only kept
-    /// on its record. A question is kept as asked at `now`.
+    /// most `BANNERS_PER_RUN` banners; past that a notify is only kept on
+    /// its record and a question waits with no banner. A question is kept
+    /// as asked at `now`.
     pub fn note(&mut self, n: Note, now: u64) -> Effect {
         let Some(name) = self.routine(&n.routine).map(|r| r.name.clone()) else { return Effect::Nothing };
         let Some(live) = self.running.get_mut(&n.routine).filter(|l| l.run == n.run) else { return Effect::Nothing };
@@ -416,28 +429,27 @@ impl RoutineService {
                 self.add_note(&n.routine, &n.run, text);
                 effect
             }
-            NoteKind::AskUser { question, options } if banner => {
-                let effect = raise(format!("{name} asks"), question.clone(), None);
+            // Past the cap the question still waits, with no banner.
+            NoteKind::AskUser { question, options } => {
+                let effect = if banner { raise(format!("{name} asks"), question.clone(), None) } else { Effect::Nothing };
                 self.waiting.push(Question { id: n.id, routine: n.routine, run: n.run, question, options, at: now });
                 self.save_waiting();
                 effect
             }
-            NoteKind::AskUser { question, .. } => {
-                self.add_note(&n.routine, &n.run, format!("Asked: {question}"));
-                Effect::Nothing
-            }
         }
     }
 
-    /// Takes the question off Waiting for you: its routine, the question
-    /// and the answer, for the run the answer starts. None when the
-    /// question (or its routine) is gone.
-    pub fn answer(&mut self, question: &str, answer: &str) -> Option<(Routine, String, String)> {
-        let i = self.waiting.iter().position(|q| q.id == question)?;
-        let q = self.waiting.remove(i);
-        self.save_waiting();
-        let r = self.routine(&q.routine).cloned()?;
-        Some((r, q.question, answer.to_string()))
+    /// Starts the run an answer starts: `r` (the question's routine, as
+    /// `program` was resolved from) with the question and the answer added.
+    /// The question leaves Waiting for you only once the run has started;
+    /// on an Err, or an agent that can't start, it stays.
+    pub fn answer(&mut self, question: &str, answer: &str, r: &Routine, now: u64, program: Result<Program, String>) -> Result<Begun, String> {
+        let q = self.waiting.iter().find(|q| q.id == question && q.routine == r.id).ok_or("That question is gone.")?.question.clone();
+        let begun = self.begin(r, Trigger::Answer, false, now, Some((q, answer.to_string())), program)?;
+        if matches!(begun, Begun::Run(_)) {
+            self.dismiss(question);
+        }
+        Ok(begun)
     }
 
     /// Drops a question unanswered.
@@ -492,6 +504,52 @@ impl RoutineService {
 }
 
 const GONE: &str = "That routine is gone.";
+
+/// Removes a deleted routine's folder; called with no lock held.
+fn remove_folder(folder: Option<PathBuf>) {
+    let Some(folder) = folder else { return };
+    if let Err(e) = std::fs::remove_dir_all(&folder) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            log::line("routines", format!("could not remove {}: {e}", folder.display()));
+        }
+    }
+}
+
+/// Claims up to `NOTES_PER_TICK` notes from the runs' tools and applies
+/// them; one effect per note.
+fn apply_notes(routines: &Mutex<RoutineService>) -> Vec<Effect> {
+    let inbox_dir = routines.lock().unwrap().dir.join("inbox");
+    let notes = inbox::claim_at_most(&inbox_dir, NOTES_PER_TICK);
+    if notes.is_empty() {
+        return vec![];
+    }
+    let mut s = routines.lock().unwrap();
+    notes.into_iter().map(|n| s.note(n, now_ms())).collect()
+}
+
+/// What a run's end leaves to do with no lock held.
+struct WrapUp {
+    effects: Vec<Effect>,
+    banner: Option<String>,
+    leftover: Option<PathBuf>,
+}
+
+/// A run has ended with `record`: the notes its tools wrote just before it
+/// ended are taken while it is still the live run, then it is recorded.
+fn wrap_up(routines: &Mutex<RoutineService>, id: &str, record: RunRecord) -> WrapUp {
+    let mut effects = Vec::new();
+    for _ in 0..4 {
+        let taken = apply_notes(routines);
+        let more = taken.len() == NOTES_PER_TICK;
+        effects.extend(taken);
+        if !more {
+            break;
+        }
+    }
+    let mut s = routines.lock().unwrap();
+    let banner = s.finished(id, record);
+    WrapUp { effects, banner, leftover: s.leftover(id) }
+}
 
 // ---- The app: the loop, the runs' threads, banners and the commands. ----
 
@@ -554,7 +612,7 @@ fn start(app: &AppHandle, id: &str, trigger: Trigger, late: bool) -> Result<(), 
             s.skip(id, late, now_ms());
             None
         } else {
-            Some(s.begin(id, trigger, late, now_ms(), None, program)?)
+            Some(s.begin(&r, trigger, late, now_ms(), None, program)?)
         }
     };
     if let Some(begun) = begun {
@@ -584,9 +642,11 @@ fn launch(app: &AppHandle, begun: Begun, claude_dir: &Path) {
         let f = run::run(&spec, &stop);
         let done = RunRecord { ended: Some(now_ms()), outcome: f.outcome, summary: f.summary, cost_usd: f.cost_usd, error: f.error, ..record };
         log::line("routines", format!("{id} run {} ended: {:?}", done.id, done.outcome));
-        let banner = handle.state::<AppState>().routines.lock().unwrap().finished(&id, done);
+        let end = wrap_up(&handle.state::<AppState>().routines, &id, done);
+        remove_folder(end.leftover);
         emit(&handle);
-        failing(&handle, banner);
+        show(&handle, end.effects);
+        failing(&handle, end.banner);
     });
     if let Err(e) = spawned {
         let done = RunRecord { ended: Some(now_ms()), outcome: Outcome::Failed, error: Some(format!("Could not start the run: {e}")), ..start.record };
@@ -597,26 +657,30 @@ fn launch(app: &AppHandle, begun: Begun, claude_dir: &Path) {
 
 /// Applies up to `NOTES_PER_TICK` notes from the runs' tools.
 fn take_notes(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let inbox_dir = state.routines.lock().unwrap().dir.join("inbox");
-    let notes = inbox::claim_at_most(&inbox_dir, NOTES_PER_TICK);
-    if notes.is_empty() {
+    let effects = apply_notes(&app.state::<AppState>().routines);
+    if effects.is_empty() {
         return;
     }
-    let effects: Vec<Effect> = {
-        let mut s = state.routines.lock().unwrap();
-        notes.into_iter().map(|n| s.note(n, now_ms())).collect()
-    };
     emit(app);
     show(app, effects);
 }
 
-/// Starts what is due; a slot that comes while its routine runs is recorded as skipped.
+/// Starts what is due; a slot that comes while its routine runs is
+/// recorded as skipped. Whether it runs is checked again as each is
+/// applied: a run may have ended (or started) since `due_now`.
 fn start_due(app: &AppHandle) {
-    let due = app.state::<AppState>().routines.lock().unwrap().due_now(now_ms(), &chrono::Local);
-    for (id, late, skip) in due {
-        if skip {
-            app.state::<AppState>().routines.lock().unwrap().skip(&id, late, now_ms());
+    let state = app.state::<AppState>();
+    let due = state.routines.lock().unwrap().due_now(now_ms(), &chrono::Local);
+    for (id, late, _) in due {
+        let skipped = {
+            let mut s = state.routines.lock().unwrap();
+            let running = s.running.contains_key(&id);
+            if running {
+                s.skip(&id, late, now_ms());
+            }
+            running
+        };
+        if skipped {
             emit(app);
         } else if let Err(e) = start(app, &id, Trigger::Schedule, late) {
             log::line("routines", format!("{id} could not start: {e}"));
@@ -637,12 +701,13 @@ pub(crate) fn poll(app: &AppHandle) {
     }
 }
 
-/// Maya is quitting: every run is told to stop, and given a moment to end
-/// what it started and be recorded.
+/// Maya is quitting: no run starts from now on, and every run is told to
+/// stop and given a moment to end what it started and be recorded.
 pub(crate) fn quit(app: &AppHandle) {
     let state = app.state::<AppState>();
     {
-        let s = state.routines.lock().unwrap();
+        let mut s = state.routines.lock().unwrap();
+        s.quitting = true;
         for live in s.running.values() {
             live.stop.store(true, Ordering::SeqCst);
         }
@@ -667,7 +732,8 @@ pub(crate) fn routine_save(app: AppHandle, routine: Routine) -> Result<Routine, 
 
 #[tauri::command(async)]
 pub(crate) fn routine_delete(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<AppState>().routines.lock().unwrap().delete(&id)?;
+    let folder = app.state::<AppState>().routines.lock().unwrap().delete(&id)?;
+    remove_folder(folder);
     emit(&app);
     Ok(())
 }
@@ -719,8 +785,8 @@ fn tail(path: &Path, max: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Answers a question: it leaves Waiting for you and a new run of its
-/// routine starts with the question and the answer.
+/// Answers a question: a new run of its routine starts with the question
+/// and the answer, and the question leaves Waiting for you.
 #[tauri::command(async)]
 pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Result<(), String> {
     let answer = answer.trim().to_string();
@@ -734,14 +800,7 @@ pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Resu
         s.routine(&q.routine).cloned().ok_or(GONE)?
     };
     let (program, claude_dir) = program_here(&app, &r);
-    let begun = {
-        let mut s = state.routines.lock().unwrap();
-        if s.running.contains_key(&r.id) {
-            return Err(format!("{} is already running.", r.name));
-        }
-        let (r, q, a) = s.answer(&id, &answer).ok_or("That question is gone.")?;
-        s.begin(&r.id, Trigger::Answer, false, now_ms(), Some((q, a)), program)?
-    };
+    let begun = state.routines.lock().unwrap().answer(&id, &answer, &r, now_ms(), program)?;
     launch(&app, begun, &claude_dir);
     emit(&app);
     Ok(())
@@ -758,6 +817,7 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
     use maya_core::routine::{Days, Schedule};
+    use maya_core::routine::inbox::NoteKind;
     use std::sync::atomic::Ordering;
 
     /// 2026-12-17 10:07 UTC.
@@ -786,7 +846,8 @@ mod tests {
     }
 
     fn started(s: &mut RoutineService, id: &str, now: u64) -> Start {
-        match s.begin(id, Trigger::RunNow, false, now, None, program()).unwrap() {
+        let r = s.routine(id).cloned().unwrap();
+        match s.begin(&r, Trigger::RunNow, false, now, None, program()).unwrap() {
             Begun::Run(start) => *start,
             Begun::Failed { record, .. } => panic!("failed: {record:?}"),
         }
@@ -808,7 +869,7 @@ mod tests {
     fn a_new_routine_does_not_run_for_slots_before_it_existed() {
         let (_t, mut s) = service();
         let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
-        assert_eq!(r.id, "routine-1");
+        assert_eq!(r.id, format!("routine-{}", t0()));
         assert_eq!(r.created_at, t0());
         assert_eq!(s.file.state[&r.id].since, t0());
         // The 10:00 slot came before it.
@@ -819,7 +880,7 @@ mod tests {
         assert!(s.due_now(t0() + 9 * MIN, &Utc).is_empty());
         // A Once in the past never runs.
         let once = s.save_routine(draft("Once", Schedule::Once { at: t0() - 60 * MIN }), t0()).unwrap();
-        assert_eq!(once.id, "routine-2");
+        assert_eq!(once.id, format!("routine-{}", t0() + 1), "a clash takes the next number");
         assert!(s.due_now(t0() + 60 * MIN, &Utc).iter().all(|(id, ..)| id != &once.id));
         // Saved, and read back by the next Maya.
         let again = RoutineService::load(s.dir.clone());
@@ -867,7 +928,7 @@ mod tests {
         assert_eq!(history[0].outcome, Outcome::Skipped);
         assert_eq!(history[0].trigger, Trigger::Schedule);
         assert_eq!(s.file.state[&r.id].failures, 0);
-        assert_eq!(s.begin(&r.id, Trigger::RunNow, false, t0(), None, program()).err().as_deref(), Some("Gmail check is already running."));
+        assert_eq!(s.begin(&r, Trigger::RunNow, false, t0(), None, program()).err().as_deref(), Some("Gmail check is already running."));
     }
 
     #[test]
@@ -882,7 +943,9 @@ mod tests {
         assert_eq!(s.waiting.len(), 2);
         assert!(s.dir.join(&r.id).join("runs.json").exists());
 
-        s.delete(&r.id).unwrap();
+        let folder = s.delete(&r.id).unwrap();
+        assert_eq!(folder, Some(s.dir.join(&r.id)), "its folder, removed after the lock");
+        remove_folder(folder);
         assert!(start.stop.load(Ordering::SeqCst), "its run is told to stop");
         assert!(!other_start.stop.load(Ordering::SeqCst));
         assert_eq!(s.waiting.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["q2"]);
@@ -895,7 +958,9 @@ mod tests {
         // The run's thread ends later: nothing is written for it.
         std::fs::create_dir_all(s.dir.join(&r.id).join("logs")).unwrap();
         assert_eq!(s.finished(&r.id, ended(&start, Outcome::Stopped, None, t0() + MIN)), None);
-        assert!(!s.dir.join(&r.id).exists());
+        assert_eq!(s.leftover(&r.id), Some(s.dir.join(&r.id)), "the folder the run made again");
+        assert!(!s.dir.join(&r.id).join("runs.json").exists());
+        assert_eq!(s.leftover(&other.id), None);
         assert_eq!(s.note(note("q3", &r.id, &start.record.id, ask("Still there?")), t0()), Effect::Nothing);
         assert_eq!(s.waiting.len(), 1);
         assert!(s.delete(&r.id).is_err());
@@ -913,8 +978,9 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         let r = s.save_routine(Routine { folder: Some(work.display().to_string()), ..draft("Gmail check", every_15()) }, t0()).unwrap();
         started(&mut s, &r.id, t0());
-        s.delete(&r.id).unwrap();
+        remove_folder(s.delete(&r.id).unwrap());
         assert!(work.exists());
+        assert!(!s.dir.join(&r.id).exists());
     }
 
     #[test]
@@ -933,7 +999,7 @@ mod tests {
             assert!(matches!(resolve(&r, Some(&claude)), Ok(Program::Shell { .. })));
         }
 
-        match s.begin(&r.id, Trigger::Schedule, true, t0(), None, gone).unwrap() {
+        match s.begin(&r, Trigger::Schedule, true, t0(), None, gone).unwrap() {
             Begun::Failed { record, banner } => {
                 assert_eq!(record.outcome, Outcome::Failed);
                 assert_eq!(record.error.as_deref(), Some(reason.as_str()));
@@ -945,7 +1011,8 @@ mod tests {
         }
         assert_eq!(s.file.state[&r.id].failures, 1);
         assert!(!s.running.contains_key(&r.id));
-        assert_eq!(s.begin("routine-9", Trigger::RunNow, false, t0(), None, program()).err().as_deref(), Some("That routine is gone."));
+        let deleted = Routine { id: "routine-9".into(), ..r.clone() };
+        assert_eq!(s.begin(&deleted, Trigger::RunNow, false, t0(), None, program()).err().as_deref(), Some("That routine is gone."));
     }
 
     #[test]
@@ -984,20 +1051,24 @@ mod tests {
         assert_eq!(s.waiting[0], Question { id: "q1".into(), routine: r.id.clone(), run: start.record.id.clone(), question: "Pay the £12 invoice?".into(), options: vec!["Yes".into(), "No".into()], at: t0() });
         s.finished(&r.id, ended(&start, Outcome::Done, None, t0() + MIN));
 
-        let (routine, q, a) = s.answer("q1", "Yes, pay it").unwrap();
-        assert_eq!(routine.id, r.id);
-        assert!(s.waiting.is_empty() && maya_core::routine::load_waiting(&s.dir).is_empty());
-        assert_eq!(s.answer("q1", "again"), None);
-        let next = match s.begin(&r.id, Trigger::Answer, false, t0() + 2 * MIN, Some((q, a)), program()).unwrap() {
+        let next = match s.answer("q1", "Yes, pay it", &r, t0() + 2 * MIN, program()).unwrap() {
             Begun::Run(start) => *start,
             Begun::Failed { .. } => panic!("failed"),
         };
+        assert!(s.waiting.is_empty() && maya_core::routine::load_waiting(&s.dir).is_empty());
+        assert!(s.answer("q1", "again", &r, t0(), program()).is_err());
         assert_eq!(next.record.trigger, Trigger::Answer);
         assert_ne!(next.record.id, start.record.id);
         assert!(next.prompt.contains("Pay the £12 invoice?") && next.prompt.contains("Yes, pay it"), "{}", next.prompt);
         assert!(next.prompt.contains("Check my mail."));
 
         s.note(note("q2", &r.id, &next.record.id, ask("And the other one?")), t0());
+        // Running, or an agent that can't start: the question stays.
+        assert_eq!(s.answer("q2", "Yes", &r, t0(), program()).err().as_deref(), Some("Gmail check is already running."));
+        s.finished(&r.id, ended(&next, Outcome::Done, None, t0() + 3 * MIN));
+        assert!(matches!(s.answer("q2", "Yes", &r, t0() + 4 * MIN, Err("gone".into())), Ok(Begun::Failed { .. })));
+        assert_eq!(s.waiting.len(), 1);
+        assert_eq!(maya_core::routine::load_waiting(&s.dir).len(), 1);
         assert!(s.dismiss("q2"));
         assert!(!s.dismiss("q2"));
         assert!(s.waiting.is_empty());
@@ -1016,16 +1087,17 @@ mod tests {
         // tell_maya: on the record; a banner only when urgent.
         assert_eq!(s.note(note("t1", &r.id, &start.record.id, NoteKind::TellMaya { text: "3 new mails".into(), urgent: false }), t0()), Effect::Nothing);
         assert_eq!(s.note(note("t2", &r.id, &start.record.id, NoteKind::TellMaya { text: "The server is down".into(), urgent: true }), t0()), Effect::Banner { title: "Gmail check".into(), body: "The server is down".into(), speak: None });
-        // At most 5 banners a run; the rest are kept on its record.
+        // At most 5 banners a run; past that a notify is kept on its record
+        // and a question waits with no banner.
         let banners = (1..6).filter(|&i| matches!(s.note(note(&format!("m{i}"), &r.id, &start.record.id, notify(i)), t0()), Effect::Banner { .. })).count();
         assert_eq!(banners, 3);
         assert_eq!(s.note(note("q1", &r.id, &start.record.id, ask("Pay?")), t0()), Effect::Nothing);
-        assert!(s.waiting.is_empty());
+        assert_eq!(s.waiting.iter().map(|q| q.question.as_str()).collect::<Vec<_>>(), ["Pay?"]);
         let notes = &s.history(&r.id)[0].notes;
-        assert_eq!(notes, &["3 new mails", "The server is down", "Mail 4: From Ana", "Mail 5: From Ana", "Asked: Pay?"]);
+        assert_eq!(notes, &["3 new mails", "The server is down", "Mail 4: From Ana", "Mail 5: From Ana"]);
         // The record keeps them when the run ends.
         s.finished(&r.id, ended(&start, Outcome::Done, None, t0() + MIN));
-        assert_eq!(s.history(&r.id)[0].notes.len(), 5);
+        assert_eq!(s.history(&r.id)[0].notes.len(), 4);
     }
 
     #[test]
@@ -1090,5 +1162,61 @@ mod tests {
         assert_eq!(spec.log, maya_core::routine::log_path(&s.dir, &r.id, &start.record.id));
         assert_eq!(spec.limit, std::time::Duration::from_secs(30 * 60));
         assert!(spec_for(&s.dir, None, &start).mcp.is_none());
+    }
+
+    #[test]
+    fn notes_written_just_before_a_run_ends_are_taken_before_it_is_recorded() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        let start = started(&mut s, &r.id, t0());
+        let inbox_dir = s.dir.join("inbox");
+        // Written after the last claim, before the run's thread records it.
+        inbox::write(&inbox_dir, &note("q1", &r.id, &start.record.id, ask("Pay?"))).unwrap();
+        inbox::write(&inbox_dir, &note("t1", &r.id, &start.record.id, NoteKind::TellMaya { text: "Done reading".into(), urgent: false })).unwrap();
+        let routines = Mutex::new(s);
+        let end = wrap_up(&routines, &r.id, ended(&start, Outcome::Failed, Some("x"), t0() + MIN));
+        assert!(end.effects.contains(&Effect::Banner { title: "Gmail check asks".into(), body: "Pay?".into(), speak: None }), "{:?}", end.effects);
+        assert_eq!((end.banner, end.leftover), (None, None));
+        let s = routines.into_inner().unwrap();
+        assert_eq!(s.waiting.len(), 1);
+        let record = &s.history(&r.id)[0];
+        assert_eq!((record.outcome, record.notes.clone()), (Outcome::Failed, vec!["Done reading".to_string()]));
+        assert!(!s.running.contains_key(&r.id));
+        assert!(inbox::claim(&inbox_dir).is_empty());
+    }
+
+    #[test]
+    fn ids_are_never_used_twice() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        started(&mut s, &r.id, t0());
+        // Deleted, but its run made its folder again before it ended.
+        s.delete(&r.id).unwrap();
+        assert!(s.dir.join(&r.id).exists());
+        let again = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        assert_ne!(again.id, r.id);
+        remove_folder(s.leftover(&r.id));
+        let third = s.save_routine(draft("Gmail check", every_15()), t0() + 5).unwrap();
+        assert_eq!(third.id, format!("routine-{}", t0() + 5));
+    }
+
+    #[test]
+    fn nothing_starts_while_maya_quits() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        s.quitting = true;
+        assert!(s.due_now(t0() + 8 * MIN, &Utc).is_empty());
+        assert_eq!(s.file.state[&r.id].since, t0(), "no slot is used up");
+        assert_eq!(s.begin(&r, Trigger::RunNow, false, t0(), None, program()).err().as_deref(), Some("Maya is quitting."));
+        assert!(s.history(&r.id).is_empty());
+    }
+
+    #[test]
+    fn a_run_of_a_routine_with_no_state_starts_its_count_from_then() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        s.file.state.clear();
+        s.skip(&r.id, false, t0() + 20 * MIN);
+        assert_eq!(s.file.state[&r.id], State { since: t0() + 20 * MIN, failures: 0 });
     }
 }
