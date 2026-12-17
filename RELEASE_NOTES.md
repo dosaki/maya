@@ -1,3 +1,18 @@
+# 0.75.0
+
+## New
+
+- A new Routines tab, next to My Work, holds jobs you want an agent to do on its own. A routine has a name, instructions, an agent (including your own custom agents), a model, a folder and a schedule. New routine and Edit open the same form, and you can turn a routine on or off.
+- A routine can run every N minutes or hours (optionally only between two times and on chosen days), at set times on chosen days, once, or only when you ask.
+- Each row shows the schedule, the last outcome, the next run and, while it runs, a timer with Stop. Run now, Pause and Edit are there too, and History lists each run with its log. Waiting for you comes first.
+- Runs are unattended: the agent runs in its no-prompt mode, so it does not stop to ask permission. Its output is logged privately. Maya keeps the last 50 runs of each routine, with a summary and the cost.
+- If Maya was not running at the time, a missed routine runs once when she is back, marked late. A slot that comes while the routine is still running is skipped.
+- Stop, and the time limit (30 minutes unless you change it), end everything the run started.
+- Runs get Maya's tools. They can add My Work items named after the routine, send a notification, tell Maya something (kept on the run's record for now, and an urgent one raises a banner), and ask you a question. A question shows in Waiting for you, and your answer starts a new run.
+- A routine that fails three times in a row raises one banner.
+- Claude Code and Codex runs get Maya's tools passed in. Other agents reach them only if you added Maya's tools to their own settings.
+- Routines run only on this machine for now. Other machines and the phone come next.
+
 # 0.74.0
 
 ## New
