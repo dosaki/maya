@@ -12,6 +12,7 @@ use maya_core::notify;
 use maya_core::program::{self, Program};
 use maya_core::routine::inbox::{self, Note, NoteKind};
 use maya_core::routine::run::{self, McpServer, RunSpec};
+use maya_core::routine::view::{LiveRun, RoutineRow};
 use maya_core::routine::{self, schedule, Outcome, Question, Routine, RoutinesFile, RunRecord, State, Trigger};
 use maya_core::store::now_ms;
 use serde::Serialize;
@@ -55,25 +56,6 @@ pub struct Live {
 pub enum Effect {
     Banner { title: String, body: String, speak: Option<String> },
     Nothing,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LiveRun {
-    pub run: String,
-    pub started: u64,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutineRow {
-    pub routine: Routine,
-    pub schedule_text: String,
-    pub next: Option<u64>,
-    pub last: Option<RunRecord>,
-    pub running: Option<LiveRun>,
-    pub failures: u32,
-    pub reaches_maya: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]

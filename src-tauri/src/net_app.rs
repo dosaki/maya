@@ -681,6 +681,7 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         Request::Deployment { run_id, repo, environment_ids, approve } => crate::review_deployment_cmd(app, &repo, run_id, &environment_ids, approve).map(|()| None),
         // A mirroring Maya's Review: the Pull Requests tab's, from this main's own list.
         Request::Review { pr } => to_data(crate::start_review_of(&state, Some(pr.forge), &pr.repo, pr.number)?),
+        Request::Routine(_) => Err("This Maya does not run routines yet.".into()),
         Request::ListCommands => to_data(match machine {
             Some(m) => merge::commands_of(&crate::remote_boards(&state), m).unwrap_or_else(maya_core::commands::builtin_lists),
             None => maya_core::commands::shared(),
@@ -803,6 +804,7 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
         // The client opens a handover itself (`client::handle`); it never reaches an executor.
         CommandKind::Promote { .. } => Err(maya_core::net::client::CANNOT_LEAD.into()),
         CommandKind::AskBrain { question } => crate::brain_ask::answer(app, &question),
+        CommandKind::Routine { .. } => Err("This Maya does not run routines yet.".into()),
     }
 }
 

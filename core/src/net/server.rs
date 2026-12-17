@@ -2157,6 +2157,8 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             answer_off_thread(ctx, ch, link, tx, id, machine, request)?;
         }
         Up::Hello { .. } => log::line("network", format!("{}: ignored a hello after welcome", link.label)),
+        // Not read yet (a later change keeps it beside the board).
+        Up::Routines(_) => {}
         Up::Terminals { terminals } => {
             let mut s = lock(&ctx.shared);
             if s.conns.get(&link.id).is_some_and(|c| c.serial == link.serial) {
@@ -2475,6 +2477,7 @@ pub(crate) fn kind_name(kind: &CommandKind) -> &'static str {
         CommandKind::ListCommands { .. } => "list_commands",
         CommandKind::Promote { .. } => "promote",
         CommandKind::AskBrain { .. } => "ask_brain",
+        CommandKind::Routine { .. } => "routine",
     }
 }
 
