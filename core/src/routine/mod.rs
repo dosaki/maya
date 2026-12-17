@@ -1,0 +1,404 @@
+//! Routines on this machine: what the user asked Maya to run on a schedule,
+//! the state that says which slots are used up, each routine's run history
+//! and the questions its runs are waiting on. The files live under
+//! `~/.claude/maya/routines/`; the schedule maths is in `schedule`.
+
+pub mod schedule;
+
+use crate::config::write_private_atomic;
+use crate::model::Harness;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// How many runs a routine's history keeps.
+pub const KEEP_RUNS: usize = 50;
+/// The time limit of a new routine, in minutes.
+pub const DEFAULT_LIMIT_MIN: u32 = 30;
+
+fn default_limit() -> u32 {
+    DEFAULT_LIMIT_MIN
+}
+
+/// Days of the week as a mask: bit 0 is Monday, bit 6 is Sunday. `0` means every day.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct Days(pub u8);
+
+impl Days {
+    pub const WEEKDAYS: Days = Days(0b001_1111);
+    pub const WEEKENDS: Days = Days(0b110_0000);
+
+    /// Whether the day (0 = Monday … 6 = Sunday) is chosen.
+    pub fn has(self, weekday: u32) -> bool {
+        let mask = self.0 & 0b111_1111;
+        mask == 0 || weekday < 7 && mask & (1 << weekday) != 0
+    }
+}
+
+/// A time of day window, in minutes after midnight. Slots include `to`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub from: u16,
+    pub to: u16,
+}
+
+/// When a routine runs, in this machine's local time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Schedule {
+    /// Every `minutes` minutes, counted from the window's start (or midnight).
+    Every {
+        minutes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<Window>,
+        #[serde(default)]
+        days: Days,
+    },
+    /// At fixed times of day (minutes after midnight).
+    At {
+        times: Vec<u16>,
+        #[serde(default)]
+        days: Days,
+    },
+    /// Once, at a unix ms time.
+    Once { at: u64 },
+    /// Only when the user asks.
+    Manual,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Routine {
+    pub id: String,
+    pub name: String,
+    pub instructions: String,
+    pub agent: Harness,
+    /// The custom agent's id, when `agent` is one the user made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// `None` is the routine's own folder (see `work_folder`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    pub schedule: Schedule,
+    #[serde(default = "default_limit")]
+    pub limit_min: u32,
+    pub enabled: bool,
+    pub created_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Running,
+    Done,
+    Failed,
+    TimedOut,
+    Stopped,
+    Skipped,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Trigger {
+    Schedule,
+    RunNow,
+    Answer,
+}
+
+/// A routine's bookkeeping, kept beside its definition.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct State {
+    /// Slots up to here (unix ms) are used up.
+    #[serde(default)]
+    pub since: u64,
+    /// Failed or timed-out runs in a row.
+    #[serde(default)]
+    pub failures: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRecord {
+    pub id: String,
+    pub routine: String,
+    pub started: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<u64>,
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Started more than 2 minutes after its slot.
+    #[serde(default)]
+    pub late: bool,
+    pub trigger: Trigger,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+/// A question a run asked the user and is waiting on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Question {
+    pub id: String,
+    pub routine: String,
+    pub run: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    pub at: u64,
+}
+
+/// `routines.json`: every routine and its state.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutinesFile {
+    #[serde(default)]
+    pub routines: Vec<Routine>,
+    #[serde(default)]
+    pub state: BTreeMap<String, State>,
+}
+
+/// `~/.claude/maya/routines`, given the claude folder.
+pub fn dir(claude_dir: &Path) -> PathBuf {
+    claude_dir.join("maya").join("routines")
+}
+
+/// Where a routine's runs work when the user chose no folder.
+pub fn work_folder(dir: &Path, routine: &Routine) -> PathBuf {
+    match routine.folder.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+        Some(folder) => PathBuf::from(folder),
+        None => dir.join(&routine.id),
+    }
+}
+
+pub fn log_path(dir: &Path, id: &str, run: &str) -> PathBuf {
+    dir.join(id).join("logs").join(format!("{run}.log"))
+}
+
+fn runs_path(dir: &Path, id: &str) -> PathBuf {
+    dir.join(id).join("runs.json")
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
+    write_private_atomic(path, &bytes)
+}
+
+fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
+    std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+impl RoutinesFile {
+    pub fn load(dir: &Path) -> RoutinesFile {
+        read_json(&dir.join("routines.json"))
+    }
+
+    pub fn save(dir: &Path, file: &RoutinesFile) -> Result<(), String> {
+        write_json(&dir.join("routines.json"), file)
+    }
+}
+
+pub fn load_runs(dir: &Path, id: &str) -> Vec<RunRecord> {
+    read_json(&runs_path(dir, id))
+}
+
+/// Saves a routine's runs, keeping the newest `KEEP_RUNS` (by start time, the
+/// order given is kept) and deleting the logs of the rest.
+pub fn save_runs(dir: &Path, id: &str, runs: &[RunRecord]) -> Result<(), String> {
+    let mut by_age: Vec<usize> = (0..runs.len()).collect();
+    by_age.sort_by_key(|&i| std::cmp::Reverse(runs[i].started));
+    let dropped: std::collections::HashSet<usize> = by_age.into_iter().skip(KEEP_RUNS).collect();
+    let kept: Vec<&RunRecord> = runs.iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, r)| r).collect();
+    write_json(&runs_path(dir, id), &kept)?;
+    for i in dropped {
+        let _ = std::fs::remove_file(log_path(dir, id, &runs[i].id));
+    }
+    Ok(())
+}
+
+pub fn load_waiting(dir: &Path) -> Vec<Question> {
+    read_json(&dir.join("waiting.json"))
+}
+
+pub fn save_waiting(dir: &Path, questions: &[Question]) -> Result<(), String> {
+    write_json(&dir.join("waiting.json"), questions)
+}
+
+/// Why a routine can't be saved, in words for the user.
+pub fn validate(r: &Routine) -> Result<(), String> {
+    let name = r.name.trim().chars().count();
+    if !(1..=80).contains(&name) {
+        return Err("A routine's name takes 1 to 80 characters.".into());
+    }
+    if r.instructions.trim().is_empty() {
+        return Err("A routine needs instructions.".into());
+    }
+    if !(1..=720).contains(&r.limit_min) {
+        return Err("The time limit is 1 to 720 minutes.".into());
+    }
+    match &r.schedule {
+        Schedule::Every { minutes, window, .. } => {
+            if !(1..=1440).contains(minutes) {
+                return Err("\"Every\" takes 1 to 1440 minutes.".into());
+            }
+            if window.is_some_and(|w| w.from >= w.to) {
+                return Err("The window has to end after it starts.".into());
+            }
+        }
+        Schedule::At { times, .. } => {
+            if times.is_empty() {
+                return Err("Pick at least one time of day.".into());
+            }
+            if times.iter().any(|&t| t >= 1440) {
+                return Err("A time of day is before midnight.".into());
+            }
+        }
+        Schedule::Once { .. } | Schedule::Manual => {}
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routine() -> Routine {
+        Routine {
+            id: "r1".into(),
+            name: "Morning digest".into(),
+            instructions: "Summarise my inbox.".into(),
+            agent: Harness::ClaudeCode,
+            custom: None,
+            model: None,
+            folder: None,
+            schedule: Schedule::Every { minutes: 15, window: Some(Window { from: 480, to: 1140 }), days: Days::WEEKDAYS },
+            limit_min: 30,
+            enabled: true,
+            created_at: 1,
+        }
+    }
+
+    fn run(id: &str, started: u64) -> RunRecord {
+        RunRecord { id: id.into(), routine: "r1".into(), started, ended: Some(started + 1), outcome: Outcome::Done, summary: None, cost_usd: None, error: None, late: false, trigger: Trigger::Schedule, notes: vec![] }
+    }
+
+    #[test]
+    fn validate_refuses_bad_routines() {
+        assert_eq!(validate(&routine()), Ok(()));
+        let bad = |f: &dyn Fn(&mut Routine)| {
+            let mut r = routine();
+            f(&mut r);
+            validate(&r).is_err()
+        };
+        assert!(bad(&|r| r.name = "  ".into()));
+        assert!(bad(&|r| r.name = "x".repeat(81)));
+        assert!(!bad(&|r| r.name = "x".repeat(80)));
+        assert!(bad(&|r| r.instructions = " \n".into()));
+        assert!(bad(&|r| r.limit_min = 0));
+        assert!(bad(&|r| r.limit_min = 721));
+        assert!(!bad(&|r| r.limit_min = 720));
+        assert!(bad(&|r| r.schedule = Schedule::Every { minutes: 0, window: None, days: Days(0) }));
+        assert!(bad(&|r| r.schedule = Schedule::Every { minutes: 1441, window: None, days: Days(0) }));
+        assert!(!bad(&|r| r.schedule = Schedule::Every { minutes: 1440, window: None, days: Days(0) }));
+        assert!(bad(&|r| r.schedule = Schedule::Every { minutes: 5, window: Some(Window { from: 600, to: 600 }), days: Days(0) }));
+        assert!(bad(&|r| r.schedule = Schedule::At { times: vec![], days: Days(0) }));
+        assert!(bad(&|r| r.schedule = Schedule::At { times: vec![540, 1440], days: Days(0) }));
+        assert!(!bad(&|r| r.schedule = Schedule::At { times: vec![0, 1439], days: Days(0) }));
+        assert!(!bad(&|r| r.schedule = Schedule::Manual));
+    }
+
+    #[test]
+    fn runs_keep_the_newest_50_and_drop_old_logs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let runs: Vec<RunRecord> = (0..53).map(|i| run(&format!("run{i}"), 1000 + i)).collect();
+        for r in &runs {
+            let log = log_path(dir, "r1", &r.id);
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(&log, "x").unwrap();
+        }
+        save_runs(dir, "r1", &runs).unwrap();
+        let back = load_runs(dir, "r1");
+        assert_eq!(back.len(), 50);
+        assert_eq!(back.first().unwrap().id, "run3");
+        assert_eq!(back.last().unwrap().id, "run52");
+        for i in 0..3 {
+            assert!(!log_path(dir, "r1", &format!("run{i}")).exists(), "run{i}");
+        }
+        assert!(log_path(dir, "r1", "run3").exists());
+        assert!(log_path(dir, "r1", "run52").exists());
+    }
+
+    #[test]
+    fn missing_files_read_as_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("nothing");
+        assert_eq!(RoutinesFile::load(&dir), RoutinesFile::default());
+        assert!(load_runs(&dir, "r1").is_empty());
+        assert!(load_waiting(&dir).is_empty());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("routines.json"), "{ not json").unwrap();
+        std::fs::write(dir.join("waiting.json"), "[1,2").unwrap();
+        assert_eq!(RoutinesFile::load(&dir), RoutinesFile::default());
+        assert!(load_waiting(&dir).is_empty());
+    }
+
+    #[test]
+    fn files_round_trip_and_the_wire_form_is_camel_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("routines");
+        let mut file = RoutinesFile::default();
+        file.routines.push(routine());
+        file.state.insert("r1".into(), State { since: 5, failures: 2 });
+        RoutinesFile::save(&dir, &file).unwrap();
+        assert_eq!(RoutinesFile::load(&dir), file);
+        let text = std::fs::read_to_string(dir.join("routines.json")).unwrap();
+        assert!(text.contains("\"limitMin\"") && text.contains("\"createdAt\"") && text.contains("\"kind\": \"every\""), "{text}");
+        assert!(text.contains("\"days\": 31"), "{text}");
+
+        let q = Question { id: "q1".into(), routine: "r1".into(), run: "run1".into(), question: "Which?".into(), options: vec!["a".into()], at: 9 };
+        save_waiting(&dir, std::slice::from_ref(&q)).unwrap();
+        assert_eq!(load_waiting(&dir), vec![q]);
+
+        let mut r = run("run1", 10);
+        r.outcome = Outcome::TimedOut;
+        r.cost_usd = Some(0.5);
+        r.trigger = Trigger::RunNow;
+        save_runs(&dir, "r1", std::slice::from_ref(&r)).unwrap();
+        let text = std::fs::read_to_string(dir.join("r1").join("runs.json")).unwrap();
+        assert!(text.contains("\"timedOut\"") && text.contains("\"costUsd\"") && text.contains("\"runNow\""), "{text}");
+        assert_eq!(load_runs(&dir, "r1"), vec![r]);
+    }
+
+    #[test]
+    fn the_work_folder_is_the_routines_own_unless_chosen() {
+        let dir = Path::new("/c/maya/routines");
+        let mut r = routine();
+        assert_eq!(work_folder(dir, &r), dir.join("r1"));
+        r.folder = Some("  ".into());
+        assert_eq!(work_folder(dir, &r), dir.join("r1"));
+        r.folder = Some("/work/repo".into());
+        assert_eq!(work_folder(dir, &r), PathBuf::from("/work/repo"));
+        assert_eq!(log_path(dir, "r1", "run9"), dir.join("r1").join("logs").join("run9.log"));
+        assert_eq!(super::dir(Path::new("/home/u/.claude")), PathBuf::from("/home/u/.claude/maya/routines"));
+    }
+
+    #[test]
+    fn days_masks() {
+        assert!(Days(0).has(6) && Days(127).has(3));
+        assert!(Days::WEEKDAYS.has(0) && Days::WEEKDAYS.has(4) && !Days::WEEKDAYS.has(5));
+        assert!(Days::WEEKENDS.has(6) && !Days::WEEKENDS.has(0));
+        assert_eq!(serde_json::to_string(&Days(5)).unwrap(), "5");
+    }
+}

@@ -69,6 +69,79 @@ pub fn check_future(due: u64, now: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Hand-made time zones for tests (no tz database is available).
+#[cfg(test)]
+pub(crate) mod test_zone {
+    use chrono::{FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone};
+
+    /// Every local time is skipped (`Gap(false)`) or happens twice (`Gap(true)`).
+    #[derive(Clone, Copy)]
+    pub struct Gap(pub bool);
+    impl TimeZone for Gap {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            Gap(false)
+        }
+        fn offset_from_local_date(&self, _: &NaiveDate) -> LocalResult<FixedOffset> {
+            LocalResult::None
+        }
+        fn offset_from_local_datetime(&self, _: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            let utc = FixedOffset::east_opt(0).unwrap();
+            if self.0 { LocalResult::Ambiguous(utc, utc) } else { LocalResult::None }
+        }
+        fn offset_from_utc_date(&self, _: &NaiveDate) -> FixedOffset {
+            FixedOffset::east_opt(0).unwrap()
+        }
+        fn offset_from_utc_datetime(&self, _: &NaiveDateTime) -> FixedOffset {
+            FixedOffset::east_opt(0).unwrap()
+        }
+    }
+
+    /// A zone like Europe/London in 2026: UTC in winter, UTC+1 in summer.
+    /// On 2026-03-29 local 01:00-02:00 does not exist; on 2026-10-25 it happens twice.
+    #[derive(Clone, Copy)]
+    pub struct Dst;
+    fn at(y: i32, m: u32, d: u32, h: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap().and_hms_opt(h, 0, 0).unwrap()
+    }
+    fn winter() -> FixedOffset {
+        FixedOffset::east_opt(0).unwrap()
+    }
+    fn summer() -> FixedOffset {
+        FixedOffset::east_opt(3600).unwrap()
+    }
+    impl TimeZone for Dst {
+        type Offset = FixedOffset;
+        fn from_offset(_: &FixedOffset) -> Self {
+            Dst
+        }
+        fn offset_from_local_date(&self, d: &NaiveDate) -> LocalResult<FixedOffset> {
+            self.offset_from_local_datetime(&d.and_hms_opt(12, 0, 0).unwrap())
+        }
+        fn offset_from_local_datetime(&self, l: &NaiveDateTime) -> LocalResult<FixedOffset> {
+            let (gap_start, gap_end) = (at(2026, 3, 29, 1), at(2026, 3, 29, 2));
+            let (rep_start, rep_end) = (at(2026, 10, 25, 1), at(2026, 10, 25, 2));
+            if *l >= gap_start && *l < gap_end {
+                LocalResult::None
+            } else if *l >= rep_start && *l < rep_end {
+                LocalResult::Ambiguous(summer(), winter())
+            } else if *l >= gap_end && *l < rep_start {
+                LocalResult::Single(summer())
+            } else if *l >= rep_end || *l < gap_start {
+                LocalResult::Single(winter())
+            } else {
+                LocalResult::None
+            }
+        }
+        fn offset_from_utc_date(&self, d: &NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&d.and_hms_opt(12, 0, 0).unwrap())
+        }
+        fn offset_from_utc_datetime(&self, u: &NaiveDateTime) -> FixedOffset {
+            if *u >= at(2026, 3, 29, 1) && *u < at(2026, 10, 25, 1) { summer() } else { winter() }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,38 +162,7 @@ mod tests {
         assert!(parse_in("2026-12-18T15:00", &ny).is_ok());
         // A zone with real transitions is not available without a tz database;
         // exercise both arms with a hand-made zone.
-        #[derive(Clone, Copy)]
-        struct Gap(bool);
-        #[derive(Clone, Copy, Debug)]
-        struct Off;
-        impl std::fmt::Display for Off {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("+00:00")
-            }
-        }
-        impl chrono::Offset for Off {
-            fn fix(&self) -> chrono::FixedOffset {
-                chrono::FixedOffset::east_opt(0).unwrap()
-            }
-        }
-        impl TimeZone for Gap {
-            type Offset = Off;
-            fn from_offset(_: &Off) -> Self {
-                Gap(false)
-            }
-            fn offset_from_local_date(&self, _: &chrono::NaiveDate) -> LocalResult<Off> {
-                LocalResult::None
-            }
-            fn offset_from_local_datetime(&self, _: &NaiveDateTime) -> LocalResult<Off> {
-                if self.0 { LocalResult::Ambiguous(Off, Off) } else { LocalResult::None }
-            }
-            fn offset_from_utc_date(&self, _: &chrono::NaiveDate) -> Off {
-                Off
-            }
-            fn offset_from_utc_datetime(&self, _: &NaiveDateTime) -> Off {
-                Off
-            }
-        }
+        use super::test_zone::Gap;
         assert_eq!(parse_in("2026-12-18T15:00", &Gap(false)), Err("That time doesn't exist on this machine's clock.".into()));
         assert_eq!(parse_in("2026-12-18T15:00", &Gap(true)), Ok(1_797_606_000_000));
     }

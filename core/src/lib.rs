@@ -39,6 +39,7 @@ pub mod pr;
 pub mod registry;
 pub mod remembered;
 pub mod resume;
+pub mod routine;
 pub mod reviews;
 pub mod session_pick;
 pub mod speech;
