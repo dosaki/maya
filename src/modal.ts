@@ -176,7 +176,7 @@ function textTag(text: string): string {
  * hover, selection and scroll) until another reply takes its place.
  */
 function renderReply(m: ModalModel, h: ModalHandlers): HTMLElement {
-  const section = el("section", "modal__reply");
+  const section = el("section", m.replyFolded ? "modal__reply modal__reply--folded" : "modal__reply");
   const head = el("div", "modal__reply-head");
   head.append(el("span", "modal__reply-title", "Latest reply"));
   const fold = el("button", "modal__reply-fold", m.replyFolded ? "▸" : "▾");

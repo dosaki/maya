@@ -1542,7 +1542,17 @@ describe("a Native session's live terminal", () => {
 
   it("the reply panel takes at most 40% of the panel and scrolls inside", () => {
     expect(css(".modal__reply")).toMatchObject({ "max-height": "40%", flex: "none" });
-    expect(css(".modal__reply-body")).toMatchObject({ "overflow-y": "auto", "min-height": "0" });
+    expect(css(".modal__reply-body")).toMatchObject({ flex: "1", "overflow-y": "auto", "min-height": "0" });
+  });
+
+  it("the open reply panel keeps one height, so a new reply never resizes the terminal; only a fold does", () => {
+    // A height that followed the reply would change the terminal's rows, and each change resizes the session.
+    expect(css(".modal__reply")).toMatchObject({ height: "40%" });
+    expect(css(".modal__reply--folded")).toMatchObject({ height: "auto" });
+    const short = renderModal({ card: native, turns: [{ kind: "assistant", text: "ok" }], status: null, draft: "", theme: "terminal" }, handlers());
+    expect(short.querySelector(".modal__reply")?.className).toBe("modal__reply");
+    const folded = renderModal({ card: native, turns, status: null, draft: "", theme: "terminal", replyFolded: true }, handlers());
+    expect(folded.querySelector(".modal__reply")?.className).toBe("modal__reply modal__reply--folded");
   });
 
   it("folding hides the body and is remembered", async () => {
