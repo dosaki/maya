@@ -652,7 +652,7 @@ impl RoutineService {
     /// `machine_routines` from a view already built.
     fn copy_of(&self, view: &RoutinesView, now: u64, name: &str) -> MachineRoutines {
         let alerts = self.alerts.iter().filter(|a| now.saturating_sub(a.at) <= ALERT_FRESH_MS).cloned().collect();
-        MachineRoutines { machine: name.to_string(), away: false, routines: view.routines.clone(), waiting: view.waiting.clone(), scheduler: view.scheduler, alerts }
+        MachineRoutines { machine: name.to_string(), away: false, routines: view.routines.clone(), waiting: view.waiting.clone(), scheduler: view.scheduler, alerts, ..Default::default() }
     }
 }
 
@@ -1228,6 +1228,7 @@ pub(crate) fn serve(app: &AppHandle, op: RoutineOp) -> Result<Option<Value>, Str
         RoutineOp::Dismiss { id } => dismiss(app, &id).map(|()| None),
         RoutineOp::History { id } => json(history(app, &id)),
         RoutineOp::Log { id, run } => json(log_of(app, &id, &run)?),
+        RoutineOp::Create { .. } => Err("This machine does not take a new routine from Maya yet.".into()),
     }
 }
 
@@ -1287,7 +1288,7 @@ mod tests {
     }
 
     fn draft(name: &str, schedule: Schedule) -> Routine {
-        Routine { id: String::new(), name: name.into(), instructions: "Check my mail.".into(), agent: Harness::ClaudeCode, custom: None, model: None, folder: None, schedule, limit_min: 30, enabled: true, created_at: 0 }
+        Routine { id: String::new(), name: name.into(), instructions: "Check my mail.".into(), agent: Harness::ClaudeCode, custom: None, model: None, folder: None, schedule, limit_min: 30, enabled: true, created_at: 0, herself: false }
     }
 
     /// A service that runs this machine's routines.

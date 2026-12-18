@@ -93,6 +93,9 @@ pub struct Routine {
     pub limit_min: u32,
     pub enabled: bool,
     pub created_at: u64,
+    /// "Maya (herself)": at its time Maya hands the instructions to her brain; no agent runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub herself: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +311,16 @@ fn id_is_ours(id: &str) -> bool {
     id.is_empty() || id.strip_prefix("routine-").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// A herself routine runs no agent: it takes `Other` and no custom agent, model or folder.
+pub fn normalize_herself(r: &mut Routine) {
+    if r.herself {
+        r.agent = Harness::Other;
+        r.custom = None;
+        r.model = None;
+        r.folder = None;
+    }
+}
+
 /// Why a routine can't be saved, in words for the user. The name and the
 /// instructions are measured as given.
 pub fn validate(r: &Routine) -> Result<(), String> {
@@ -323,7 +336,7 @@ pub fn validate(r: &Routine) -> Result<(), String> {
     if r.instructions.chars().count() > INSTRUCTIONS_MAX {
         return Err(format!("The instructions are longer than {INSTRUCTIONS_MAX} characters."));
     }
-    if r.agent == Harness::Other {
+    if r.agent == Harness::Other && !r.herself {
         return Err("Pick an agent.".into());
     }
     if chosen_folder(r).is_some_and(|f| !crate::config::expand_home(f).is_absolute()) {
@@ -373,11 +386,27 @@ mod tests {
             limit_min: 30,
             enabled: true,
             created_at: 1,
+            herself: false,
         }
     }
 
     fn run(id: &str, started: u64) -> RunRecord {
         RunRecord { id: id.into(), routine: "routine-1".into(), started, ended: Some(started + 1), outcome: Outcome::Done, summary: None, cost_usd: None, error: None, late: false, trigger: Trigger::Schedule, notes: vec![] }
+    }
+
+    #[test]
+    fn a_herself_routine_needs_no_agent() {
+        let mut r = routine();
+        r.agent = Harness::Other;
+        assert_eq!(validate(&r).err().as_deref(), Some("Pick an agent."));
+        r.herself = true;
+        assert_eq!(validate(&r), Ok(()));
+        let mut full = Routine { agent: Harness::Codex, custom: Some("c".into()), model: Some("m".into()), folder: Some("~/x".into()), herself: true, ..routine() };
+        normalize_herself(&mut full);
+        assert_eq!((full.agent, full.custom, full.model, full.folder), (Harness::Other, None, None, None));
+        let mut plain = Routine { agent: Harness::Codex, custom: Some("c".into()), ..routine() };
+        normalize_herself(&mut plain);
+        assert_eq!((plain.agent, plain.custom.as_deref()), (Harness::Codex, Some("c")), "only a herself routine is changed");
     }
 
     #[test]
