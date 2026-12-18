@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
-import { openImage } from "./images";
+import { FAILED_TTL_MS, KEPT_IMAGES, forgetImages, openImage, resetImageCache } from "./images";
 import { renderMarkdown } from "./markdown";
 
 const session = { kind: "session", sessionId: "s1" } as const;
@@ -12,6 +12,8 @@ const flush = () => new Promise((r) => setTimeout(r, 0));
 describe("images in rendered Markdown", () => {
   beforeEach(() => {
     invoke.mockReset();
+    resetImageCache();
+    vi.useRealTimers();
     document.body.innerHTML = "";
   });
 
@@ -117,6 +119,61 @@ describe("images in rendered Markdown", () => {
   it("openImage closes on a click", () => {
     openImage("data:image/png;base64,DDDD", "d");
     document.querySelector<HTMLElement>(".md-lightbox")!.click();
+    expect(document.querySelector(".md-lightbox")).toBeNull();
+  });
+
+  it("forgetting a link asks again on the next paint, once", async () => {
+    invoke.mockResolvedValue({ url: "data:image/png;base64,OLD1" });
+    document.body.append(renderMarkdown("![c](/chart.png)", { images: session }));
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    invoke.mockResolvedValue({ url: "data:image/png;base64,NEW1" });
+    forgetImages(session, ["/chart.png"]);
+    const again = renderMarkdown("![c](/chart.png)", { images: session });
+    renderMarkdown("![c](/chart.png)", { images: session });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    document.body.append(again);
+    await flush();
+    expect(again.querySelector("img.md__img")?.getAttribute("src")).toBe("data:image/png;base64,NEW1");
+  });
+
+  it("a failed image is asked again only after the time-to-live", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    invoke.mockRejectedValue("Not now.");
+    renderMarkdown("![c](/late.png)", { images: session });
+    await flush();
+    expect(invoke).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(FAILED_TTL_MS - 1);
+    renderMarkdown("![c](/late.png)", { images: session });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(1);
+    invoke.mockResolvedValue({ url: "data:image/png;base64,EEEE" });
+    const el = renderMarkdown("![c](/late.png)", { images: session });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    document.body.append(el);
+    await flush();
+    expect(el.querySelector("img.md__img")).not.toBeNull();
+  });
+
+  it("keeps at most KEPT_IMAGES loaded images, and asks again for an evicted one", async () => {
+    invoke.mockImplementation((_cmd: string, args: { path: string }) => Promise.resolve({ url: `data:image/png;base64,${args.path}` }));
+    for (let i = 0; i <= KEPT_IMAGES; i++) {
+      renderMarkdown(`![c](/i${i}.png)`, { images: session });
+      await flush();
+    }
+    expect(invoke).toHaveBeenCalledTimes(KEPT_IMAGES + 1);
+    // /i0.png was the least recently shown, so it went; the others stayed.
+    renderMarkdown("![c](/i1.png)", { images: session });
+    expect(invoke).toHaveBeenCalledTimes(KEPT_IMAGES + 1);
+    renderMarkdown("![c](/i0.png)", { images: session });
+    expect(invoke).toHaveBeenCalledTimes(KEPT_IMAGES + 2);
+  });
+
+  it("an image inside a link does not open the lightbox", async () => {
+    invoke.mockResolvedValue({ url: "data:image/png;base64,FFFF" });
+    document.body.append(renderMarkdown("[![c](/linked.png)](https://ex.com/p)", { images: session }));
+    await flush();
+    document.querySelector<HTMLImageElement>("a img.md__img")!.click();
     expect(document.querySelector(".md-lightbox")).toBeNull();
   });
 });

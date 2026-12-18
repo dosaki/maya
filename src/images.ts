@@ -3,10 +3,45 @@ import { invoke } from "@tauri-apps/api/core";
 /** Where a view's images come from: a session's own machine, or the main's chat. */
 export type ImageSource = { kind: "session"; sessionId: string } | { kind: "chat" };
 
-type Entry = { state: "loading" } | { state: "ok"; url: string } | { state: "failed"; reason: string };
+type Entry = { state: "loading" } | { state: "ok"; url: string } | { state: "failed"; reason: string; at: number };
+
+/** A failed image is asked again once this long has passed (a phone reconnecting, a busy assistant). */
+export const FAILED_TTL_MS = 45_000;
+/** How many loaded images are kept (each can be a few MB as a data URL); the least recently shown go first. */
+export const KEPT_IMAGES = 40;
 
 /** Each image asked for, keyed `${source key}|${link}`; a web image sits under `web|${link}` once its button is clicked. */
 const cache = new Map<string, Entry>();
+
+/** Empties the cache; for tests. */
+export function resetImageCache(): void {
+  cache.clear();
+}
+
+/** Marks a loaded image as the most recently shown, and drops the oldest ones beyond `KEPT_IMAGES`. */
+function keep(key: string): void {
+  const entry = cache.get(key);
+  if (!entry) return;
+  cache.delete(key);
+  cache.set(key, entry);
+  let loaded = 0;
+  for (const [k, e] of cache) if (e.state === "ok" && !k.startsWith("web|")) loaded++;
+  for (const [k, e] of cache) {
+    if (loaded <= KEPT_IMAGES) break;
+    if (e.state === "ok" && !k.startsWith("web|") && k !== key) {
+      cache.delete(k);
+      loaded--;
+    }
+  }
+}
+
+/**
+ * Drops what is known of these links, so the next paint asks again: a reply
+ * that names a file again may mean the file changed.
+ */
+export function forgetImages(source: ImageSource, links: string[]): void {
+  for (const link of links) cache.delete(`${sourceKey(source)}|${link}`);
+}
 
 function sourceKey(source: ImageSource): string {
   return source.kind === "session" ? `session:${source.sessionId}` : "chat";
@@ -40,7 +75,11 @@ function picture(url: string, alt: string): HTMLImageElement {
   img.className = "md__img";
   img.src = url;
   img.alt = alt;
-  img.addEventListener("click", () => openImage(url, alt));
+  img.addEventListener("click", () => {
+    // An image inside a link follows the link, not the lightbox.
+    if (img.closest("a[href]")) return;
+    openImage(url, alt);
+  });
   return img;
 }
 
@@ -65,11 +104,21 @@ function settle(key: string, link: string): void {
 }
 
 function load(source: ImageSource, link: string, key: string): void {
-  cache.set(key, { state: "loading" });
+  const mine: Entry = { state: "loading" };
+  cache.set(key, mine);
   const asked = source.kind === "session" ? invoke<{ url: string }>("session_image", { sessionId: source.sessionId, path: link }) : invoke<{ url: string }>("chat_image", { path: link });
+  // A result that arrives after the entry was forgotten or replaced is stale.
+  const current = () => cache.get(key) === mine;
   asked.then(
-    (r) => cache.set(key, { state: "ok", url: r.url }),
-    (e) => cache.set(key, { state: "failed", reason: typeof e === "string" ? e : e instanceof Error ? e.message : "It could not be read." }),
+    (r) => {
+      if (!current()) return;
+      cache.set(key, { state: "ok", url: r.url });
+      keep(key);
+    },
+    (e) => {
+      if (!current()) return;
+      cache.set(key, { state: "failed", reason: typeof e === "string" ? e : e instanceof Error ? e.message : "It could not be read.", at: Date.now() });
+    },
   ).then(() => settle(key, link));
 }
 
@@ -101,7 +150,9 @@ export function fillImages(root: HTMLElement, source: ImageSource | undefined): 
       continue;
     }
     const key = `${sourceKey(source)}|${link}`;
-    if (!cache.has(key)) load(source, link, key);
+    const known = cache.get(key);
+    if (!known || (known.state === "failed" && Date.now() - known.at >= FAILED_TTL_MS)) load(source, link, key);
+    else if (known.state === "ok") keep(key);
     el.replaceWith(build(link, alt, key, cache.get(key), el));
   }
 }

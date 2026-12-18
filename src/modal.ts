@@ -2,7 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { answerGuard, stopButton, stopGuard } from "./answer";
 import { composeMessage, makeAttachments, pastedFiles, renderChips, type Attachment } from "./attachments";
-import { renderMarkdown } from "./markdown";
+import { imageLinks, renderMarkdown } from "./markdown";
+import { forgetImages } from "./images";
 import { projectName } from "./format";
 import { iconElement } from "./icons";
 import { MENU_PICK, renderMenu, type MenuPick } from "./menu";
@@ -117,6 +118,8 @@ export interface ModalModel {
   commands?: CommandInfo[];
   /** The live look's latest-reply panel shows only its header. */
   replyFolded?: boolean;
+  /** No history read has landed yet for this viewer: the reply panel says Loading, not "No reply yet". */
+  historyLoading?: boolean;
 }
 
 export interface ModalHandlers {
@@ -185,6 +188,9 @@ function renderReply(m: ModalModel, h: ModalHandlers): HTMLElement {
   fold.title = m.replyFolded ? "Show the latest reply" : "Fold the latest reply";
   fold.setAttribute("aria-label", fold.title);
   fold.setAttribute("aria-expanded", String(!m.replyFolded));
+  // Taking no focus, the terminal keeps it and a phone's keyboard stays up.
+  fold.addEventListener("pointerdown", (e) => e.preventDefault());
+  fold.addEventListener("mousedown", (e) => e.preventDefault());
   fold.addEventListener("click", () => h.onToggleReply?.());
   head.append(fold);
   section.append(head);
@@ -195,9 +201,9 @@ function renderReply(m: ModalModel, h: ModalHandlers): HTMLElement {
     body.dataset.key = `reply:${textTag(reply.text)}`;
     body.append(renderMarkdown(reply.text, { images: { kind: "session", sessionId: m.card.sessionId } }));
   } else {
-    body.dataset.key = "reply:none";
+    body.dataset.key = m.historyLoading ? "reply:loading" : "reply:none";
     body.classList.add("modal__reply-body--empty");
-    body.textContent = "No reply yet.";
+    body.textContent = m.historyLoading ? "Loading…" : "No reply yet.";
   }
   section.append(body);
   section.addEventListener("click", (ev) => {
@@ -1439,10 +1445,13 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
   current.lastFetchAt = Date.now();
   const read = ++historyReads;
   let turns: Turn[];
+  let failed = false;
   try {
     turns = await invoke<Turn[]>("session_history", { sessionId: card.sessionId });
   } catch (e) {
-    turns = [];
+    failed = true;
+    // The live look's reply panel keeps the last good reply through a failed read.
+    turns = isLive(card, current.model.theme) ? current.model.turns : [];
     current.model.status = { ok: false, text: String(e) };
     opts = { ...opts, force: true };
   }
@@ -1454,9 +1463,23 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
     return;
   }
   current.applied = read;
+  if (!failed) {
+    // A reply that is new may name a file again, changed: ask for its images afresh. The first read has nothing stale.
+    if (!current.model.historyLoading) forgetNewImages(current.model.turns, turns, card.sessionId);
+    current.model.historyLoading = false;
+  }
   const changed = !sameTurns(current.model.turns, turns);
   current.model.turns = turns;
   if (changed || opts.force) paint({ focusInput: opts.focusInput ?? false });
+}
+
+/** Forgets the images of each agent turn in `next` that `prev` did not hold. */
+function forgetNewImages(prev: Turn[], next: Turn[], sessionId: string): void {
+  for (const t of next) {
+    if ((t.kind !== "assistant" && t.kind !== "peer") || t.notice) continue;
+    if (prev.some((p) => p.kind === t.kind && p.text === t.text)) continue;
+    forgetImages({ kind: "session", sessionId }, imageLinks(t.text));
+  }
 }
 
 /** The slash menu each rendered composer built, found again from its list element. */
@@ -1523,7 +1546,7 @@ export async function openModal(card: Card): Promise<void> {
     // Escape in the live terminal is the program's.
     if (e.key === "Escape" && !(e.target instanceof Element && e.target.closest(".modal__live"))) dismissModal();
   };
-  current = { model: { card, turns: [], status: null, draft: drafts.get(card.sessionId) ?? "" }, keyHandler, lastFetchAt: 0 };
+  current = { model: { card, turns: [], status: null, draft: drafts.get(card.sessionId) ?? "", historyLoading: true }, keyHandler, lastFetchAt: 0 };
   const me = current;
   // Not while the page is hidden (the phone's app in the background): each
   // read would be a round trip to the main. Shown again, one read if due.

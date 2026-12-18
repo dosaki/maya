@@ -1531,6 +1531,57 @@ describe("a Native session's live terminal", () => {
     expect(el.querySelector(".modal__reply-body")?.textContent).toBe("No reply yet.");
   });
 
+  it("says Loading until the first history read lands, then No reply yet", async () => {
+    let answer!: (t: Turn[]) => void;
+    invoke.mockImplementation((cmd: string) => (cmd === "session_history" ? new Promise<Turn[]>((r) => { answer = r; }) : Promise.resolve(null)));
+    setViewerTheme("terminal");
+    const opening = openModal(native);
+    await flush();
+    expect(host().querySelector(".modal__reply-body")?.textContent).toBe("Loading…");
+    answer([{ kind: "user", text: "x" }]);
+    await opening;
+    await flush();
+    expect(host().querySelector(".modal__reply-body")?.textContent).toBe("No reply yet.");
+    closeModal();
+  });
+
+  it("a failed history read keeps the reply on screen", async () => {
+    let fail = false;
+    invoke.mockImplementation((cmd: string) => (cmd === "session_history" ? (fail ? Promise.reject(new Error("gone")) : Promise.resolve(turns)) : Promise.resolve(null)));
+    setViewerTheme("terminal");
+    await openModal(native);
+    await flush();
+    expect(host().querySelector(".modal__reply .md")?.textContent?.trim()).toBe("hello");
+    fail = true;
+    refreshModal([{ ...native, state: "working", stateSince: 5 }]);
+    await flush();
+    expect(host().querySelector(".modal__reply .md")?.textContent?.trim()).toBe("hello");
+    closeModal();
+  });
+
+  it("a new reply makes its images be asked for again", async () => {
+    let said: Turn[] = [{ kind: "assistant", text: "![c](/chart.png)" }];
+    invoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_history" ? said : cmd === "session_image" ? { url: "data:image/png;base64,AAAA" } : null));
+    setViewerTheme("terminal");
+    await openModal(native);
+    await flush();
+    const asked = () => invoke.mock.calls.filter((c) => c[0] === "session_image").length;
+    expect(asked()).toBe(1);
+    said = [...said, { kind: "assistant", text: "Redrawn: ![c](/chart.png)" }];
+    refreshModal([{ ...native, state: "working", stateSince: 5 }]);
+    await flush();
+    expect(asked()).toBe(2);
+    closeModal();
+  });
+
+  it("the fold button takes no focus from the terminal", () => {
+    const el = renderModal({ card: native, turns, status: null, draft: "", theme: "terminal" }, handlers());
+    const fold = el.querySelector<HTMLButtonElement>(".modal__reply-fold")!;
+    const down = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
+    fold.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+  });
+
   it("the reply's links open in the browser", () => {
     const h = handlers();
     const el = renderModal({ card: native, turns: [{ kind: "assistant", text: "[pr](https://github.com/o/r/pull/1)" }], status: null, draft: "", theme: "terminal" }, h);

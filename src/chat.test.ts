@@ -3,7 +3,8 @@ import { describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
-import { renderChat, type ChatTurn } from "./chat";
+import { forgetNewChatImages, renderChat, type ChatTurn } from "./chat";
+import { renderMarkdown } from "./markdown";
 import { defaultKeys, setKeyBindings } from "./keys";
 
 const turn = (who: string, text: string, via: ChatTurn["via"]): ChatTurn => ({ who, text, at: 1, via });
@@ -120,5 +121,21 @@ describe("renderChat", () => {
     el.querySelector<HTMLButtonElement>("[data-action=chat-send]")!.click();
     expect(h.onSend).toHaveBeenCalledTimes(1);
     expect(renderChat({ turns: [], status: idle, draft: "" }, h).querySelector("[data-action=chat-send]")).toBeNull();
+  });
+});
+
+describe("a new Maya turn naming an image", () => {
+  it("makes the chat ask for it again, an old one does not", async () => {
+    invoke.mockReset();
+    invoke.mockResolvedValue({ url: "data:image/png;base64,AAAA" });
+    const old = turn("maya", "![c](/chat-fresh.png)", "chat");
+    renderMarkdown(old.text, { images: { kind: "chat" } });
+    await new Promise((r) => setTimeout(r, 0));
+    forgetNewChatImages([old], [old]);
+    renderMarkdown(old.text, { images: { kind: "chat" } });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    forgetNewChatImages([old], [old, { ...old, at: 2 }]);
+    renderMarkdown(old.text, { images: { kind: "chat" } });
+    expect(invoke).toHaveBeenCalledTimes(2);
   });
 });
