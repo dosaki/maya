@@ -362,6 +362,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_CUSTOM_RESUME.to_string());
         // Routines: any member's request on a machine's routines, through this main.
         caps.push(net::protocol::CAP_ROUTINES.to_string());
+        // Images: this main's Chat's, read from its own disk.
+        caps.push(net::protocol::CAP_IMAGES.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -1741,6 +1743,22 @@ fn session_history(app: AppHandle, state: TauriState<AppState>, session_id: Stri
     actions::session_history(&local(&state), &session_id)
 }
 
+/// An image a session's reply names: read here, or asked of the session's machine.
+#[tauri::command(async)]
+fn session_image(app: AppHandle, state: TauriState<AppState>, session_id: String, path: String) -> Result<maya_core::image::ImageData, String> {
+    if let Some(machine) = remote_machine_of(&state, &session_id) {
+        maya_core::net::routing::check_remote_images(&remote_boards(&state), &machine)?;
+        return route_data(&app, &machine, CommandKind::Image { session: session_id, path });
+    }
+    actions::session_image(&local(&state), &session_id, &path)
+}
+
+/// An image this machine's Chat names. The desktop's Chat is this machine's brain's.
+#[tauri::command(async)]
+fn chat_image(path: String) -> Result<maya_core::image::ImageData, String> {
+    maya_core::image::read(&path, None)
+}
+
 /// The slash commands a session can run: its machine's, its project's and the user's.
 #[tauri::command(async)]
 fn session_commands(app: AppHandle, state: TauriState<AppState>, session_id: String) -> Result<Vec<maya_core::commands::CommandInfo>, String> {
@@ -2580,6 +2598,8 @@ pub fn run() {
             list_sessions,
             focus_session,
             session_history,
+            session_image,
+            chat_image,
             send_reply,
             answer_question,
             answer_pick,

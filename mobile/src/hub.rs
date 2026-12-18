@@ -11,7 +11,7 @@ use maya_core::model::Card;
 use maya_core::net::identity::{self, Keypair};
 use maya_core::net::client::{check_pair_args, pair_with, reconnect, ClientHandle, ClientNotify, Executor, RequestLane, NOT_CONNECTED, NOT_PAIRED, NO_SUCH_TERMINAL, REMOVED, REQUEST_TIMEOUT};
 use maya_core::net::live::{FrameSink, TermEvent, TermFrame};
-use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_MIRROR, CAP_ROUTINES, CAP_WORK, DEFAULT_PORT};
+use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_IMAGES, CAP_MIRROR, CAP_ROUTINES, CAP_WORK, DEFAULT_PORT};
 use maya_core::net::routing::MachineInfo;
 use maya_core::remembered::{self, RememberedRow, ResumeOutcome};
 use maya_core::net::{AssistantLink, MirrorAccess, NetworkStatus};
@@ -118,7 +118,7 @@ fn keep_last(turns: &mut Vec<Value>) {
 /// What this phone says it can do: follow a moved main, mirror the main's
 /// board, show its Chat and its My Work.
 fn phone_caps() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_MIRROR.into(), CAP_CHAT.into(), CAP_WORK.into(), CAP_ROUTINES.into()]
+    vec![CAP_FOLLOW.into(), CAP_MIRROR.into(), CAP_CHAT.into(), CAP_WORK.into(), CAP_ROUTINES.into(), CAP_IMAGES.into()]
 }
 
 /// What the page gets over `"work"` and `work_state`, in the desktop page's
@@ -257,6 +257,8 @@ pub struct Hub {
     /// What `request` was given, in a test. Taken alone.
     #[cfg(test)]
     pub(crate) requested: Mutex<Vec<Request>>,
+    /// The joined main's `welcome` listed `CAP_IMAGES`: only then is a `ChatImage` sent.
+    main_images: AtomicBool,
 }
 
 /// Whether board events may be spoken at all: Speak is on and the phone is
@@ -277,6 +279,7 @@ impl Hub {
             sent: Mutex::new(Vec::new()),
             #[cfg(test)]
             requested: Mutex::new(Vec::new()),
+            main_images: AtomicBool::new(false),
         })
     }
 
@@ -388,6 +391,16 @@ impl Hub {
             }
         }
         serde_json::json!({"dot": "idle", "pending": null, "job": null, "ready": false, "dormant": dormant})
+    }
+
+    /// An image the main's Chat names: asked only of a main that announced
+    /// `CAP_IMAGES`, since an older one would not know the request.
+    pub fn chat_image(&self, path: String) -> Result<maya_core::image::ImageData, String> {
+        if !self.main_images.load(Ordering::SeqCst) {
+            return Err(maya_core::net::routing::NO_IMAGES.into());
+        }
+        let value = self.chat_request(Request::ChatImage { path })?.ok_or("The main sent no result.")?;
+        serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
     /// Sends a Chat request (`ChatSend`, `ChatSeen`, `WindowCancel`,
@@ -1191,6 +1204,8 @@ impl ClientNotify for HubClientNotify {
             let mut w = h.work.lock().unwrap();
             w.main_work = None;
             w.seen = None;
+            drop(w);
+            h.main_images.store(false, Ordering::SeqCst);
         }
         let name = main_name.to_string();
         // `via_relay` was told just before this and stays.
@@ -1273,6 +1288,7 @@ impl ClientNotify for HubClientNotify {
         let chat = caps.iter().any(|c| c == CAP_CHAT);
         if let Some(h) = self.hub.upgrade().filter(|_| !self.stop.load(Ordering::SeqCst)) {
             h.work.lock().unwrap().main_work = Some(caps.iter().any(|c| c == CAP_WORK));
+            h.main_images.store(caps.iter().any(|c| c == CAP_IMAGES), Ordering::SeqCst);
         }
         self.set(|l| {
             l.voice = voice;
@@ -1721,7 +1737,20 @@ mod tests {
 
     #[test]
     fn the_phone_asks_to_follow_mirror_chat_and_my_work_but_not_lead() {
-        assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into(), maya_core::net::protocol::CAP_WORK.into(), CAP_ROUTINES.to_string()]);
+        assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into(), maya_core::net::protocol::CAP_WORK.into(), CAP_ROUTINES.to_string(), CAP_IMAGES.to_string()]);
+    }
+
+    #[test]
+    fn a_chat_image_goes_only_to_a_main_that_announced_images() {
+        let (hub, _, _, notify) = work_hub(true);
+        notify.main_caps(&[maya_core::net::protocol::CAP_CHAT.into()]);
+        assert_eq!(hub.chat_image("a.png".into()), Err(maya_core::net::routing::NO_IMAGES.to_string()));
+        assert!(!hub.requested.lock().unwrap().iter().any(|r| matches!(r, Request::ChatImage { .. })), "nothing was sent");
+        notify.main_caps(&[maya_core::net::protocol::CAP_CHAT.into(), CAP_IMAGES.into()]);
+        let _ = hub.chat_image("a.png".into());
+        assert!(hub.requested.lock().unwrap().contains(&Request::ChatImage { path: "a.png".into() }));
+        notify.connected("Yhi");
+        assert_eq!(hub.chat_image("a.png".into()), Err(maya_core::net::routing::NO_IMAGES.to_string()), "a new connection says again");
     }
 
     #[test]

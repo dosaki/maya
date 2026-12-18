@@ -10,9 +10,9 @@ use crate::listener::{self, Interpreted, VoiceContext};
 use crate::net::client::{pair_with, reconnect, reply_with_attachments, ClientHandle, ClientNotify, Executor, RequestLane, NOT_PAIRED, REMOVED};
 use crate::net::promote;
 use crate::net::merge;
-use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
+use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_IMAGES, CAP_LEAD, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
-use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_images, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
 use crate::net::AssistantLink;
 use crate::config::{self, NetworkRole};
@@ -693,8 +693,7 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         voice @ (Request::Interpret { .. } | Request::Execute { .. }) => serve_voice(app, voice),
         Request::ChatHistory => to_data(serde_json::json!({ "turns": listener::chat_history(app.state()), "status": crate::brain_app::status(app) })),
         Request::ChatSend { text } => listener::chat_send(app.clone(), text).map(|()| None),
-        // Temporary: Task 3 answers it from the chat.
-        Request::ChatImage { .. } => Err("Not yet.".into()),
+        Request::ChatImage { path } => to_data(chat_image_for_peer(&listener::chat_history(app.state()), &path)?),
         Request::ChatSeen => {
             listener::chat_seen(app.clone());
             Ok(None)
@@ -741,6 +740,9 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
                 Some(m) => {
                     if matches!(kind, CommandKind::ListCommands { .. }) {
                         check_remote_commands(&crate::remote_boards(&state), &m)?;
+                    }
+                    if matches!(kind, CommandKind::Image { .. }) {
+                        check_remote_images(&crate::remote_boards(&state), &m)?;
                     }
                     send_command(app, &m, kind, ROUTE_TIMEOUT)
                 }
@@ -838,14 +840,22 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
         CommandKind::Promote { .. } => Err(maya_core::net::client::CANNOT_LEAD.into()),
         CommandKind::AskBrain { question } => crate::brain_ask::answer(app, &question),
         CommandKind::Routine { op } => crate::routines_app::serve(app, op),
-        // Temporary: Task 3 reads the image here.
-        CommandKind::Image { .. } => Err("Not yet.".into()),
+        CommandKind::Image { session, path } => to_data(actions::remote_image(&l, &session, &path)?),
     }
 }
 
 /// What an assistant offers the main to ask of it.
 fn caps_list() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into(), CAP_ROUTINES.into()]
+    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into(), CAP_ROUTINES.into(), CAP_IMAGES.into()]
+}
+
+/// An image another Maya asks of this machine's Chat: only one a reply of
+/// Maya's names, so a peer cannot read a file the chat never showed.
+fn chat_image_for_peer(turns: &[maya_core::brain::chat::ChatTurn], link: &str) -> Result<maya_core::image::ImageData, String> {
+    if !maya_core::image::mentioned(turns.iter().filter(|t| t.who == "maya").map(|t| t.text.as_str()), link) {
+        return Err(maya_core::image::NOT_MENTIONED.into());
+    }
+    maya_core::image::read(link, None)
 }
 
 #[cfg(test)]
@@ -859,6 +869,25 @@ mod tests {
         assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
         assert!(caps_list().contains(&CAP_CUSTOM_AGENTS.to_string()), "it starts its custom agents");
         assert!(caps_list().contains(&CAP_CUSTOM_RESUME.to_string()), "it resumes with its custom agents");
+    }
+
+    #[test]
+    fn an_assistant_offers_images() {
+        assert!(caps_list().contains(&CAP_IMAGES.to_string()));
+    }
+
+    #[test]
+    fn a_peer_reads_a_chat_image_only_when_maya_named_it() {
+        use maya_core::brain::chat::ChatTurn;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chart.png");
+        std::fs::write(&file, [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4]).unwrap();
+        let link = file.to_string_lossy().to_string();
+        let turn = |who: &str, text: String| ChatTurn { who: who.into(), text, at: 1, via: maya_core::window::Via::Chat };
+        let user_only = vec![turn("user", format!("show {link}"))];
+        assert_eq!(chat_image_for_peer(&user_only, &link).unwrap_err(), maya_core::image::NOT_MENTIONED);
+        let said = vec![turn("maya", format!("here ![c]({link})"))];
+        assert!(chat_image_for_peer(&said, &link).is_ok());
     }
 
     #[test]

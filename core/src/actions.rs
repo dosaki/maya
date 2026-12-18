@@ -659,6 +659,24 @@ pub fn remote_history(l: &Local, session_id: &str) -> Result<Vec<transcript::Tur
     session_history(l, session_id).map(transcript::for_remote)
 }
 
+/// An image a session's reply names, read with the session's folder for a
+/// relative link. For this machine's own page: no mention check.
+pub fn session_image(l: &Local, session_id: &str, link: &str) -> Result<crate::image::ImageData, String> {
+    let card = l.store.lock().unwrap().card_for(session_id, now_ms()).ok_or("Session is no longer running.")?;
+    crate::image::read(link, Some(Path::new(&card.cwd)))
+}
+
+/// An image for another machine: only one the session's own replies name,
+/// so a phone cannot read a file the session never wrote about.
+pub fn remote_image(l: &Local, session_id: &str, link: &str) -> Result<crate::image::ImageData, String> {
+    let turns = session_history(l, session_id)?;
+    let said = turns.iter().filter(|t| matches!(t.kind, transcript::TurnKind::Assistant | transcript::TurnKind::Peer)).map(|t| t.text.as_str());
+    if !crate::image::mentioned(said, link) {
+        return Err(crate::image::NOT_MENTIONED.into());
+    }
+    session_image(l, session_id, link)
+}
+
 /// The slash commands the session can run: its agent's, its project's and
 /// the user's.
 pub fn session_commands(l: &Local, session_id: &str) -> Result<Vec<crate::commands::CommandInfo>, String> {
@@ -2779,6 +2797,44 @@ mod tests {
         let fake = FakeTerminal::default();
         let l = Local { store: &store, terminal: &fake };
         assert_eq!(session_history(&l, "s1").unwrap(), vec![transcript::Turn::new(transcript::TurnKind::Peer, "hello".into())]);
+    }
+
+    const PNG_BYTES: [u8; 12] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+
+    /// A session whose folder holds `chart.png` and `other.png` and whose
+    /// transcript has the given turns (`(role, text)`).
+    fn image_session(turns: &[(&str, &str)]) -> (tempfile::TempDir, tempfile::TempDir, Mutex<Store>) {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join("chart.png"), PNG_BYTES).unwrap();
+        std::fs::write(repo.path().join("other.png"), PNG_BYTES).unwrap();
+        let (d, store) = store_with_session_in("s1", 4242, &repo.path().to_string_lossy());
+        let s = store.lock().unwrap().session("s1").unwrap();
+        let path = store.lock().unwrap().transcript_path_for(&s);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let lines: Vec<String> = turns
+            .iter()
+            .map(|(role, text)| serde_json::json!({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string())
+            .collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        (repo, d, store)
+    }
+
+    #[test]
+    fn remote_image_needs_the_link_in_a_reply() {
+        let (_r, _d, store) = image_session(&[("assistant", "Here: ![c](chart.png)")]);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert!(remote_image(&l, "s1", "chart.png").is_ok());
+        assert_eq!(remote_image(&l, "s1", "other.png"), Err(crate::image::NOT_MENTIONED.into()));
+        assert!(session_image(&l, "s1", "other.png").is_ok(), "this machine's own page needs no mention");
+    }
+
+    #[test]
+    fn a_link_the_user_typed_is_not_enough() {
+        let (_r, _d, store) = image_session(&[("user", "show me ![c](chart.png)")]);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert_eq!(remote_image(&l, "s1", "chart.png"), Err(crate::image::NOT_MENTIONED.into()));
     }
 
     #[test]
