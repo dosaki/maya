@@ -58,14 +58,24 @@ fn is_network(path: &Path) -> bool {
     use std::path::Component;
     // Automounted network roots: touching a path under them makes this
     // machine contact the host it names (macOS mounts /net/<host> on demand).
-    const ROOTS: [&str; 3] = ["net", "Network", "afs"];
-    let mut parts = path.components();
-    if parts.next() != Some(Component::RootDir) {
+    // Compared without case: macOS's disk usually ignores it (`/NET/host`).
+    const ROOTS: [&str; 3] = ["net", "network", "afs"];
+    if !path.has_root() {
         return false;
     }
-    // `/..` and `/.` are still the root.
-    let first = parts.find(|c| !matches!(c, Component::ParentDir | Component::CurDir));
-    matches!(first, Some(Component::Normal(name)) if ROOTS.iter().any(|r| name == *r))
+    // Resolve `.` and `..` by their text first, so `/tmp/../net/host` is caught;
+    // `..` at the root stays at the root.
+    let mut kept: Vec<&std::ffi::OsStr> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => kept.push(name),
+            Component::ParentDir => {
+                kept.pop();
+            }
+            _ => {}
+        }
+    }
+    kept.first().is_some_and(|name| ROOTS.iter().any(|r| name.as_encoded_bytes().eq_ignore_ascii_case(r.as_bytes())))
 }
 
 /// Turns the link text of a Markdown image into a file path. A relative path
@@ -92,20 +102,19 @@ pub fn resolve(link: &str, folder: Option<&Path>) -> Result<PathBuf, String> {
     if expanded.is_absolute() {
         return Ok(expanded);
     }
+    // A `..` is refused before the disk is touched: following it could leave
+    // the folder, or reach a network root that mounts on access.
+    if expanded.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(OUTSIDE.to_string());
+    }
     let folder = folder.ok_or_else(|| NO_FOLDER.to_string())?;
     let root = folder.canonicalize().map_err(|_| NO_FOLDER.to_string())?;
     let joined = root.join(&expanded);
     match joined.canonicalize() {
         Ok(real) if real.starts_with(&root) => Ok(real),
         Ok(_) => Err(OUTSIDE.to_string()),
-        Err(_) => {
-            // Not there (yet): refuse a `..` that could leave, else let `read` say it is missing.
-            if expanded.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-                Err(OUTSIDE.to_string())
-            } else {
-                Ok(joined)
-            }
-        }
+        // Not there (yet): `read` says it is missing.
+        Err(_) => Ok(joined),
     }
 }
 
@@ -293,7 +302,7 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn automounted_network_roots_are_refused() {
-        for link in ["/net/host/share/a.png", "//net/host/a.png", "/../net/host/a.png", "/Network/Servers/host/a.png", "/afs/cell/a.png", "file:///net/host/a.png"] {
+        for link in ["/net/host/share/a.png", "//net/host/a.png", "/../net/host/a.png", "/tmp/../net/host/a.png", "/./tmp/x/../../NET/host/a.png", "/NET/host/a.png", "/Network/Servers/host/a.png", "/afs/cell/a.png", "file:///net/host/a.png", "~/../../net/host/a.png"] {
             assert_eq!(resolve(link, None), Err(NETWORK.to_string()), "{link}");
         }
         assert_eq!(resolve("/tmp/net/a.png", None), Ok(PathBuf::from("/tmp/net/a.png")), "only the root counts");
