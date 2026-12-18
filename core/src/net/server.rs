@@ -2214,7 +2214,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
             let refusal = if !allowed {
                 Some(format!("{} has not allowed this Maya to control its sessions.", ctx.main_name))
-            } else if matches!(request, Request::Command(CommandKind::Promote { .. } | CommandKind::AskBrain { .. })) {
+            } else if matches!(request, Request::Command(CommandKind::Promote { .. } | CommandKind::AskBrain { .. } | CommandKind::Routine { .. })) {
                 Some("That cannot be requested.".to_string())
             } else {
                 None
@@ -6261,6 +6261,40 @@ mod tests {
             assert_eq!(got, id);
             assert_eq!(e, format!("New routines are made on their own machine, or by Maya on {main}."));
         }
+        assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
+        handle.stop();
+    }
+
+    #[test]
+    fn a_member_cannot_send_a_routine_command_past_the_gate() {
+        use crate::routine::view::RoutineOp;
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let routine = crate::routine::Routine {
+            id: String::new(),
+            name: "Gmail check".into(),
+            instructions: "Check my mail.".into(),
+            agent: crate::model::Harness::ClaudeCode,
+            custom: None,
+            model: None,
+            folder: None,
+            schedule: crate::routine::Schedule::Manual,
+            limit_min: 30,
+            enabled: true,
+            created_at: 0,
+            herself: false,
+        };
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_ROUTINES]);
+        let request = Request::Command(CommandKind::Routine { op: RoutineOp::Create { routine } });
+        send(&mut phone, &Up::Request { id: 1, machine: Some("laptop".into()), request });
+        let resp = loop {
+            match recv(&mut phone) {
+                r @ Down::Response { .. } => break r,
+                _ => continue,
+            }
+        };
+        let Down::Response { id: 1, ok: false, error: Some(e), .. } = resp else { panic!("expected a refusal: {resp:?}") };
+        assert_eq!(e, "That cannot be requested.");
         assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
         handle.stop();
     }
