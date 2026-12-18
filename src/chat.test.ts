@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+
+const invoke = vi.fn();
+vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+
 import { renderChat, type ChatTurn } from "./chat";
 import { defaultKeys, setKeyBindings } from "./keys";
 
@@ -13,6 +17,16 @@ describe("renderChat", () => {
     const [user, maya] = el.querySelectorAll(".chat__turn");
     expect(user.textContent).toBe("**hi**");
     expect(maya.querySelector(".md strong")!.textContent).toBe("Done.");
+  });
+
+  it("Maya's turns get chat images; the user's do not", () => {
+    invoke.mockReset();
+    invoke.mockImplementation(() => new Promise(() => undefined));
+    const h = { onSend: vi.fn(), onCancel: vi.fn(), onStop: vi.fn(), onOpenLink: vi.fn() };
+    const el = renderChat({ turns: [turn("user", "![u](/u.png)", "chat"), turn("maya", "![m](/m.png)", "maya")], status: idle, draft: "" }, h);
+    expect(invoke.mock.calls.filter((c) => c[0] === "chat_image")).toEqual([["chat_image", { path: "/m.png" }]]);
+    expect(invoke.mock.calls.filter((c) => c[0] === "session_image")).toEqual([]);
+    expect(el.querySelector(".chat__turn--maya .md__img--missing")).toBeNull();
   });
 
   it("her links open in the browser and unsafe ones are inert", () => {

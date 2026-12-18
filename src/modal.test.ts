@@ -13,7 +13,7 @@ vi.mock("./live", () => ({
   },
 }));
 
-import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
+import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
 import { comboLabel, defaultKeys, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
@@ -435,6 +435,19 @@ describe("panel size", () => {
 });
 
 describe("renderModal", () => {
+  it("assistant and peer turns get session images; user turns get none", () => {
+    invoke.mockReset();
+    invoke.mockImplementation(() => new Promise(() => undefined));
+    const said: Turn[] = [{ kind: "user", text: "![u](/u.png)" }, { kind: "assistant", text: "![a](/a.png)" }, { kind: "peer", text: "![p](/p.png)" }];
+    const el = renderModal({ card: base, turns: said, status: null, draft: "" }, handlers());
+    expect(invoke.mock.calls.filter((c) => c[0] === "session_image")).toEqual([
+      ["session_image", { sessionId: "s", path: "/a.png" }],
+      ["session_image", { sessionId: "s", path: "/p.png" }],
+    ]);
+    expect(el.querySelector(".turn--user .md__img--missing")).not.toBeNull();
+    expect(el.querySelector(".turn--assistant .md__img--missing")).toBeNull();
+  });
+
   it("shows header, turns with kind classes and a composer", () => {
     const h = handlers();
     const el = renderModal({ card: base, turns, status: null, draft: "" }, h);
@@ -1382,7 +1395,7 @@ describe("a Native session's live terminal", () => {
     expect(isLive(base, "terminal")).toBe(false);
   });
 
-  it("a local Native card in the terminal look is a live terminal and nothing else", () => {
+  it("a local Native card in the terminal look is its latest reply over a live terminal, and nothing else", () => {
     for (const card of [native, { ...asking, native: true, stateSince: 0 }]) {
       const el = renderModal({ card, turns, status: null, draft: "", theme: "terminal" }, handlers(), 10_000);
       expect(el.querySelector(".modal__head")).not.toBeNull();
@@ -1390,7 +1403,7 @@ describe("a Native session's live terminal", () => {
       expect(el.querySelector(".modal__statusline--foot")).not.toBeNull();
       for (const gone of [".modal__composer", ".modal__banner", ".modal__history", ".menu", ".modal__tweaks", ".modal__chips"]) expect(el.querySelector(gone), gone).toBeNull();
       const panel = el.querySelector(".modal__panel")!;
-      expect([...panel.children].map((c) => c.className)).toEqual(["modal__head", "modal__live", "modal__statusline modal__statusline--foot"]);
+      expect([...panel.children].map((c) => c.className)).toEqual(["modal__head", "modal__reply", "modal__live", "modal__statusline modal__statusline--foot"]);
     }
   });
 
@@ -1482,24 +1495,131 @@ describe("a Native session's live terminal", () => {
     closeModal();
   });
 
-  it("reads no history while live, and reads it again on switching to the chat look", async () => {
+  it("turns still load while live", async () => {
     const history = () => invoke.mock.calls.filter((c) => c[0] === "session_history").length;
     setViewerTheme("terminal");
     await openModal(native);
-    refreshModal([{ ...native, state: "working", stateSince: 5 }]);
-    await flush();
-    refreshModal([{ ...native, state: "working", stateSince: 5 }]);
-    await flush();
-    expect(history()).toBe(0);
-    expect(host().querySelector(".modal__state")?.textContent).toBe("Working");
-    setViewerTheme("chat");
-    await flush();
     expect(history()).toBe(1);
-    expect(host().querySelectorAll(".modal__history .turn")).toHaveLength(turns.length);
-    refreshModal([{ ...native, state: "idle", stateSince: 9 }]);
+    refreshModal([{ ...native, state: "working", stateSince: 5 }]);
     await flush();
     expect(history()).toBe(2);
+    expect(host().querySelector(".modal__state")?.textContent).toBe("Working");
+    expect(host().querySelector(".modal__reply .md")?.textContent?.trim()).toBe("hello");
+    setViewerTheme("chat");
+    await flush();
+    expect(host().querySelectorAll(".modal__history .turn")).toHaveLength(turns.length);
     closeModal();
+  });
+
+  it("the live look shows the latest reply above the terminal", () => {
+    const said: Turn[] = [{ kind: "assistant", text: "first" }, { kind: "user", text: "x" }, { kind: "assistant", text: "**second**" }];
+    const el = renderModal({ card: native, turns: said, status: null, draft: "", theme: "terminal" }, handlers());
+    const panel = el.querySelector(".modal__panel")!;
+    const names = [...panel.children].map((c) => c.className);
+    expect(names.indexOf("modal__reply")).toBeGreaterThan(-1);
+    expect(names.indexOf("modal__reply")).toBe(names.indexOf("modal__live") - 1);
+    expect(el.querySelector(".modal__reply-title")?.textContent).toBe("Latest reply");
+    expect(el.querySelector(".modal__reply strong")?.textContent).toBe("second");
+    expect(el.querySelector(".modal__reply")?.textContent).not.toContain("first");
+    // A notice is no reply.
+    expect(lastReply([...said, { kind: "assistant", text: "Compacted", notice: true }, { kind: "tool", text: "Bash: ls" }])).toBe(said[2]);
+    expect(lastReply([{ kind: "user", text: "x" }])).toBeUndefined();
+  });
+
+  it("no reply yet", () => {
+    const el = renderModal({ card: native, turns: [{ kind: "user", text: "x" }, { kind: "tool", text: "Bash: ls" }], status: null, draft: "", theme: "terminal" }, handlers());
+    expect(el.querySelector(".modal__reply-body")?.textContent).toBe("No reply yet.");
+  });
+
+  it("the reply's links open in the browser", () => {
+    const h = handlers();
+    const el = renderModal({ card: native, turns: [{ kind: "assistant", text: "[pr](https://github.com/o/r/pull/1)" }], status: null, draft: "", theme: "terminal" }, h);
+    const ev = new MouseEvent("click", { bubbles: true, cancelable: true });
+    el.querySelector(".modal__reply a")!.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(h.onOpenLink).toHaveBeenCalledWith("https://github.com/o/r/pull/1");
+  });
+
+  it("the reply panel takes at most 40% of the panel and scrolls inside", () => {
+    expect(css(".modal__reply")).toMatchObject({ "max-height": "40%", flex: "none" });
+    expect(css(".modal__reply-body")).toMatchObject({ "overflow-y": "auto", "min-height": "0" });
+  });
+
+  it("folding hides the body and is remembered", async () => {
+    const h = { ...handlers(), onToggleReply: vi.fn() };
+    const el = renderModal({ card: native, turns, status: null, draft: "", theme: "terminal", replyFolded: true }, h);
+    expect(el.querySelector(".modal__reply-title")?.textContent).toBe("Latest reply");
+    const fold = el.querySelector<HTMLButtonElement>(".modal__reply-fold")!;
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    expect(el.querySelector(".modal__reply-body")).toBeNull();
+    fold.click();
+    expect(h.onToggleReply).toHaveBeenCalledTimes(1);
+    const open = renderModal({ card: native, turns, status: null, draft: "", theme: "terminal" }, h);
+    expect(open.querySelector(".modal__reply-fold")?.getAttribute("aria-expanded")).toBe("true");
+    expect(open.querySelector(".modal__reply-body")).not.toBeNull();
+
+    // In the open viewer the fold is kept in this Maya's storage, and a new open reads it.
+    localStorage.removeItem("maya.replyPanel");
+    setViewerTheme("terminal");
+    try {
+      await openModal(native);
+      await flush();
+      const liveEl = host().querySelector(".modal__live");
+      host().querySelector<HTMLButtonElement>(".modal__reply-fold")!.click();
+      expect(localStorage.getItem("maya.replyPanel")).toBe("folded");
+      expect(host().querySelector(".modal__reply-body")).toBeNull();
+      expect(host().querySelector(".modal__live")).toBe(liveEl);
+      closeModal();
+      await openModal(native);
+      expect(host().querySelector(".modal__reply-fold")?.getAttribute("aria-expanded")).toBe("false");
+      host().querySelector<HTMLButtonElement>(".modal__reply-fold")!.click();
+      expect(localStorage.getItem("maya.replyPanel")).toBe("open");
+      expect(host().querySelector(".modal__reply-body")).not.toBeNull();
+      closeModal();
+    } finally {
+      localStorage.removeItem("maya.replyPanel");
+      setViewerTheme("chat");
+    }
+  });
+
+  it("a new reply patches the panel and keeps the terminal", async () => {
+    let said: Turn[] = [{ kind: "user", text: "go" }, { kind: "assistant", text: "one" }];
+    invoke.mockImplementation((cmd: string) => Promise.resolve(cmd === "session_history" ? said : null));
+    setViewerTheme("terminal");
+    try {
+      await openModal(native);
+      await flush();
+      const liveEl = host().querySelector(".modal__live");
+      const reply = host().querySelector(".modal__reply");
+      expect(reply?.querySelector(".md")?.textContent?.trim()).toBe("one");
+      said = [...said, { kind: "user", text: "more" }, { kind: "assistant", text: "**two**" }];
+      refreshModal([{ ...native, state: "idle", stateSince: 9 }]);
+      await flush();
+      expect(host().querySelector(".modal__reply strong")?.textContent).toBe("two");
+      // Patched in place: the panel and the terminal's element are the ones already on screen.
+      expect(host().querySelector(".modal__reply")).toBe(reply);
+      expect(host().querySelector(".modal__live")).toBe(liveEl);
+      expect(liveEl?.isConnected).toBe(true);
+      expect(live.mounts).toHaveLength(1);
+      expect(live.mounts[0].dispose).not.toHaveBeenCalled();
+      closeModal();
+    } finally {
+      setViewerTheme("chat");
+    }
+  });
+
+  it("a reply panel new to a patch goes in before the terminal, and one gone is taken out", () => {
+    const root = renderModal({ card: native, turns, status: null, draft: "", theme: "terminal" }, handlers());
+    const liveEl = root.querySelector(".modal__live")!;
+    root.querySelector(".modal__reply")!.remove();
+    patchModal(root, renderModal({ card: native, turns, status: null, draft: "", theme: "terminal" }, handlers()));
+    expect(liveEl.previousElementSibling?.className).toBe("modal__reply");
+    expect(root.querySelector(".modal__live")).toBe(liveEl);
+    const fresh = renderModal({ card: native, turns, status: null, draft: "", theme: "terminal" }, handlers());
+    fresh.querySelector(".modal__reply")!.remove();
+    patchModal(root, fresh);
+    expect(root.querySelector(".modal__reply")).toBeNull();
+    expect(root.querySelector(".modal__live")).toBe(liveEl);
   });
 
   it("a Native card in the chat look mounts nothing", async () => {
@@ -1552,7 +1672,7 @@ describe("a Native session's live terminal", () => {
       await openModal({ ...native, machine: "desk", live: true });
       await flush();
       const panel = host().querySelector(".modal__panel")!;
-      expect([...panel.children].map((c) => c.className)).toEqual(["modal__head", "modal__live modal__live--remote", "modal__keys", "modal__statusline modal__statusline--foot"]);
+      expect([...panel.children].map((c) => c.className)).toEqual(["modal__head", "modal__reply", "modal__live modal__live--remote", "modal__keys", "modal__statusline modal__statusline--foot"]);
       const buttons = [...host().querySelectorAll<HTMLButtonElement>(".modal__keys button")];
       expect(buttons.map((b) => b.textContent)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→"]);
       // Pressing a key keeps the terminal's focus, so the keyboard stays up.

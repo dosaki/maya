@@ -74,7 +74,7 @@ export function renderChat(m: ChatModel, h: ChatHandlers): HTMLElement {
   for (const t of m.turns) {
     const user = t.who === "user";
     const turn = el("div", `chat__turn chat__turn--${user ? "user" : "maya"}`, user ? t.text : undefined);
-    if (!user) turn.append(renderMarkdown(t.text));
+    if (!user) turn.append(renderMarkdown(t.text, { images: { kind: "chat" } }));
     turn.title = t.via;
     log.append(turn);
   }

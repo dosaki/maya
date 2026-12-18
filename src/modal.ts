@@ -6,7 +6,7 @@ import { renderMarkdown } from "./markdown";
 import { projectName } from "./format";
 import { iconElement } from "./icons";
 import { MENU_PICK, renderMenu, type MenuPick } from "./menu";
-import { keepEqualChildren } from "./morph";
+import { keepEqualChildren, morph } from "./morph";
 import { pending, pendingName } from "./pending";
 import { CLAUDE_AGENT, renderChoice, type AgentInfo } from "./newsession";
 import { OPEN_DELAY_MS, nextEnableDelay, sessionTicks } from "./options";
@@ -71,11 +71,11 @@ export function isLive(card: Card, theme: ViewerTheme | undefined): boolean {
 export function setViewerTheme(t: ViewerTheme): void {
   const before = theme;
   theme = t;
-  // Into or out of the live terminal, the panel is drawn afresh; out of it,
-  // the history unread while it was live is read again.
+  // Into or out of the live terminal, the panel is drawn afresh, and the
+  // history read again for the look it now shows.
   if (current && isLive(current.model.card, before) !== isLive(current.model.card, t)) {
     paint({ focusInput: true });
-    if (!isLive(current.model.card, t)) void loadTurns({ force: true });
+    void loadTurns({ force: true });
     return;
   }
   const root = document.querySelector<HTMLElement>("#modal-host .modal");
@@ -115,6 +115,8 @@ export interface ModalModel {
   agent?: AgentInfo;
   /** The session's slash commands for the list above the message box; absent until known. */
   commands?: CommandInfo[];
+  /** The live look's latest-reply panel shows only its header. */
+  replyFolded?: boolean;
 }
 
 export interface ModalHandlers {
@@ -147,6 +149,64 @@ export interface ModalHandlers {
   onPasteFiles?(files: { name: string; file: File }[]): void;
   /** Type one of the extra keys into the live terminal. */
   onLiveKey?(key: ExtraKey): void;
+  /** Fold or unfold the latest reply over the live terminal. */
+  onToggleReply?(): void;
+}
+
+/** The newest thing the agent said: its last turn that is no notice. */
+export function lastReply(turns: Turn[]): Turn | undefined {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
+    if (t.kind === "assistant" && !t.notice) return t;
+  }
+  return undefined;
+}
+
+/** A short tag for a text, so a repaint knows a reply apart from the one before it. */
+function textTag(text: string): string {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return `${text.length}:${(h >>> 0).toString(36)}`;
+}
+
+/**
+ * The latest reply over the live terminal, in Markdown with the session's
+ * images: a header with a fold button, and the reply unless it is folded.
+ * The body is keyed by the reply's text, so a repaint keeps it (and its
+ * hover, selection and scroll) until another reply takes its place.
+ */
+function renderReply(m: ModalModel, h: ModalHandlers): HTMLElement {
+  const section = el("section", "modal__reply");
+  const head = el("div", "modal__reply-head");
+  head.append(el("span", "modal__reply-title", "Latest reply"));
+  const fold = el("button", "modal__reply-fold", m.replyFolded ? "▸" : "▾");
+  fold.type = "button";
+  fold.dataset.action = "fold-reply";
+  fold.title = m.replyFolded ? "Show the latest reply" : "Fold the latest reply";
+  fold.setAttribute("aria-label", fold.title);
+  fold.setAttribute("aria-expanded", String(!m.replyFolded));
+  fold.addEventListener("click", () => h.onToggleReply?.());
+  head.append(fold);
+  section.append(head);
+  if (m.replyFolded) return section;
+  const reply = lastReply(m.turns);
+  const body = el("div", "modal__reply-body turn__text");
+  if (reply) {
+    body.dataset.key = `reply:${textTag(reply.text)}`;
+    body.append(renderMarkdown(reply.text, { images: { kind: "session", sessionId: m.card.sessionId } }));
+  } else {
+    body.dataset.key = "reply:none";
+    body.classList.add("modal__reply-body--empty");
+    body.textContent = "No reply yet.";
+  }
+  section.append(body);
+  section.addEventListener("click", (ev) => {
+    const a = (ev.target as Element).closest("a[href]");
+    if (!a) return;
+    ev.preventDefault();
+    h.onOpenLink(a.getAttribute("href") ?? "");
+  });
+  return section;
 }
 
 /**
@@ -693,6 +753,8 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
   if (isLive(m.card, m.theme)) {
     // The session's own terminal, typed into directly: it asks and answers there.
     // One on another Maya keeps its host's size, so a wide one scrolls sideways.
+    // The latest reply sits above it, read as Markdown.
+    panel.append(renderReply(m, h));
     panel.append(el("div", m.card.machine ? "modal__live modal__live--remote" : "modal__live"));
     if (composer.terminalKeys) panel.append(renderLiveKeys(h));
     panel.append(statusFoot(m.card, nowMs));
@@ -750,7 +812,8 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
     if (who) turn.append(el("div", "turn__who", who));
     const text = el("div", "turn__text");
     if (kind === "tool" || kind === "notice") text.textContent = t.text;
-    else text.append(renderMarkdown(t.text));
+    // Only what the agent wrote shows its images; a user turn shows the fallback.
+    else text.append(renderMarkdown(t.text, kind === "user" ? {} : { images: { kind: "session", sessionId: m.card.sessionId } }));
     turn.append(text);
     history.append(turn);
   }
@@ -903,6 +966,17 @@ export function patchModal(root: HTMLElement, fresh: HTMLElement): void {
   const freshHist = freshPanel.querySelector(".modal__history");
   if (hist && freshHist) keepEqualChildren(hist, freshHist);
   else swap(".modal__history");
+  // The latest reply is patched in place beside the live terminal, which is
+  // never replaced: a new element there would remount the terminal.
+  const reply = panel.querySelector(".modal__reply");
+  const freshReply = freshPanel.querySelector(".modal__reply");
+  if (reply && freshReply) morph(reply, freshReply);
+  else if (reply) reply.remove();
+  else if (freshReply) {
+    const liveEl = panel.querySelector(".modal__live");
+    if (liveEl) liveEl.before(freshReply);
+    else panel.append(freshReply);
+  }
   // The pickers arrive with the agent list, after the first paint; a choice
   // waiting for Apply keeps the row it was made in.
   const pending = [...panel.querySelectorAll<HTMLSelectElement>(".modal__tweaks select")].some((s) => s.value !== "");
@@ -1120,6 +1194,7 @@ function paint(opts: { focusInput: boolean } = { focusInput: false }): void {
   m.next = progress?.next(m.card) ?? 0;
   m.attachments = attachments.list();
   m.theme = theme;
+  m.replyFolded = replyFolded;
   const fresh = renderModal(m, {
     onToggleTheme: () => void toggleTheme(),
     onSend: (text) => void guardedSend(text),
@@ -1140,6 +1215,7 @@ function paint(opts: { focusInput: boolean } = { focusInput: false }): void {
     },
     onPasteFiles: (files) => void attachPasted(files),
     onLiveKey: (key) => current?.live?.handle.press(key),
+    onToggleReply: toggleReply,
   });
   // Rows and Stop rendered inside the open delay: repaint once it has elapsed.
   const delay = nextEnableDelay([m.card], Date.now());
@@ -1250,6 +1326,31 @@ async function cycleMode(): Promise<void> {
   }
 }
 
+/** Where the fold of the latest reply over the live terminal is kept: "folded" or "open". */
+export const REPLY_PANEL_KEY = "maya.replyPanel";
+
+function loadReplyFolded(): boolean {
+  try {
+    return localStorage.getItem(REPLY_PANEL_KEY) === "folded";
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the latest reply is folded; open unless this Maya last folded it. */
+let replyFolded = loadReplyFolded();
+
+/** Folds or unfolds the latest reply, remembers it, and repaints the open panel. */
+function toggleReply(): void {
+  replyFolded = !replyFolded;
+  try {
+    localStorage.setItem(REPLY_PANEL_KEY, replyFolded ? "folded" : "open");
+  } catch {
+    // Storage may be off; the fold then lasts until Maya restarts.
+  }
+  paint();
+}
+
 /** The header toggle: the open panel switches at once; a failed save puts it back. */
 async function toggleTheme(): Promise<void> {
   const before = theme;
@@ -1330,10 +1431,10 @@ const guardedCommand = makeSendGuard(async (text: string) => {
 
 /**
  * Fetches history; repaints only when something visible changed (or
- * `force`). Not while the viewer shows the live terminal, which shows no history.
+ * `force`). The live terminal reads it too, for the latest reply over it.
  */
 async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): Promise<void> {
-  if (!current || isLive(current.model.card, theme)) return;
+  if (!current) return;
   const { card } = current.model;
   current.lastFetchAt = Date.now();
   const read = ++historyReads;
@@ -1427,7 +1528,7 @@ export async function openModal(card: Card): Promise<void> {
   // Not while the page is hidden (the phone's app in the background): each
   // read would be a round trip to the main. Shown again, one read if due.
   const fallback = () => {
-    if (current === me && !document.hidden && historyFallbackDue(me.model.card, me.lastFetchAt, Date.now()) && !isLive(me.model.card, theme)) void loadTurns();
+    if (current === me && !document.hidden && historyFallbackDue(me.model.card, me.lastFetchAt, Date.now())) void loadTurns();
   };
   me.fallback = setInterval(fallback, HISTORY_FALLBACK_TICK_MS);
   me.shown = fallback;
@@ -1621,7 +1722,7 @@ export function refreshModal(cards: Card[]): void {
     redrawStrip(root, fresh);
     redrawFoot(root, fresh);
   }
-  if (refetch && !isLive(fresh, theme)) void loadTurns({ force: stateChanged });
+  if (refetch) void loadTurns({ force: stateChanged });
   else if (stateChanged || nameChanged) paint();
-  if (refetch && nameChanged && !isLive(fresh, theme)) paint();
+  if (refetch && nameChanged) paint();
 }
