@@ -72,7 +72,7 @@ pub fn note_line(machine: &str, n: &MayaNote) -> String {
     match &n.what {
         Told::Says { text } => format!("Routine \"{name}\" on {machine} says: {}", flat(text)),
         Told::Asks { question, text, options } => {
-            let options = if options.is_empty() { String::new() } else { format!(" Options: {}.", options.iter().map(|o| flat(o)).collect::<Vec<_>>().join(", ")) };
+            let options = if options.is_empty() { String::new() } else { format!(" Options: {}.", flat(&options.join(", "))) };
             format!("Routine \"{name}\" on {machine} asks the user (question {}): \"{}\"{options}", flat(question), flat(text))
         }
         Told::Failing { reason } => format!("Routine \"{name}\" on {machine} has failed 3 times: {}", flat(reason)),
@@ -81,6 +81,7 @@ pub fn note_line(machine: &str, n: &MayaNote) -> String {
 
 /// The newest 5 runs of a routine, one line.
 pub fn runs_line(name: &str, runs: &[RunRecord]) -> String {
+    let name = flat(name);
     if runs.is_empty() {
         return format!("\"{name}\" has not run yet.");
     }
@@ -173,7 +174,7 @@ pub fn find<'a>(machines: &'a [MachineRoutines], name: &str, machine: Option<&st
         [(m, _)] if m.away => Err(format!("{} is away.", m.machine)),
         [(m, r)] => Ok((m, r)),
         many => {
-            let names: Vec<String> = many.iter().map(|(m, r)| format!("{} on {}", r.routine.name, m.machine)).collect();
+            let names: Vec<String> = many.iter().map(|(m, r)| format!("{} on {}", flat(&r.routine.name), m.machine)).collect();
             let (last, rest) = names.split_last().unwrap_or((&names[0], &[]));
             Err(format!("Which one: {} or {last}?", rest.join(", ")))
         }
@@ -203,8 +204,9 @@ pub fn validate(action: &Value, machines: &[MachineRoutines], here: &str, agents
     };
     match kind {
         "routine_run" | "routine_pause" | "routine_resume" | "routine_answer" | "routine_runs" => {
-            let (m, row) = find(machines, action["name"].as_str().unwrap_or_default(), action["machine"].as_str())?;
-            let name = &row.routine.name;
+            let wanted = text_of(action, "name").or_else(|| text_of(action, "routine")).ok_or("Which routine?")?;
+            let (m, row) = find(machines, wanted, action["machine"].as_str())?;
+            let name = &flat(&row.routine.name);
             match kind {
                 "routine_run" if row.running.is_some() => return Err(format!("{name} is running already.")),
                 "routine_pause" if !row.routine.enabled => return Err(format!("{name} is paused already.")),
@@ -227,7 +229,7 @@ pub fn validate(action: &Value, machines: &[MachineRoutines], here: &str, agents
                 }
                 _ => {}
             }
-            out["name"] = Value::String(name.clone());
+            out["name"] = Value::String(row.routine.name.clone());
             out["id"] = Value::String(row.routine.id.clone());
             place(&mut out, &m.machine);
             Ok(out)
@@ -246,7 +248,7 @@ pub fn validate(action: &Value, machines: &[MachineRoutines], here: &str, agents
                 return Err(format!("{}'s Maya is too old to take a new routine.", target.machine));
             }
             if target.routines.iter().any(|r| r.routine.name.trim().to_lowercase() == name.to_lowercase()) {
-                return Err(format!("There is already a routine called {name} on {}.", target.machine));
+                return Err(format!("There is already a routine called {} on {}.", flat(name), target.machine));
             }
             let instructions = text_of(action, "instructions").ok_or("A routine needs instructions.")?;
             let agent = text_of(action, "agent").ok_or("Which agent should run it?")?;
@@ -361,6 +363,11 @@ mod tests {
         let failing = note_line("Mac", &n(Told::Failing { reason: "no\r\nnetwork".into() }));
         assert_eq!(failing, "Routine \"Gmail check\" on Mac has failed 3 times: no network");
         assert_eq!(flat("a \n\n  b\r"), "a b");
+        assert_eq!(flat("a\u{2028}b"), "a b");
+        let many: Vec<String> = (0..5000).map(|i| format!("opt{i}")).collect();
+        let big = note_line("Mac", &n(Told::Asks { question: "q1".into(), text: "Pick".into(), options: many }));
+        let part = big.split(" Options: ").nth(1).unwrap();
+        assert!(part.trim_end_matches('.').chars().count() <= 1000 && !big.contains('\n'), "{}", part.chars().count());
     }
 
     #[test]
@@ -483,6 +490,9 @@ mod tests {
         assert_eq!(go(&ms, base(json!({"name":"Gmail check"}))).as_deref(), Some("There is already a routine called Gmail check on Mac."));
         assert_eq!(go(&ms, base(json!({"agent":"zork","machine":"laptop"}))).as_deref(), Some("laptop has no agent called zork."));
         assert_eq!(go(&ms, base(json!({"agent":null}))).as_deref(), Some("Which agent should run it?"));
+        assert_eq!(go(&ms, base(json!({"machine":"toaster"}))).as_deref(), Some("I don't know a machine called toaster."));
+        assert_eq!(go(&ms, base(json!({"instructions":"  "}))).as_deref(), Some("A routine needs instructions."));
+        assert_eq!(validate(&json!({"kind":"routine_pause"}), &ms, "Mac", &no_agents, NOW).err().as_deref(), Some("Which routine?"));
         ms[1].creates = false;
         assert_eq!(go(&ms, base(json!({"machine":"laptop"}))).as_deref(), Some("laptop's Maya is too old to take a new routine."));
         ms[1].away = true;

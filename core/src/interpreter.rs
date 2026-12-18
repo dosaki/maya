@@ -286,7 +286,7 @@ pub(crate) fn find_session<'a>(cards: &'a [Card], wanted: &str) -> Result<&'a Ca
 }
 
 /// Actions that are announced and wait in the action window before they run;
-/// report, focus, compact, open and todo_list run at once.
+/// report, focus, compact, open, todo_list and routine_runs run at once.
 pub fn waits(action: &Value) -> bool {
     matches!(action["kind"].as_str(), Some("reply") | Some("answer") | Some("start") | Some("resume") | Some("resume_all") | Some("review") | Some("todo_add") | Some("todo_done") | Some("routine_run") | Some("routine_pause") | Some("routine_resume") | Some("routine_answer") | Some("routine_create"))
 }
