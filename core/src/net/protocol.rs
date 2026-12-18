@@ -58,6 +58,10 @@ pub const CAP_CUSTOM_RESUME: &str = "custom-resume";
 /// `CommandKind::Routine`. From a main in `welcome.caps`: it reads
 /// `Up::Routines` and answers `Request::Routine`.
 pub const CAP_ROUTINES: &str = "routines";
+/// From an assistant in `hello`: it answers `CommandKind::Image`. From a main
+/// in `welcome.caps`: it answers `Request::ChatImage`. Nothing sends either to
+/// a Maya that did not announce it.
+pub const CAP_IMAGES: &str = "images";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -244,6 +248,8 @@ pub enum Request {
     Execute { action: Value },
     /// The main's Chat turns so far, oldest first.
     ChatHistory,
+    /// An image file the main's chat named, answered as `image::ImageData`.
+    ChatImage { path: String },
     /// A message typed in the main's Chat; the main runs it as a chat turn.
     ChatSend { text: String },
     /// The Chat has been read up to now.
@@ -307,6 +313,9 @@ pub enum CommandKind {
         custom: Option<String>,
     },
     History { session: String },
+    /// An image file a session's reply names, read on the session's machine and
+    /// answered as `image::ImageData`; sent only to a Maya with `CAP_IMAGES`.
+    Image { session: String, path: String },
     /// The slash commands the session's agent offers there: the machine-wide
     /// ones plus its project's.
     ListCommands { session: String },
@@ -482,11 +491,19 @@ mod tests {
         assert!(encode(&chat).contains(r#""type":"chat""#));
         let brain = Down::Brain { status: serde_json::json!({"dot": "working", "pending": null, "job": "x", "ready": true}) };
         assert_eq!(decode_down(&encode(&brain)).unwrap(), brain);
-        for r in [Request::ChatHistory, Request::ChatSend { text: "hi".into() }, Request::ChatSeen, Request::WindowCancel, Request::BrainStop] {
+        for r in [Request::ChatHistory, Request::ChatSend { text: "hi".into() }, Request::ChatSeen, Request::WindowCancel, Request::BrainStop, Request::ChatImage { path: "/x/a.png".into() }] {
             let up = Up::Request { id: 1, machine: None, request: r };
             assert_eq!(decode_up(&encode(&up)).unwrap(), up);
         }
         assert_eq!(CAP_CHAT, "chat");
+    }
+
+    #[test]
+    fn image_commands_round_trip_and_the_cap_is_named() {
+        assert_eq!(CAP_IMAGES, "images");
+        let image = CommandKind::Image { session: "s1".into(), path: "/x/a.png".into() };
+        let up = Up::Request { id: 2, machine: Some("laptop".into()), request: Request::Command(image) };
+        assert_eq!(decode_up(&encode(&up)).unwrap(), up);
     }
 
     #[test]

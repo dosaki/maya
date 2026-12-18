@@ -160,4 +160,23 @@ describe("rendering a text seen before", () => {
     expect(writeText.mock.calls[0][0]).toMatch(/^echo /);
     expect(again.querySelectorAll("pre > button.md__copy")).toHaveLength(1);
   });
+
+  it("images become placeholders, never raw img", () => {
+    const el = renderMarkdown("![c](/a.png)");
+    expect(el.querySelector("img")).toBeNull();
+    const tail = renderMarkdown('<img src=x onerror="alert(1)">');
+    expect(tail.querySelector("img")).toBeNull();
+    expect(tail.innerHTML).not.toContain("onerror");
+  });
+
+  it("keeps data-src and data-alt through sanitising", () => {
+    const html = DOMPurify.sanitize('<span class="md__img" data-src="/a.png" data-alt="c"></span>', { USE_PROFILES: { html: true }, FORBID_TAGS: ["img"] });
+    expect(html).toContain('data-src="/a.png"');
+    expect(html).toContain('data-alt="c"');
+  });
+
+  it("no source, no image", () => {
+    const el = renderMarkdown("![c](/a.png)");
+    expect(el.querySelector(".md__img--missing")?.textContent).toBe("[c]");
+  });
 });

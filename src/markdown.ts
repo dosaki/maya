@@ -19,6 +19,9 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { marked } from "marked";
+import { fillImages, type ImageSource } from "./images";
+
+export type { ImageSource };
 
 /** The languages agents write most; each also answers to its short names (sh, ts, py, yml, html, toml through ini). */
 const LANGUAGES = { bash, css, diff, dockerfile, go, ini, java, javascript, json, kotlin, python, rust, shell, sql, swift, typescript, xml, yaml };
@@ -27,6 +30,11 @@ for (const [name, language] of Object.entries(LANGUAGES)) hljs.registerLanguage(
 marked.setOptions({ gfm: true, breaks: true });
 marked.use({
   renderer: {
+    /** A placeholder Maya fills after sanitising (see images.ts); the link is the one the reply wrote. */
+    image(token) {
+      const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return `<span class="md__img" data-src="${esc(linkTarget(token.raw, token.href))}" data-alt="${esc(token.text)}"></span>`;
+    },
     /**
      * A fence that names a language Maya knows is coloured; any other is left
      * to marked, plain. No guessing: a guess colours logs and output oddly.
@@ -40,19 +48,53 @@ marked.use({
   },
 });
 
+/**
+ * The link of `![alt](target "title")` as written: no <>, no title, not
+ * percent-encoded. The backend matches it byte for byte against the reply.
+ */
+export function linkTarget(raw: string, href: string): string {
+  const at = raw.indexOf("](");
+  if (at < 0) return href;
+  const rest = raw.slice(at + 2).replace(/^\s+/, "");
+  if (rest.startsWith("<")) {
+    const end = rest.indexOf(">");
+    return end < 0 ? href : rest.slice(1, end);
+  }
+  let depth = 0;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i];
+    if (c === "\\") { i++; continue; }
+    if (/\s/.test(c)) return rest.slice(0, i);
+    if (c === "(") depth++;
+    else if (c === ")") { if (depth === 0) return rest.slice(0, i); depth--; }
+  }
+  return rest || href;
+}
+
+/** The image links of a text, as `renderMarkdown` sends them to be loaded. */
+export function imageLinks(text: string): string[] {
+  const links: string[] = [];
+  marked.walkTokens(marked.lexer(text), (t) => {
+    if (t.type === "image") links.push(linkTarget(t.raw, (t as { href: string }).href));
+  });
+  return links;
+}
+
 /** How many rendered texts are kept: a window's history holds at most a few hundred turns. */
 const KEPT = 400;
 /** Each text rendered lately, as a node never put on the page, newest last. */
 const rendered = new Map<string, HTMLElement>();
 
 /**
- * Markdown to a sanitised element. Scripts, event handlers, images and
- * other remote media, form widgets and javascript: links are dropped; what remains is inert text and links.
+ * Markdown to a sanitised element. Scripts, event handlers, remote media,
+ * form widgets and javascript: links are dropped; what remains is inert text
+ * and links. An image becomes a placeholder that `fillImages` settles: shown
+ * only when `opts.images` says where it comes from, else the fallback.
  * A text seen lately is not parsed again: every repaint of a session's
  * window renders its whole history, and only the newest turn is new. Each
  * call gets its own copy.
  */
-export function renderMarkdown(text: string): HTMLElement {
+export function renderMarkdown(text: string, opts: { images?: ImageSource } = {}): HTMLElement {
   let kept = rendered.get(text);
   if (kept) rendered.delete(text);
   else kept = parse(text);
@@ -61,6 +103,7 @@ export function renderMarkdown(text: string): HTMLElement {
   const copy = kept.cloneNode(true) as HTMLElement;
   // A copy has no listeners: its Copy buttons are wired afresh.
   for (const button of copy.querySelectorAll<HTMLButtonElement>("pre > button.md__copy")) wireCopy(button, button.parentElement!.querySelector("code")!);
+  fillImages(copy, opts.images);
   return copy;
 }
 

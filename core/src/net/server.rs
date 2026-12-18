@@ -41,7 +41,7 @@ use super::{tcp_of, Stream};
 use super::merge::{display_names, RemoteBoard};
 use super::identity::{encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
-use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
+use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_IMAGES, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
 use super::secure::{self, Channel, ChannelError, Fail, Got};
 use super::routing::MachineInfo;
 use super::{AssistantStatus, NetworkStatus, PairingCode};
@@ -476,7 +476,7 @@ impl Server {
             .filter_map(|(p, (id, label))| {
                 self.by_id.get(&id).map(|b| {
                     let can = |cap: &str| self.peers.get(&id).is_some_and(|p| p.caps.iter().any(|c| c == cap));
-                    RemoteBoard { machine: label.clone(), hostname: p.hostname.clone(), platform: p.platform.clone(), address: p.address.clone(), worktrees: can(CAP_WORKTREE), terminals: self.terminals && can(CAP_TERMINAL), terminal_choices: self.peers.get(&id).and_then(|p| p.terminals.clone()).filter(|_| b.connected && can(CAP_PICK_TERMINAL)), commands: self.peers.get(&id).and_then(|p| p.commands.clone()), custom_agents: b.custom_agents.clone().filter(|_| can(CAP_CUSTOM_AGENTS)), custom_resume: can(CAP_CUSTOM_RESUME), routines: self.peers.get(&id).and_then(|p| p.routines.clone()).map(|r| crate::routine::view::MachineRoutines { machine: label.clone(), away: !b.connected, ..r }), ..b.clone() }
+                    RemoteBoard { machine: label.clone(), hostname: p.hostname.clone(), platform: p.platform.clone(), address: p.address.clone(), worktrees: can(CAP_WORKTREE), terminals: self.terminals && can(CAP_TERMINAL), terminal_choices: self.peers.get(&id).and_then(|p| p.terminals.clone()).filter(|_| b.connected && can(CAP_PICK_TERMINAL)), commands: self.peers.get(&id).and_then(|p| p.commands.clone()), custom_agents: b.custom_agents.clone().filter(|_| can(CAP_CUSTOM_AGENTS)), custom_resume: can(CAP_CUSTOM_RESUME), images: can(CAP_IMAGES), routines: self.peers.get(&id).and_then(|p| p.routines.clone()).map(|r| crate::routine::view::MachineRoutines { machine: label.clone(), away: !b.connected, ..r }), ..b.clone() }
                 })
             })
             .collect();
@@ -2108,7 +2108,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
                 if current {
                     s.touch(&link.id);
                     // `sync_boards` fills in the label, hostname, platform and address.
-                    s.by_id.insert(link.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards, dirs, agents, remembered, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: now_ms(), connected: true, custom_agents, custom_resume: false, routines: None });
+                    s.by_id.insert(link.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards, dirs, agents, remembered, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: now_ms(), connected: true, custom_agents, custom_resume: false, images: false, routines: None });
                     s.sync_boards();
                 }
                 current
@@ -2205,17 +2205,21 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             answer_off_thread(ctx, ch, link, tx, id, machine, request)?;
         }
         Up::Request { id, machine, request } => {
-            let (allowed, tx) = {
+            let (allowed, tx, boards) = {
                 let mut s = lock(&ctx.shared);
                 s.touch(&link.id);
                 let tx = s.conns.get(&link.id).filter(|c| c.serial == link.serial).map(|c| c.tx.clone());
-                (link.wants_mirror && s.may_mirror(&link.id), tx)
+                let boards = if matches!(request, Request::Command(CommandKind::Image { .. })) { s.boards.clone() } else { Vec::new() };
+                (link.wants_mirror && s.may_mirror(&link.id), tx, boards)
             };
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
             let refusal = if !allowed {
                 Some(format!("{} has not allowed this Maya to control its sessions.", ctx.main_name))
             } else if matches!(request, Request::Command(CommandKind::Promote { .. } | CommandKind::AskBrain { .. } | CommandKind::Routine { .. })) {
                 Some("That cannot be requested.".to_string())
+            } else if let Request::Command(CommandKind::Image { session, .. }) = &request {
+                // Routed by session, as the app does: the board that lists it is its machine.
+                boards.iter().find(|b| b.cards.iter().any(|c| c.session_id == *session)).and_then(|b| super::routing::check_remote_images(&boards, &b.machine).err())
             } else {
                 None
             };
@@ -2559,6 +2563,7 @@ pub(crate) fn kind_name(kind: &CommandKind) -> &'static str {
         CommandKind::Resume { .. } => "resume",
         CommandKind::ListResumable { .. } => "list_resumable",
         CommandKind::History { .. } => "history",
+        CommandKind::Image { .. } => "image",
         CommandKind::ListCommands { .. } => "list_commands",
         CommandKind::Promote { .. } => "promote",
         CommandKind::AskBrain { .. } => "ask_brain",
@@ -3617,6 +3622,36 @@ mod tests {
     }
 
     #[test]
+    fn a_boards_images_counts_only_with_the_cap() {
+        let (handle, port) = test_server();
+        let (mut new, _, _, _) = pair_client_caps(&handle, port, "new", &[CAP_IMAGES]);
+        let (mut old, _, _, _) = pair_client_caps(&handle, port, "old", &[]);
+        send(&mut new, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        send(&mut old, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        wait_until(|| handle.boards().len() == 2);
+        let boards = handle.boards();
+        assert!(crate::net::merge::images_of(&boards, "new"));
+        assert!(!crate::net::merge::images_of(&boards, "old"), "no cap: it would not know the request");
+        handle.stop();
+    }
+
+    #[test]
+    fn a_phone_image_request_to_an_older_assistant_is_refused() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror"]);
+        let (mut old, _, _, _) = pair_client_caps(&handle, port, "old", &[]);
+        send(&mut old, &Up::Board { cards: vec![card("s9", "work")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        wait_until(|| handle.boards().len() == 1);
+        let image = Request::Command(CommandKind::Image { session: "s9".into(), path: "/x/a.png".into() });
+        send(&mut phone, &Up::Request { id: 7, machine: None, request: image });
+        let Down::Response { id: 7, ok: false, error: Some(e), .. } = recv(&mut phone) else { panic!("expected a refusal") };
+        assert!(e.contains(crate::net::routing::NO_IMAGES), "{e}");
+        assert!(counter.requests.lock().unwrap().is_empty(), "nothing went on");
+        handle.stop();
+    }
+
+    #[test]
     fn an_unknown_key_is_told_it_was_removed_and_a_wrong_code_is_refused() {
         let (handle, port) = test_server();
         let mut ws = connect_as(&handle, port, &Keypair::generate(), "x", &[]);
@@ -3825,7 +3860,7 @@ mod tests {
         let mut s = Server::new(GroupCopy::default(), group::me(&NetworkConfig::default(), "bWFpbg=="), "desk".into());
         let (first, previous, _) = s.record_pairing("a2V5", "192.168.55.70", "Gnowee", "TKC-0176", "macos", false);
         assert!(previous.is_none());
-        s.by_id.insert(first.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected: false, custom_agents: None, custom_resume: false, routines: None });
+        s.by_id.insert(first.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected: false, custom_agents: None, custom_resume: false, images: false, routines: None });
         // The same key from another address: the same machine, at its new address.
         let (second, previous, _) = s.record_pairing("a2V5", "192.168.55.80", "Gnowee", "TKC-0176", "macos", false);
         assert_eq!(previous.as_ref(), Some(&first));

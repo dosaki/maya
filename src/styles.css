@@ -908,6 +908,15 @@ body { margin: 0; background: var(--bg); }
 /* A terminal on another Maya keeps its host's size: one larger than the panel at the smallest font scrolls, either way. */
 .modal__live--remote { overflow: auto; }
 .modal__live--remote .xterm { width: max-content; height: auto; }
+/* The latest reply over the live terminal: 40% of the panel whatever the reply's length, its body scrolling inside, so a new reply never resizes the terminal (each resize redraws the session's screen). Folded, only its header. */
+.modal__reply { flex: none; display: flex; flex-direction: column; height: 40%; max-height: 40%; min-height: 0; border-bottom: 1px solid #2a2824; font-size: 13px; line-height: 1.45; }
+.modal__reply-head { display: flex; align-items: center; gap: 8px; padding: 6px 16px; flex: none; color: #8a8478; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+.modal__reply-title { flex: 1; }
+.modal__reply-fold { background: none; border: 0; padding: 0 4px; color: inherit; font: inherit; cursor: pointer; }
+.modal__reply-fold:hover { color: #e8e2d4; }
+.modal__reply--folded { height: auto; }
+.modal__reply-body { flex: 1; overflow-y: auto; min-height: 0; padding: 0 16px 10px; word-break: break-word; }
+.modal__reply-body--empty { color: #8a8478; font-style: italic; }
 /* The phone's extra keys under its live terminal: one row of equal keys, scrolling sideways when it overflows. */
 .modal__keys { display: flex; gap: 6px; padding: 6px 8px; overflow-x: auto; flex: none; background: #0a0a0a; }
 .modal__keys .card__btn { flex: 1 0 44px; padding: 8px 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -1077,6 +1086,9 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 :root[data-theme="light"] .modal--terminal .modal__statusline--foot { background: var(--panel); color: var(--muted); }
 :root[data-theme="light"] .modal--terminal .modal__live { --term-bg: #fffdf8; --term-fg: #231f14; --term-cursor: #a97c16; --term-selection: rgba(169, 124, 22, .3); }
 :root[data-theme="light"] .modal__keys { background: var(--panel); }
+:root[data-theme="light"] .modal__reply { border-bottom-color: var(--border); }
+:root[data-theme="light"] .modal__reply-head, :root[data-theme="light"] .modal__reply-body--empty { color: var(--muted); }
+:root[data-theme="light"] .modal__reply-fold:hover { color: var(--text); }
 .newsession__warning { margin: 0; color: var(--awaiting); }
 :root[data-theme="light"] .modal--terminal .usage { color: var(--muted); }
 :root[data-theme="light"] .modal--terminal .usage__pct { color: var(--text); }
@@ -1127,3 +1139,10 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 .routineform__note { margin: 0; }
 .routineform__actions { gap: 8px; }
 .routineform__actions [data-action="delete"] { margin-right: auto; }
+
+img.md__img { max-width: 100%; height: auto; cursor: zoom-in; border-radius: 4px; }
+.md__img--missing { color: var(--muted); font-style: italic; }
+button.md__img--web { padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); color: var(--muted); font: inherit; cursor: pointer; }
+button.md__img--web:hover { color: var(--text); border-color: var(--gold-deep); }
+.md-lightbox { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .8); cursor: zoom-out; }
+.md-lightbox img { width: 100%; height: 100%; object-fit: contain; }

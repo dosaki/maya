@@ -108,6 +108,8 @@ pub fn run() {
             commands::whats_new,
             commands::whats_new_seen,
             commands::session_history,
+            commands::session_image,
+            commands::chat_image,
             commands::send_reply,
             commands::live_attach_remote,
             commands::live_input_remote,

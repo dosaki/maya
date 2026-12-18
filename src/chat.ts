@@ -1,9 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { composerKey } from "./keys";
-import { renderMarkdown } from "./markdown";
+import { forgetImages } from "./images";
+import { imageLinks, renderMarkdown } from "./markdown";
 import { keepEqualChildren } from "./morph";
 import { showToast } from "./toast";
+
+/** Forgets the images of each of Maya's turns in `next` that `prev` did not hold, so a reply naming a file again shows it afresh. */
+export function forgetNewChatImages(prev: ChatTurn[], next: ChatTurn[]): void {
+  for (const t of next) {
+    if (t.who === "user") continue;
+    if (prev.some((p) => p.at === t.at && p.who === t.who && p.text === t.text)) continue;
+    forgetImages({ kind: "chat" }, imageLinks(t.text));
+  }
+}
 
 export type Dot = "idle" | "working" | "waiting" | "unread";
 
@@ -74,7 +84,7 @@ export function renderChat(m: ChatModel, h: ChatHandlers): HTMLElement {
   for (const t of m.turns) {
     const user = t.who === "user";
     const turn = el("div", `chat__turn chat__turn--${user ? "user" : "maya"}`, user ? t.text : undefined);
-    if (!user) turn.append(renderMarkdown(t.text));
+    if (!user) turn.append(renderMarkdown(t.text, { images: { kind: "chat" } }));
     turn.title = t.via;
     log.append(turn);
   }
@@ -213,12 +223,14 @@ export function initChat(opts: { sendButton?: boolean } = {}): void {
   const seen = () => void invoke("chat_seen").catch(() => undefined);
 
   void listen<ChatTurn>("chat", (e) => {
+    forgetNewChatImages(turns, [e.payload]);
     turns = [...turns, e.payload];
     paint();
     if (open) seen();
   });
   // The phone fetched the history again (it reconnected) or emptied it (it left the main): what it holds replaces the list.
   void listen<ChatTurn[]>("chat-reset", (e) => {
+    forgetNewChatImages(turns, e.payload);
     turns = e.payload;
     paint();
     if (open) seen();
