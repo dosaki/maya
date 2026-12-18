@@ -547,7 +547,9 @@ pub(crate) fn run_todo_list(action: &mut Value, open: &[maya_core::work::action:
 /// machine's answers.
 pub(crate) fn batch_carries_titles(results: &[(Value, Result<String, String>)], assistant: bool) -> bool {
     let listed = results.iter().any(|(a, r)| a["kind"] == "todo_list" && r.is_ok() && a[LISTED_UNTRUSTED] != false);
-    listed || results.iter().any(|(a, _)| a["kind"] == "todo_done" && (assistant || a["trustedTitle"] != true))
+    // A routine's run summaries are its agent's words.
+    let runs = results.iter().any(|(a, r)| a["kind"] == "routine_runs" && r.is_ok());
+    listed || runs || results.iter().any(|(a, _)| a["kind"] == "todo_done" && (assistant || a["trustedTitle"] != true))
 }
 
 /// One note per action of a batch that ran, for her next message.
@@ -557,8 +559,8 @@ pub(crate) fn batch_notes(results: &[(Value, Result<String, String>)]) -> Vec<St
         .map(|(a, r)| {
             let what = crate::listener::spoken_for(a).unwrap_or_else(|| a["kind"].as_str().unwrap_or("action").to_string());
             match r {
-                // The list itself is what she asked for.
-                Ok(list) if a["kind"] == "todo_list" => list.clone(),
+                // The list (or the runs) itself is what she asked for.
+                Ok(list) if a["kind"] == "todo_list" || a["kind"] == "routine_runs" => list.clone(),
                 Ok(_) => format!("Done: {what}"),
                 Err(e) => format!("Failed: {what} ({e})"),
             }
@@ -759,6 +761,27 @@ mod tests {
     fn the_list_she_asked_for_is_her_note() {
         let results = vec![(json!({"kind":"todo_list"}), Ok("Open action items: a1 · \"Call Sam\"".to_string())), (json!({"kind":"todo_done","id":"a1","title":"Call Sam"}), Err("no such action item".to_string()))];
         assert_eq!(batch_notes(&results), vec!["Open action items: a1 · \"Call Sam\"".to_string(), "Failed: Ticking off a1 · \"Call Sam\". (no such action item)".to_string()]);
+    }
+
+    #[test]
+    fn routine_actions_wait_or_run() {
+        let kinds = ["routine_run", "routine_pause", "routine_resume", "routine_answer", "routine_create", "routine_runs"];
+        let actions: Vec<Value> = kinds.iter().map(|k| json!({"kind": k, "name": "Gmail check"})).collect();
+        let s = sort_actions(&actions, |a| Ok(a.clone()));
+        let announced: Vec<&str> = s.announce.iter().map(|a| a["kind"].as_str().unwrap()).collect();
+        assert_eq!(announced, ["routine_run", "routine_pause", "routine_resume", "routine_answer", "routine_create"]);
+        assert_eq!(s.run_now, vec![json!({"kind":"routine_runs","name":"Gmail check"})]);
+        assert!(s.refused.is_empty());
+    }
+
+    #[test]
+    fn reading_routine_runs_is_her_note_and_restricts_her_turn() {
+        let results = vec![(json!({"kind":"routine_runs","name":"Gmail check"}), Ok("\"Gmail check\" last runs: …".to_string()))];
+        assert_eq!(batch_notes(&results), vec!["\"Gmail check\" last runs: …".to_string()]);
+        assert!(batch_carries_titles(&results, false), "run summaries are agents' words");
+        let failed = vec![(json!({"kind":"routine_runs","name":"Gmail check"}), Err("laptop is away.".to_string()))];
+        assert!(!batch_carries_titles(&failed, false), "nothing was read");
+        assert!(!batch_carries_titles(&[(json!({"kind":"routine_run","name":"Gmail check"}), Ok("Running.".to_string()))], false));
     }
 
     #[test]

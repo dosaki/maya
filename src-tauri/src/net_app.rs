@@ -590,6 +590,17 @@ pub(crate) fn revalidate(action: &Value, ctx: &VoiceContext) -> Result<Value, St
     if matches!(action["kind"].as_str(), Some("todo_done" | "todo_list")) {
         return maya_core::interpreter::validate_todo(action, &ctx.cards, &ctx.open);
     }
+    // Checked again on its own fields (name, machine, question, answer, and a
+    // create's instructions, agent and schedule) against the routines now:
+    // what runs is what `routine_check` resolves, never what the phone sent.
+    if action["kind"].as_str().is_some_and(|k| k.starts_with("routine_")) {
+        let fresh = listener::routine_check(action, ctx)?;
+        // The same name may now be another routine: never run that one.
+        if action["kind"] != "routine_create" && fresh["id"] != action["id"] {
+            return Err("The routine has changed; ask me again.".into());
+        }
+        return Ok(fresh);
+    }
     let mut asked = action.clone();
     match action["kind"].as_str() {
         Some("review") => {
@@ -882,7 +893,7 @@ mod tests {
 
     #[test]
     fn execute_revalidates_against_the_board_now() {
-        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] };
+        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] };
         let err = revalidate(&serde_json::json!({"kind": "reply", "session": "s1", "name": "hexgrid", "text": "ship it"}), &gone).unwrap_err();
         assert!(!err.is_empty(), "a session that has gone fails with a reason");
     }
@@ -900,7 +911,7 @@ mod tests {
     }
 
     fn board(cards: Vec<Card>) -> VoiceContext {
-        VoiceContext { cards, dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![] }
+        VoiceContext { cards, dirs: vec![], machines: vec![], prs: vec![], remembered: vec![], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] }
     }
 
     #[test]
@@ -943,10 +954,10 @@ mod tests {
     #[test]
     fn a_review_whose_pull_request_has_gone_is_refused_not_moved_to_another() {
         let action = serde_json::json!({"kind": "review", "pr": "#14", "repo": "dosaki/collector", "number": 14, "title": "dosaki/collector 14"});
-        let still = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14), pr("dosaki/maya", 14)], remembered: vec![], open: vec![] };
+        let still = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14), pr("dosaki/maya", 14)], remembered: vec![], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] };
         let fresh = revalidate(&action, &still).unwrap();
         assert_eq!((fresh["repo"].as_str(), fresh["number"].as_u64()), (Some("dosaki/collector"), Some(14)), "the confirmed one, though another repo has a #14 now");
-        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/maya", 14)], remembered: vec![], open: vec![] };
+        let gone = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/maya", 14)], remembered: vec![], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] };
         assert_eq!(revalidate(&action, &gone).unwrap_err(), "The pull request has changed; ask me again.");
     }
 
@@ -954,13 +965,13 @@ mod tests {
     fn a_review_whose_forge_changed_is_refused() {
         // Same repo path and number, but the action was for GitLab's MR.
         let action = serde_json::json!({"kind": "review", "pr": "dosaki/collector!14", "forge": "gitlab", "repo": "dosaki/collector", "number": 14, "title": "dosaki/collector 14"});
-        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14)], remembered: vec![], open: vec![] };
+        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![pr("dosaki/collector", 14)], remembered: vec![], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] };
         assert_eq!(revalidate(&action, &ctx).unwrap_err(), "The pull request has changed; ask me again.", "the number found GitHub's PR, which is not the MR the user heard");
     }
 
     #[test]
     fn a_confirmed_remote_project_revalidates_on_its_machine() {
-        let ctx = |dirs: &[&str]| VoiceContext { cards: vec![], dirs: dirs.iter().map(|d| d.to_string()).collect(), machines: vec!["laptop".into()], prs: vec![], remembered: vec![], open: vec![] };
+        let ctx = |dirs: &[&str]| VoiceContext { cards: vec![], dirs: dirs.iter().map(|d| d.to_string()).collect(), machines: vec!["laptop".into()], prs: vec![], remembered: vec![], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] };
         let remote = serde_json::json!({"kind": "start", "dir": "maya", "machine": "laptop", "prompt": "go"});
         for dirs in [&["maya (on laptop)"][..], &["maya", "maya (on laptop)"][..]] {
             let fresh = revalidate(&remote, &ctx(dirs)).unwrap();
@@ -1200,7 +1211,7 @@ mod tests {
     #[test]
     fn a_confirmed_resume_all_is_counted_again_on_the_main() {
         let entry = maya_core::remembered::Remembered { agent: Harness::ClaudeCode, session_id: "a".into(), dir: "/x".into(), name: "a".into(), first_seen_ms: 1, last_seen_ms: 2, gone_at_ms: None, offered: true, offered_at_ms: None, error: None, native: false, config_dir: None };
-        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![maya_core::remembered::RememberedRow { machine: None, waiting: false, entry }], open: vec![] };
+        let ctx = VoiceContext { cards: vec![], dirs: vec![], machines: vec![], prs: vec![], remembered: vec![maya_core::remembered::RememberedRow { machine: None, waiting: false, entry }], open: vec![], routines: vec![], here: "Mac".into(), agents: vec![] };
         let action = serde_json::json!({"kind": "resume_all", "scope": "all", "count": 5});
         assert_eq!(revalidate(&action, &ctx).unwrap()["count"], 1, "counted against the list as it is now");
         let empty = VoiceContext { remembered: vec![], ..ctx };
@@ -1219,5 +1230,24 @@ mod tests {
         assert!(fresh.get("trustedTitle").is_none(), "an agent's title stays untrusted");
         assert!(revalidate(&serde_json::json!({"kind": "todo_done", "id": "gone"}), &ctx).is_err(), "no longer open");
         assert_eq!(revalidate(&serde_json::json!({"kind": "todo_list", "extra": 1}), &ctx).unwrap(), serde_json::json!({"kind": "todo_list"}));
+    }
+
+    #[test]
+    fn a_confirmed_routine_action_is_checked_again() {
+        use maya_core::routine::view::{LiveRun, MachineRoutines, RoutineRow};
+        use maya_core::routine::{Routine, Schedule};
+        let routines = |running: bool| {
+            let routine = Routine { id: "routine-1".into(), name: "Gmail check".into(), instructions: "Check it.".into(), agent: Harness::ClaudeCode, custom: None, model: None, folder: None, schedule: Schedule::Manual, limit_min: 30, enabled: true, created_at: 1, herself: false };
+            let row = RoutineRow { routine, schedule_text: "only when asked".into(), next: None, last: None, running: running.then(|| LiveRun { run: "run-1".into(), started: 1 }), failures: 0, reaches_maya: true };
+            VoiceContext { routines: vec![MachineRoutines { machine: "Mac".into(), routines: vec![row], scheduler: true, creates: true, ..Default::default() }], here: "Mac".into(), ..board(vec![]) }
+        };
+        // What she was told to run, as `validate` resolved it before the phone said yes.
+        let confirmed = serde_json::json!({"kind": "routine_run", "routine": "gmail check", "name": "Gmail check", "id": "routine-1"});
+        assert_eq!(revalidate(&confirmed, &routines(true)).unwrap_err(), "Gmail check is running already.");
+        assert_eq!(revalidate(&confirmed, &routines(false)).unwrap()["id"], "routine-1");
+        // A routine of that name that is not the one she named is refused.
+        let other = serde_json::json!({"kind": "routine_run", "routine": "gmail check", "name": "Gmail check", "id": "routine-9"});
+        assert_eq!(revalidate(&other, &routines(false)).unwrap_err(), "The routine has changed; ask me again.");
+        assert!(revalidate(&confirmed, &board(vec![])).is_err(), "gone");
     }
 }

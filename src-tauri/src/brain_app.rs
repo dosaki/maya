@@ -1089,6 +1089,8 @@ fn reply(app: &AppHandle, via: Via, say: &str, actions: &[Value], errors: Vec<St
             interpreter::validate_resume_all(a, &ctx.remembered)
         } else if matches!(a["kind"].as_str(), Some("todo_done" | "todo_list")) {
             interpreter::validate_todo(a, &ctx.cards, &open_items)
+        } else if a["kind"].as_str().is_some_and(|k| k.starts_with("routine_")) {
+            listener::routine_check(a, &ctx)
         } else {
             interpreter::validate(a, &ctx.cards, &ctx.dirs, &ctx.machines, &ctx.prs)
         }
