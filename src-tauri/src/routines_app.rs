@@ -993,21 +993,36 @@ fn start(app: &AppHandle, id: &str, trigger: Trigger, late: bool) -> Result<(), 
     Ok(())
 }
 
+/// What happens to a "Maya (herself)" run: handed over, skipped where her
+/// brain doesn't run, or failed while it isn't ready.
+fn hand_outcome(runs_brain: bool, ready: bool) -> Result<(), (Outcome, String)> {
+    if !runs_brain {
+        Err((Outcome::Skipped, "Maya (herself) runs where Maya's brain runs, and it doesn't run here.".to_string()))
+    } else if !ready {
+        Err((Outcome::Failed, "Maya's brain isn't running right now.".to_string()))
+    } else {
+        Ok(())
+    }
+}
+
 /// Runs a "Maya (herself)" routine: its instructions go to the brain as a
 /// request, and the run is recorded at once. No lock is held while the
 /// brain is called.
 fn hand_to_maya(app: &AppHandle, r: &Routine, trigger: Trigger, late: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
-    state.routines.lock().unwrap().here()?;
+    {
+        let s = state.routines.lock().unwrap();
+        s.here()?;
+        if s.quitting {
+            return Err("Maya is quitting.".into());
+        }
+    }
     let runs = crate::brain_route::runs_brain(&state.store.lock().unwrap().config);
-    let outcome = if !runs {
-        Err((Outcome::Skipped, "Maya (herself) runs where Maya's brain runs, and it doesn't run here.".to_string()))
-    } else if !crate::brain_app::ready(app) {
-        Err((Outcome::Failed, "Maya's brain isn't running right now.".to_string()))
-    } else {
+    let ready = runs && crate::brain_app::ready(app);
+    let outcome = hand_outcome(runs, ready);
+    if outcome.is_ok() {
         crate::brain_app::scheduled(app, &r.name, &r.instructions);
-        Ok(())
-    };
+    }
     let banner = state.routines.lock().unwrap().handed(r, trigger, late, now_ms(), outcome);
     emit(app);
     failing(app, banner);
@@ -1241,6 +1256,11 @@ pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Resu
     answer_question(&app, &id, &answer)
 }
 
+/// Why a question of `r` can't be answered by starting a run.
+fn answer_refusal(r: &Routine) -> Option<&'static str> {
+    r.herself.then_some("Maya (herself) routines don't take answers.")
+}
+
 fn answer_question(app: &AppHandle, id: &str, answer: &str) -> Result<(), String> {
     let answer = answer.trim().to_string();
     if answer.is_empty() {
@@ -1252,6 +1272,9 @@ fn answer_question(app: &AppHandle, id: &str, answer: &str) -> Result<(), String
         let q = s.waiting.iter().find(|q| q.id == id).ok_or("That question is gone.")?;
         s.routine(&q.routine).cloned().ok_or(GONE)?
     };
+    if let Some(why) = answer_refusal(&r) {
+        return Err(why.into());
+    }
     let (program, claude_dir) = program_here(app, &r);
     let begun = state.routines.lock().unwrap().answer(id, &answer, &r, now_ms(), program)?;
     launch(app, begun, &claude_dir);
@@ -1275,24 +1298,33 @@ fn json<T: Serialize>(v: T) -> Result<Option<Value>, String> {
 }
 
 /// Saves a routine Maya made for this machine, which owns it.
-fn create(app: &AppHandle, routine: Routine) -> Result<Routine, String> {
-    if !routine.id.is_empty() {
-        return Err("A new routine has no id.".into());
-    }
+fn create(app: &AppHandle, mut routine: Routine) -> Result<Routine, String> {
+    routine::normalize_herself(&mut routine);
     let state = app.state::<AppState>();
-    let (runs, has_custom) = {
+    let (runs, custom_ok) = {
         let store = state.store.lock().unwrap();
-        (crate::brain_route::runs_brain(&store.config), routine.custom.as_deref().is_none_or(|id| store.config.custom_agent(id).is_some()))
+        (crate::brain_route::runs_brain(&store.config), routine.custom.as_deref().is_none_or(|id| store.config.custom_agent(id).is_some_and(|c| c.kind == routine.agent)))
     };
-    if routine.herself && !runs {
-        return Err("Routines for Maya herself are made on the main.".into());
-    }
-    if !has_custom {
-        return Err("That agent isn't on this machine.".into());
+    if let Some(why) = create_refusal(&routine, runs, custom_ok) {
+        return Err(why.into());
     }
     let saved = state.routines.lock().unwrap().save_routine(routine, now_ms())?;
     emit(app);
     Ok(saved)
+}
+
+/// Why this machine can't take the new routine `r`. `custom_ok`: its custom
+/// agent, if any, is on this machine with the routine's kind.
+fn create_refusal(r: &Routine, runs_brain: bool, custom_ok: bool) -> Option<&'static str> {
+    if !r.id.is_empty() {
+        Some("A new routine has no id.")
+    } else if r.herself && !runs_brain {
+        Some("Routines for Maya herself are made on the main.")
+    } else if !custom_ok {
+        Some("That agent isn't on this machine.")
+    } else {
+        None
+    }
 }
 
 /// Runs `op` on this machine, through the code the commands use. `History`
@@ -1932,6 +1964,9 @@ mod tests {
         let tell = NoteKind::TellMaya { text: "3 new mails".into(), urgent: false };
         assert!(matches!(s.note(note("t1", &r.id, &start.record.id, tell), t0()), Effect::Nothing));
         assert_eq!(s.told.len(), 1);
+        let urgent = NoteKind::TellMaya { text: "Server down".into(), urgent: true };
+        assert!(matches!(s.note(note("t0", &r.id, &start.record.id, urgent), t0()), Effect::Banner { .. }));
+        assert_eq!(s.told.pop_back().unwrap().what, Told::Says { text: "Server down".into() }, "an urgent tell is a Says too");
         assert_eq!((s.told[0].routine.as_str(), s.told[0].at, s.told[0].what.clone()), ("Gmail check", t0(), Told::Says { text: "3 new mails".into() }));
         s.note(note("q1", &r.id, &start.record.id, ask("Pay?")), t0());
         assert_eq!(s.told[1].what, Told::Asks { question: "q1".into(), text: "Pay?".into(), options: vec!["Yes".into(), "No".into()] });
@@ -1971,6 +2006,21 @@ mod tests {
         let view = s.view(t0(), true);
         assert!(view.routines[0].reaches_maya);
         assert!(s.view(t0(), false).routines[0].reaches_maya, "with or without maya-hook");
+    }
+
+    #[test]
+    fn create_and_hand_off_decisions() {
+        let new = herself("Review start");
+        assert_eq!(create_refusal(&new, true, true), None);
+        assert_eq!(create_refusal(&new, false, true), Some("Routines for Maya herself are made on the main."));
+        assert_eq!(create_refusal(&Routine { herself: false, ..new.clone() }, false, true), None);
+        assert_eq!(create_refusal(&Routine { id: "routine-1".into(), ..new.clone() }, true, true), Some("A new routine has no id."));
+        assert_eq!(create_refusal(&draft("Mail", every_15()), true, false), Some("That agent isn't on this machine."));
+        assert_eq!(hand_outcome(true, true), Ok(()));
+        assert_eq!(hand_outcome(true, false), Err((Outcome::Failed, "Maya's brain isn't running right now.".into())));
+        assert_eq!(hand_outcome(false, false), Err((Outcome::Skipped, "Maya (herself) runs where Maya's brain runs, and it doesn't run here.".into())));
+        assert_eq!(answer_refusal(&new), Some("Maya (herself) routines don't take answers."));
+        assert_eq!(answer_refusal(&draft("Mail", every_15())), None);
     }
 
     #[test]
