@@ -368,6 +368,66 @@ so next to the agent choice.
     memory, so after the app restarts it may post an overdue reminder once
     more. Maya's brain is told the current local time on each turn.
 
+**PR 4 (built in 0.77.0).** The brain knows every machine's routines. She
+can run, pause, resume, create and read routines and answer their
+questions, and a routine's notes reach her. A routine whose agent is
+"Maya (herself)" sends her its instructions at its time. Rulings:
+
+- Everything that changes a routine waits in her 5-second window: run,
+  pause, resume, answer and create. Reading runs happens at once. §5 names
+  only Create, but `start` and `todo_add` already wait, and Run now starts
+  paid agent work.
+- Routine notes restrict her turn. `tell_maya` text, `ask_user` questions,
+  the failure reason and run summaries are an agent's words, and an email
+  can put words there. She can speak about them, but that reply runs no
+  action until the user speaks. Each note is one line, cut to 1000
+  characters.
+- A "Maya (herself)" request does not lift that restriction. It goes in as
+  Maya's own request (`Via::Maya`), not the user's. While a routine note is
+  unread, or once one has been taken, a scheduled request can speak but not
+  act until the user next speaks.
+- Questions reach her by note, not in every turn. Each `ask_user` note
+  carries the question id, and each routine line shows only "N questions
+  waiting". `routine_answer` takes `question` when given, else the
+  routine's only waiting question.
+- "Maya (herself)" is `herself: true` with `agent: other`. Saving with
+  `herself: true` forces `agent: other` and clears `custom`, `model` and
+  `folder`, so an older Maya refuses it with "Pick an agent." and never
+  launches an agent for it. The run is recorded at once: `done` with "Sent
+  to Maya."; `skipped` on a Maya that doesn't run her brain ("Maya
+  (herself) runs where Maya's brain runs, and it doesn't run here."), with
+  no failure counted; `failed` when her brain isn't ready ("Maya's brain
+  isn't running right now.").
+- Create comes from the main only. `RoutineOp::Create` saves on the owning
+  machine, and the main's server refuses it from any member ("New routines
+  are made on their own machine, or by Maya on {main}."). The page's own
+  `routine_on` may still send one: the main owns it. An older Maya is never
+  sent Create: Maya refuses first, with "\<machine\>'s Maya is too old to
+  take a new routine.".
+- She has no forwarded Edit or Delete: only start, create, pause, resume,
+  answer and reading runs.
+- The agent is named in words: `"maya"` (herself), a built-in agent's name,
+  or a custom agent's command on that machine, matched ignoring case.
+
+Decisions made during the build:
+
+- The main refuses a raw routine command (`CommandKind::Routine`) sent up
+  by any member ("That cannot be requested."). Members use
+  `Request::Routine`, whose gate refuses Create.
+- The main names each machine's routines copy after the paired board, and
+  flattens machine names and schedule text in her turn, so a copy can't add
+  lines or pose as another machine.
+- A question's options reach her cut to 1000 characters in all.
+- Answering a leftover question on a "Maya (herself)" routine is refused
+  ("Maya (herself) routines don't take answers.").
+- A confirmed action (from the phone) is checked again against the routine
+  it named. If the name now resolves to another routine, she says "The
+  routine has changed; ask me again."
+
+Known limits: a routine's runs read by her come back on her next turn (as
+`todo_list` does). Routine notes from the last 2 minutes may be heard again
+after a restart or Make main (as banners are).
+
 ### 7. Between machines
 
 - **Routines snapshot.** Each machine sends its routines, their recent
