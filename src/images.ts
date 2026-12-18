@@ -84,6 +84,7 @@ export function fillImages(root: HTMLElement, source: ImageSource | undefined): 
     const alt = el.getAttribute("data-alt") ?? "";
     const kind = classify(link);
     if (kind === "refused") { el.replaceWith(fallback(link, alt, "Only image files and web images can be shown.")); continue; }
+    if (!source) { el.replaceWith(fallback(link, alt, "Images are not shown here.")); continue; }
     if (kind === "web") {
       const key = `web|${link}`;
       if (cache.get(key)?.state === "ok") { el.replaceWith(picture(link, alt)); continue; }
@@ -99,7 +100,6 @@ export function fillImages(root: HTMLElement, source: ImageSource | undefined): 
       el.replaceWith(button);
       continue;
     }
-    if (!source) { el.replaceWith(fallback(link, alt, "Images are not shown here.")); continue; }
     const key = `${sourceKey(source)}|${link}`;
     if (!cache.has(key)) load(source, link, key);
     el.replaceWith(build(link, alt, key, cache.get(key), el));

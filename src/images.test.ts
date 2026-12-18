@@ -70,6 +70,19 @@ describe("images in rendered Markdown", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
+  it("a web image in a view with no source is the fallback, before and after a click", () => {
+    const none = () => renderMarkdown("![w](https://nosrc.com/w.png)");
+    for (const el of [none()]) {
+      expect(el.querySelector(".md__img--missing")).not.toBeNull();
+      expect(el.querySelector("button")).toBeNull();
+    }
+    const el = renderMarkdown("![w](https://nosrc.com/w.png)", { images: session });
+    el.querySelector("button")!.click();
+    const after = none();
+    expect(after.querySelector(".md__img--missing")).not.toBeNull();
+    expect(after.querySelector("button, img")).toBeNull();
+  });
+
   it("a javascript: or data: link is never loaded", () => {
     const el = renderMarkdown("![a](javascript:alert(1)) ![b](data:image/png;base64,AAAA)", { images: session });
     expect(el.querySelectorAll(".md__img--missing").length).toBe(2);
