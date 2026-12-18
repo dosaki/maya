@@ -594,7 +594,13 @@ pub(crate) fn revalidate(action: &Value, ctx: &VoiceContext) -> Result<Value, St
     // create's instructions, agent and schedule) against the routines now:
     // what runs is what `routine_check` resolves, never what the phone sent.
     if action["kind"].as_str().is_some_and(|k| k.starts_with("routine_")) {
-        let fresh = listener::routine_check(action, ctx)?;
+        // `validate` drops `machine` for a routine on this machine: without it,
+        // the same name on another machine would make the check ask which.
+        let mut asked = action.clone();
+        if action["kind"] != "routine_create" && action["machine"].as_str().map_or(true, |m| m.trim().is_empty()) {
+            asked["machine"] = Value::String(ctx.here.clone());
+        }
+        let fresh = listener::routine_check(&asked, ctx)?;
         // The same name may now be another routine: never run that one.
         if action["kind"] != "routine_create" && fresh["id"] != action["id"] {
             return Err("The routine has changed; ask me again.".into());
@@ -1249,5 +1255,17 @@ mod tests {
         let other = serde_json::json!({"kind": "routine_run", "routine": "gmail check", "name": "Gmail check", "id": "routine-9"});
         assert_eq!(revalidate(&other, &routines(false)).unwrap_err(), "The routine has changed; ask me again.");
         assert!(revalidate(&confirmed, &board(vec![])).is_err(), "gone");
+        // The same name on another machine: a routine on this machine (no
+        // `machine` once validated) is still this machine's.
+        let mut two = routines(false);
+        let mut laptop = two.routines[0].clone();
+        laptop.machine = "laptop".into();
+        laptop.routines[0].routine.id = "routine-7".into();
+        two.routines.push(laptop);
+        let fresh = revalidate(&confirmed, &two).unwrap();
+        assert_eq!((fresh["id"].as_str(), fresh.get("machine")), (Some("routine-1"), None));
+        let theirs = serde_json::json!({"kind": "routine_run", "routine": "gmail check", "name": "Gmail check", "id": "routine-7", "machine": "laptop"});
+        let fresh = revalidate(&theirs, &two).unwrap();
+        assert_eq!((fresh["id"].as_str(), fresh["machine"].as_str()), (Some("routine-7"), Some("laptop")));
     }
 }
