@@ -1447,7 +1447,7 @@ pub(crate) fn spoken_for(action: &serde_json::Value) -> Option<String> {
         "routine_resume" => format!("Resuming {}{on_machine}.", routine_name()),
         "routine_answer" => format!("Answering {}{on_machine}: {}", routine_name(), sentence(&maya_core::routine::brain::flat(&s("answer")))),
         "routine_create" if action["draft"]["herself"].as_bool() == Some(true) => format!("Creating a routine for me: {}, {}.", routine_name(), s("scheduleText")),
-        "routine_create" => format!("Creating a routine{on_machine}: {}, {}.", routine_name(), s("scheduleText")),
+        "routine_create" => format!("Creating a routine{on_machine}: {}, {}, with {}.", routine_name(), s("scheduleText"), maya_core::routine::brain::flat(&s("agentText"))),
         "routine_runs" => format!("Checking {}'s runs.", routine_name()),
         _ => return None,
     })
@@ -1655,11 +1655,11 @@ mod tests {
         assert_eq!(said(answer), "Answering Gmail check on laptop: Archive them.");
         assert_eq!(said(with(&here, "routine_runs")), "Checking Gmail check's runs.");
         assert_eq!(said(with(&there, "routine_runs")), "Checking Gmail check's runs.");
-        let create = json!({"kind":"routine_create","name":"Digest","id":"","scheduleText":"every day at 09:00","draft":{"herself":false}});
-        assert_eq!(said(create.clone()), "Creating a routine: Digest, every day at 09:00.");
+        let create = json!({"kind":"routine_create","name":"Digest","id":"","scheduleText":"every day at 09:00","agentText":"claude-work","draft":{"herself":false}});
+        assert_eq!(said(create.clone()), "Creating a routine: Digest, every day at 09:00, with claude-work.");
         let mut there_create = create.clone();
         there_create["machine"] = json!("laptop");
-        assert_eq!(said(there_create), "Creating a routine on laptop: Digest, every day at 09:00.");
+        assert_eq!(said(there_create), "Creating a routine on laptop: Digest, every day at 09:00, with claude-work.");
         let mut herself = create;
         herself["draft"]["herself"] = json!(true);
         assert_eq!(said(herself), "Creating a routine for me: Digest, every day at 09:00.");

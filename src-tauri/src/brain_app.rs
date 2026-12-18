@@ -255,9 +255,11 @@ pub(crate) fn ready(app: &AppHandle) -> bool {
 
 /// A "Maya (herself)" routine's instructions, handed to her at its time as
 /// her own request: it does not lift a restriction (`turn_restricted`).
-pub(crate) fn scheduled(app: &AppHandle, name: &str, instructions: &str) {
+/// True only when her session took it; false when it went to the fallback
+/// (her session stopped), which drops it.
+pub(crate) fn scheduled(app: &AppHandle, name: &str, instructions: &str) -> bool {
     log::line("routines", format!("{name} is handed to Maya: {} characters", instructions.chars().count()));
-    submit(app, scheduled_request(name, instructions), None);
+    submit_taken(app, scheduled_request(name, instructions), None).1
 }
 
 fn scheduled_request(name: &str, instructions: &str) -> Request {
@@ -704,6 +706,11 @@ pub(crate) fn ask_and_wait(app: &AppHandle, text: &str, timeout: Duration) -> Op
 
 /// Queues or delivers a request; the phone request's place in line, if any.
 fn submit(app: &AppHandle, req: Request, waiter: Option<Sender<PhoneReply>>) -> Option<u64> {
+    submit_taken(app, req, waiter).0
+}
+
+/// `submit`, and whether her session took the request (not the fallback).
+fn submit_taken(app: &AppHandle, req: Request, waiter: Option<Sender<PhoneReply>>) -> (Option<u64>, bool) {
     let via = req.via;
     // Spoken turns are remembered by the listener as they are heard; Maya's
     // own follow-ups are not the user's words.
@@ -718,7 +725,7 @@ fn submit(app: &AppHandle, req: Request, waiter: Option<Sender<PhoneReply>>) -> 
         if !b.ready {
             drop(b);
             hand_to_fallback(app, vec![req], vec![waiter]);
-            return None;
+            return (None, false);
         }
         if !req.internal && via != Via::Maya {
             b.refusal_streak = 0;
@@ -737,7 +744,7 @@ fn submit(app: &AppHandle, req: Request, waiter: Option<Sender<PhoneReply>>) -> 
     }
     act(app, outs);
     emit_status(app);
-    id
+    (id, true)
 }
 
 /// "Maya, stop": drops any batch waiting in the window, whoever asked for

@@ -463,7 +463,10 @@ impl RoutineService {
     /// Puts `record` on the history (in place of its running record, whose
     /// notes it keeps) and counts it towards the three failures.
     fn end_run(&mut self, id: &str, mut record: RunRecord) -> Option<String> {
-        let name = self.routine(id)?.name.clone();
+        let (name, herself) = {
+            let r = self.routine(id)?;
+            (r.name.clone(), r.herself)
+        };
         let mut runs = routine::load_runs(&self.dir, id);
         match runs.iter_mut().find(|x| x.id == record.id) {
             Some(old) => {
@@ -500,7 +503,10 @@ impl RoutineService {
         }
         if let Some(body) = &banner {
             self.alert(FAILING.into(), body.clone(), None, now);
-            self.tell(&name, Told::Failing { reason: record.error.clone().unwrap_or_else(|| "no reason was given".into()) }, now);
+            // Her own routine's failure is a banner only: she is the one that failed it.
+            if !herself {
+                self.tell(&name, Told::Failing { reason: record.error.clone().unwrap_or_else(|| "no reason was given".into()) }, now);
+            }
         }
         banner
     }
@@ -832,7 +838,7 @@ fn tell_brain(app: &AppHandle, told: Vec<(String, MayaNote)>) {
     if told.is_empty() {
         return;
     }
-    crate::brain_app::routine_notes(app, told.iter().map(|(m, n)| maya_core::routine::brain::note_line(m, n)).collect());
+    crate::brain_app::routine_notes(app, told.iter().filter_map(|(m, n)| maya_core::routine::brain::note_line(m, n)).collect());
 }
 
 /// Tells the page again with the other machines' routines as they now are,
@@ -1031,6 +1037,17 @@ fn hand_outcome(runs_brain: bool, ready: bool) -> Result<(), (Outcome, String)> 
     }
 }
 
+/// The run's outcome once the brain was called: it is only sent when her
+/// session took the request, and not when it went to the quick interpreter
+/// because her session had stopped in between.
+fn sent_outcome(took: bool) -> Result<(), (Outcome, String)> {
+    if took {
+        Ok(())
+    } else {
+        Err((Outcome::Failed, "Maya's brain isn't running right now.".to_string()))
+    }
+}
+
 /// Runs a "Maya (herself)" routine: its instructions go to the brain as a
 /// request, and the run is recorded at once. No lock is held while the
 /// brain is called.
@@ -1045,9 +1062,9 @@ fn hand_to_maya(app: &AppHandle, r: &Routine, trigger: Trigger, late: bool) -> R
     }
     let runs = crate::brain_route::runs_brain(&state.store.lock().unwrap().config);
     let ready = runs && crate::brain_app::ready(app);
-    let outcome = hand_outcome(runs, ready);
+    let mut outcome = hand_outcome(runs, ready);
     if outcome.is_ok() {
-        crate::brain_app::scheduled(app, &r.name, &r.instructions);
+        outcome = sent_outcome(crate::brain_app::scheduled(app, &r.name, &r.instructions));
     }
     let banner = state.routines.lock().unwrap().handed(r, trigger, late, now_ms(), outcome);
     emit(app);
@@ -2070,6 +2087,14 @@ mod tests {
         assert_eq!(s.handed(&r, Trigger::RunNow, false, t0() + 3 * MIN, Err((Outcome::Failed, down.into()))), None);
         assert_eq!(s.handed(&r, Trigger::RunNow, false, t0() + 4 * MIN, Err((Outcome::Failed, down.into()))), Some(format!("Review start has failed 3 times: {down}")));
         assert!(s.running.is_empty(), "running never holds the routine");
+        assert_eq!(s.alerts.len(), 1, "the banner stays");
+        assert!(s.told.is_empty(), "her own routine's failure is not a note to her brain");
+    }
+
+    #[test]
+    fn a_herself_run_is_only_sent_when_her_session_took_it() {
+        assert_eq!(sent_outcome(true), Ok(()));
+        assert_eq!(sent_outcome(false), Err((Outcome::Failed, "Maya's brain isn't running right now.".into())));
     }
 
     fn copy(machine: &str) -> MachineRoutines {

@@ -88,6 +88,9 @@ pub enum Told {
     /// `question` is the question's id and `text` is the question.
     Asks { question: String, text: String, options: Vec<String> },
     Failing { reason: String },
+    /// A note from a newer Maya, which this one cannot read; it is kept so the rest decodes, and said to no one.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Every machine's routines, own machine first.
