@@ -17,12 +17,16 @@ export interface RoutineFormDeps {
   custom: CustomAgent[];
   /** The machine the routine runs on: this machine's name, "" when it has none. */
   machine: string;
+  /** This Maya runs the brain, so "Maya (herself)" can be picked. */
+  herself: boolean;
   /** Called after a save or delete, once the form is closed. */
   onDone?(): void;
 }
 
 export const AGENT_NOTE = "This agent reaches Maya's tools only if you added them to its own settings (Settings → Maya's tools).";
 export const UNATTENDED_NOTE = "Runs are unattended. Put what needs asking (payments, account changes) in the instructions; the agent decides when to stop and ask, and small local models are less reliable at that.";
+export const HERSELF_NOTE = "At each run, these instructions go to Maya as a message. It runs where Maya's brain runs: the main.";
+const HERSELF_VALUE = "herself";
 export const INSTRUCTIONS_PLACEHOLDER = "What should the agent do? You can call a skill, e.g. /inbox-watch.";
 
 /** Mirrors core `run::reaches_maya_by_itself`: only these two get Maya's tools without the user's own set-up. */
@@ -96,14 +100,19 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
   const agentSelect = el("select", "newsession__select");
   agentSelect.name = "agent";
   const options = agentOptions(deps.agents, deps.custom, false);
-  fillAgentSelect(agentSelect, options, agentValue(routine?.agent ?? "claude-code", routine?.custom ?? undefined));
+  // Kept when editing a herself routine, so an edit on another machine's copy does not lose it.
+  if (deps.herself || routine?.herself) options.push({ value: HERSELF_VALUE, label: "Maya (herself)" });
+  fillAgentSelect(agentSelect, options, routine?.herself ? HERSELF_VALUE : agentValue(routine?.agent ?? "claude-code", routine?.custom ?? undefined));
   const agentNote = el("p", "newsession__hint routineform__note", AGENT_NOTE);
+  const herselfNote = el("p", "newsession__hint routineform__note", HERSELF_NOTE);
   const unattendedNote = el("p", "newsession__hint routineform__note", UNATTENDED_NOTE);
 
   const modelSelect = el("select", "newsession__select");
   modelSelect.name = "model";
+  const isHerself = () => agentSelect.options[agentSelect.selectedIndex]?.value === HERSELF_VALUE;
   const pick = () => parseAgentValue(agentSelect.options[agentSelect.selectedIndex]?.value ?? "", deps.custom);
   const pickedAgent = (): { agent: Harness; custom?: string } => {
+    if (isHerself()) return { agent: "other" };
     const p = pick();
     return p === "new" ? { agent: "claude-code" } : p;
   };
@@ -114,17 +123,10 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
     if (selected && !choices.some((c) => c.value === selected)) choices.push({ value: selected, label: selected });
     fillAgentSelect(modelSelect, choices, selected);
   };
-  const showNote = () => {
-    agentNote.hidden = reachesMaya(pickedAgent().agent);
-  };
-  fillModels(routine?.model ?? "");
-  showNote();
-  agentSelect.addEventListener("change", () => {
-    fillModels("");
-    showNote();
-  });
+  const modelField = field("Model", modelSelect);
 
   const folder = input("text", "folder");
+  const folderField = field("Folder", folder);
   folder.autocomplete = "off";
   folder.spellcheck = false;
   folder.placeholder = "Maya's own folder for this routine";
@@ -262,6 +264,23 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
   limit.min = "1";
   limit.max = "720";
   limit.value = String(routine?.limitMin ?? 30);
+  const limitField = field("Time limit (minutes)", limit);
+
+  const showNote = () => {
+    const herself = isHerself();
+    agentNote.hidden = herself || reachesMaya(pickedAgent().agent);
+    herselfNote.hidden = !herself;
+    unattendedNote.hidden = herself;
+    modelField.hidden = herself;
+    folderField.hidden = herself;
+    limitField.hidden = herself;
+  };
+  fillModels(routine?.model ?? "");
+  showNote();
+  agentSelect.addEventListener("change", () => {
+    fillModels("");
+    showNote();
+  });
 
   const enabledLabel = el("label", "newsession__check");
   const enabled = input("checkbox", "enabled", "");
@@ -296,15 +315,16 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
     el("p", "newsession__hint routineform__machine", deps.machine ? `Runs on ${deps.machine}` : "Runs on this machine"),
     field("Agent", agentSelect),
     agentNote,
-    field("Model", modelSelect),
+    herselfNote,
+    modelField,
     unattendedNote,
-    field("Folder", folder),
+    folderField,
     field("Schedule", kind),
     everySection,
     atSection,
     onceSection,
     daysSection,
-    field("Time limit (minutes)", limit),
+    limitField,
     enabledLabel,
     error,
     actions,
@@ -372,6 +392,7 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
     const schedule = readSchedule();
     if (typeof schedule === "string") return fail(schedule);
     const agent = pickedAgent();
+    const herself = isHerself();
     const next: Routine = {
       ...(routine ?? { createdAt: 0 }),
       id: routine?.id ?? "",
@@ -379,12 +400,14 @@ export function openRoutineForm(root: HTMLElement, routine: Routine | null, deps
       instructions: instructions.value.trim(),
       agent: agent.agent,
       custom: agent.custom ?? null,
-      model: modelSelect.value || null,
-      folder: folder.value.trim() || null,
+      model: herself ? null : modelSelect.value || null,
+      folder: herself ? null : folder.value.trim() || null,
       schedule,
-      limitMin: Number(limit.value),
+      limitMin: herself ? (routine?.limitMin ?? 30) : Number(limit.value),
       enabled: enabled.checked,
     };
+    if (herself) next.herself = true;
+    else delete next.herself;
     error.hidden = true;
     busy = true;
     try {

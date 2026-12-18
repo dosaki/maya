@@ -103,6 +103,7 @@ function timer(ms: number): string {
 }
 
 function agentText(page: Page, r: Routine): string {
+  if (r.herself) return "Maya (herself)";
   const custom = r.custom ? page.deps.customAgents?.().find((c) => c.id === r.custom) : undefined;
   const name = custom ? customLabel(custom) : harnessLabel(r.agent);
   return r.model ? `${name} · ${r.model}` : name;
