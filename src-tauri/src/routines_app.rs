@@ -91,6 +91,8 @@ pub(crate) struct RoutinesNet {
     /// On a main, from the remote boards; on an assistant, the main's last snapshot.
     pub others: Vec<MachineRoutines>,
     pub seen: SeenAlerts,
+    /// The notes for the brain already posted to her, apart from the banners' `seen`.
+    pub told_seen: SeenAlerts,
     /// The page's view `emit` last built, with no `others`: shown again when
     /// only the other machines changed, with no file read.
     view: Option<RoutinesView>,
@@ -795,21 +797,42 @@ fn emit(app: &AppHandle) -> RoutinesView {
         (s.next_copy(), view, own)
     };
     view.machine = name;
-    view.answers_others = role(app) != NetworkRole::Assistant;
+    let assistant = role(app) == NetworkRole::Assistant;
+    view.answers_others = !assistant;
     view.herself = crate::brain_route::runs_brain(&state.store.lock().unwrap().config);
-    // The latest view kept, which is this one unless a later emit got there first.
-    let view = {
+    // The latest view kept, which is this one unless a later emit got there
+    // first. On a main, this machine's new notes for the brain, from the
+    // copy kept only: an older copy would forget a note already posted.
+    let (view, told) = {
         let mut n = state.routines_net.lock().unwrap();
+        let told = if !assistant && number >= n.built { n.told_seen.fresh_told(&[own.clone()], now) } else { vec![] };
         n.keep(number, own, Some(view.clone()));
-        RoutinesView { others: n.others.clone(), ..n.view.clone().unwrap_or(view) }
+        (RoutinesView { others: n.others.clone(), ..n.view.clone().unwrap_or(view) }, told)
     };
     let _ = app.emit("routines", &view);
-    if role(app) == NetworkRole::Assistant {
+    if assistant {
         crate::net_app::push_board(app);
     } else {
         share(app);
     }
+    tell_brain(app, told);
     view
+}
+
+/// Every machine's routines as her brain sees them: this machine's last
+/// copy first, then the others. Each lock is taken alone.
+pub(crate) fn all(app: &AppHandle) -> Vec<MachineRoutines> {
+    let own = own_copy(app);
+    let others = app.state::<AppState>().routines_net.lock().unwrap().others.clone();
+    std::iter::once(own).chain(others).collect()
+}
+
+/// Routines' new notes, to her brain as restricted notes. The caller holds no lock.
+fn tell_brain(app: &AppHandle, told: Vec<(String, MayaNote)>) {
+    if told.is_empty() {
+        return;
+    }
+    crate::brain_app::routine_notes(app, told.iter().map(|(m, n)| maya_core::routine::brain::note_line(m, n)).collect());
 }
 
 /// Tells the page again with the other machines' routines as they now are,
@@ -868,20 +891,23 @@ pub(crate) fn network_changed(app: &AppHandle) {
     }
     let state = app.state::<AppState>();
     let others = maya_core::net::merge::routines_of(&crate::remote_boards(&state));
-    let (changed, fresh) = {
+    let (changed, fresh, told) = {
         let mut n = state.routines_net.lock().unwrap();
-        let fresh = n.seen.fresh(&others, now_ms());
+        let now = now_ms();
+        let fresh = n.seen.fresh(&others, now);
+        let told = n.told_seen.fresh_told(&others, now);
         let changed = n.others != others;
         if changed {
             n.others = others;
         }
-        (changed, fresh)
+        (changed, fresh, told)
     };
     if changed {
         emit_others(app);
         share(app);
     }
     alerts(app, fresh);
+    tell_brain(app, told);
 }
 
 /// On an assistant, the main's `Down::Routines`: the other machines'
