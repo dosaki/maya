@@ -1127,3 +1127,10 @@ button.tick:hover:not(:disabled) .icon { opacity: .7; }
 .routineform__note { margin: 0; }
 .routineform__actions { gap: 8px; }
 .routineform__actions [data-action="delete"] { margin-right: auto; }
+
+img.md__img { max-width: 100%; height: auto; cursor: zoom-in; border-radius: 4px; }
+.md__img--missing { color: var(--muted); font-style: italic; }
+button.md__img--web { padding: 2px 8px; border: 1px solid var(--border); border-radius: 4px; background: var(--panel); color: var(--muted); font: inherit; cursor: pointer; }
+button.md__img--web:hover { color: var(--text); border-color: var(--gold-deep); }
+.md-lightbox { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; background: rgba(0, 0, 0, .8); cursor: zoom-out; }
+.md-lightbox img { width: 100%; height: 100%; object-fit: contain; }

@@ -19,6 +19,9 @@ import typescript from "highlight.js/lib/languages/typescript";
 import xml from "highlight.js/lib/languages/xml";
 import yaml from "highlight.js/lib/languages/yaml";
 import { marked } from "marked";
+import { fillImages, type ImageSource } from "./images";
+
+export type { ImageSource };
 
 /** The languages agents write most; each also answers to its short names (sh, ts, py, yml, html, toml through ini). */
 const LANGUAGES = { bash, css, diff, dockerfile, go, ini, java, javascript, json, kotlin, python, rust, shell, sql, swift, typescript, xml, yaml };
@@ -31,6 +34,11 @@ marked.use({
      * A fence that names a language Maya knows is coloured; any other is left
      * to marked, plain. No guessing: a guess colours logs and output oddly.
      */
+    /** A placeholder Maya fills after sanitising (see images.ts); the link is the one the reply wrote. */
+    image(token) {
+      const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return `<span class="md__img" data-src="${esc(linkTarget(token.raw, token.href))}" data-alt="${esc(token.text)}"></span>`;
+    },
     code({ text, lang }) {
       const name = (lang ?? "").trim().split(/\s+/)[0].toLowerCase();
       if (!name || !hljs.getLanguage(name)) return false;
@@ -39,6 +47,29 @@ marked.use({
     },
   },
 });
+
+/**
+ * The link of `![alt](target "title")` as written: no <>, no title, not
+ * percent-encoded. The backend matches it byte for byte against the reply.
+ */
+export function linkTarget(raw: string, href: string): string {
+  const at = raw.indexOf("](");
+  if (at < 0) return href;
+  const rest = raw.slice(at + 2).replace(/^\s+/, "");
+  if (rest.startsWith("<")) {
+    const end = rest.indexOf(">");
+    return end < 0 ? href : rest.slice(1, end);
+  }
+  let depth = 0;
+  for (let i = 0; i < rest.length; i++) {
+    const c = rest[i];
+    if (c === "\\") { i++; continue; }
+    if (/\s/.test(c)) return rest.slice(0, i);
+    if (c === "(") depth++;
+    else if (c === ")") { if (depth === 0) return rest.slice(0, i); depth--; }
+  }
+  return rest || href;
+}
 
 /** How many rendered texts are kept: a window's history holds at most a few hundred turns. */
 const KEPT = 400;
@@ -52,7 +83,7 @@ const rendered = new Map<string, HTMLElement>();
  * window renders its whole history, and only the newest turn is new. Each
  * call gets its own copy.
  */
-export function renderMarkdown(text: string): HTMLElement {
+export function renderMarkdown(text: string, opts: { images?: ImageSource } = {}): HTMLElement {
   let kept = rendered.get(text);
   if (kept) rendered.delete(text);
   else kept = parse(text);
@@ -61,6 +92,7 @@ export function renderMarkdown(text: string): HTMLElement {
   const copy = kept.cloneNode(true) as HTMLElement;
   // A copy has no listeners: its Copy buttons are wired afresh.
   for (const button of copy.querySelectorAll<HTMLButtonElement>("pre > button.md__copy")) wireCopy(button, button.parentElement!.querySelector("code")!);
+  fillImages(copy, opts.images);
   return copy;
 }
 
