@@ -6,6 +6,7 @@
 pub mod inbox;
 pub mod run;
 pub mod schedule;
+pub mod view;
 
 use crate::config::write_private_atomic;
 use crate::model::Harness;

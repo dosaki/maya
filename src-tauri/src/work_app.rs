@@ -554,7 +554,7 @@ fn resolve(op: &mut Op, machine: &str, cards: &[Card]) {
 }
 
 /// This Maya's name, as its main and the items' sources know it.
-fn this_name(state: &AppState) -> String {
+pub(crate) fn this_name(state: &AppState) -> String {
     let name = state.store.lock().unwrap().config.network.name.clone();
     maya_core::net::client::display_name(&name, &maya_core::net::local_hostname())
 }

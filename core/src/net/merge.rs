@@ -44,6 +44,10 @@ pub struct RemoteBoard {
     /// Whether it announced `CAP_CUSTOM_RESUME`: it resumes with a custom
     /// agent. An older Maya would resume from `~/.claude`.
     pub custom_resume: bool,
+    /// Its routines, runs and questions, as its last `routines` said, with
+    /// `machine` set to this label and `away` set while it is not connected;
+    /// `None` until it sends them, and always from an older Maya.
+    pub routines: Option<crate::routine::view::MachineRoutines>,
 }
 
 /// Whether the assistant shown as `machine` is connected now.
@@ -61,6 +65,17 @@ pub fn terminal_choices_of(remotes: &[RemoteBoard], machine: &str) -> Option<cra
 /// it last sent them; `None` when its Maya is too old to send them.
 pub fn commands_of(remotes: &[RemoteBoard], machine: &str) -> Option<Vec<crate::commands::AgentCommands>> {
     remotes.iter().find(|b| b.machine == machine).and_then(|b| b.commands.clone())
+}
+
+/// Every assistant's routines, as each last sent them.
+pub fn routines_of(remotes: &[RemoteBoard]) -> Vec<crate::routine::view::MachineRoutines> {
+    remotes.iter().filter_map(|b| b.routines.clone()).collect()
+}
+
+/// Whether the assistant shown as `machine` sends its routines: its Maya is
+/// new enough to be asked about them.
+pub fn takes_routines(remotes: &[RemoteBoard], machine: &str) -> bool {
+    remotes.iter().any(|b| b.machine == machine && b.routines.is_some())
 }
 
 /// The custom agents of the assistant shown as `machine`, as its board last
@@ -190,7 +205,7 @@ mod tests {
     }
 
     fn board(machine: &str, hostname: &str, ids: &[&str], received_at: u64, connected: bool) -> RemoteBoard {
-        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None, custom_resume: false }
+        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None, custom_resume: false, routines: None }
     }
 
     #[test]

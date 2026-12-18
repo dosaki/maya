@@ -383,6 +383,37 @@ so next to the agent choice.
   (`core/src/work/action.rs:64`), carried in the existing add and edit
   ops. An older Maya ignores it.
 
+**PR 3b (built in 0.76.0).** Routines travel between machines and to the
+phone. Rulings made while planning:
+
+- **Requests skip the mirror gate.** `Request::Routine` is answered before
+  the mirror gate, as `Request::Action` is: a desktop assistant does not
+  mirror, yet every Maya can Run now, Pause, Stop and answer (narrowed below). Group
+  membership is the trust line. To undo, move the match arm below the gate.
+- **No forwarded Create or Edit.** Creating and editing stay on the owning
+  machine; the brain's forwarded Create is PR 4's. The form's machine field
+  is a read-only line, "Runs on \<machine\>".
+- **History stays at home.** A machine's copy carries each routine's last
+  run and its live run, not its history. History and logs are fetched on
+  demand (`RoutineOp::History`, `RoutineOp::Log`).
+- **Losing the main clears other machines.** An assistant that loses its
+  main shows only its own routines.
+- **Alerts on first sight.** On first sight of a machine, its alerts older
+  than 2 minutes are marked seen without a banner, so a restart does not
+  replay old banners.
+
+Rulings made while building:
+
+- **Who may answer and read logs.** Run now, Pause, Resume, Stop, Dismiss
+  and History of another machine's routine work from any member. Answer and
+  reading a run's log need the main's per-device control switch (the one
+  that lets a device control sessions), which only devices that ask to
+  mirror (the phone) can have. A desktop assistant therefore cannot answer
+  or read the logs of another machine's routines; the main, the owning
+  machine and the phone can.
+- **Leaving the network.** A Maya that leaves the network, or changes role,
+  drops the other machines' routines from its tab.
+
 ### 8. The Routines tab
 
 A new tab next to My Work, on every Maya and the phone, with a count while

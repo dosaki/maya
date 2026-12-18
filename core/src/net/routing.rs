@@ -187,7 +187,7 @@ pub fn target_of(kind: &super::protocol::CommandKind) -> Target {
     use super::protocol::CommandKind::*;
     match kind {
         Reply { session, .. } | Answer { session, .. } | Stop { session } | Pick { session, .. } | Compact { session } | Close { session } | Rename { session, .. } | SetOption { session, .. } | CycleMode { session } | Slash { session, .. } | History { session } | ListCommands { session } => Target::Session(session.clone()),
-        Start { .. } | Resume { .. } | ListResumable { .. } | Promote { .. } | Forget { .. } | AskBrain { .. } => Target::Machine,
+        Start { .. } | Resume { .. } | ListResumable { .. } | Promote { .. } | Forget { .. } | AskBrain { .. } | Routine { .. } => Target::Machine,
     }
 }
 
@@ -329,7 +329,7 @@ mod tests {
     #[test]
     fn check_remote_commands_refuses_only_a_connected_older_maya() {
         use super::super::merge::RemoteBoard;
-        let board = |machine: &str, connected: bool, commands: Option<Vec<crate::commands::AgentCommands>>| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands, received_at: 0, connected, custom_agents: None, custom_resume: false };
+        let board = |machine: &str, connected: bool, commands: Option<Vec<crate::commands::AgentCommands>>| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands, received_at: 0, connected, custom_agents: None, custom_resume: false, routines: None };
         let boards = vec![board("old", true, None), board("away", false, None), board("new", true, Some(vec![]))];
         assert_eq!(check_remote_commands(&boards, "old"), Err(NO_COMMANDS.into()));
         assert_eq!(check_remote_commands(&boards, "away"), Ok(()), "not connected: routing says so");

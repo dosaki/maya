@@ -54,6 +54,10 @@ pub const CAP_CUSTOM_AGENTS: &str = "custom-agents";
 /// read `~/.claude` and ignore the custom agent. From a main in `welcome.caps`:
 /// it resumes with one on itself or relays one to a machine that can.
 pub const CAP_CUSTOM_RESUME: &str = "custom-resume";
+/// From an assistant or a phone in `hello`: it wants `Down::Routines` and takes
+/// `CommandKind::Routine`. From a main in `welcome.caps`: it reads
+/// `Up::Routines` and answers `Request::Routine`.
+pub const CAP_ROUTINES: &str = "routines";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +95,9 @@ pub enum Up {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         terminals: Option<crate::terminal_choice::TerminalChoices>,
     },
+    /// This machine's routines, runs and questions: sent when they change, to
+    /// a main with `CAP_ROUTINES`. An older main ignores it.
+    Routines(crate::routine::view::MachineRoutines),
     /// This machine's terminals changed (a Settings change); sent only to a main with `CAP_PICK_TERMINAL`.
     Terminals { terminals: crate::terminal_choice::TerminalChoices },
     /// This machine's machine-wide slash commands, per agent: sent once on
@@ -206,6 +213,9 @@ pub enum Down {
     /// The main's My Work, for a Maya whose `hello` carried `CAP_WORK`: sent
     /// right after `welcome` and whenever it changes.
     Work(crate::work::WorkSnapshot),
+    /// Every machine's routines, for a Maya whose `hello` carried
+    /// `CAP_ROUTINES`: sent right after `welcome` and whenever they change.
+    Routines(crate::routine::view::RoutinesSnapshot),
     Pong,
 }
 
@@ -255,6 +265,8 @@ pub enum Request {
     Deployment { run_id: u64, repo: String, environment_ids: Vec<u64>, approve: bool },
     /// Starts a review of the pull request on the main (a mirroring Maya only).
     Review { pr: crate::reviews::ReviewPr },
+    /// A request on a routine of `Up::Request.machine` (the main's own when none).
+    Routine(crate::routine::view::RoutineOp),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -298,6 +310,8 @@ pub enum CommandKind {
     /// The slash commands the session's agent offers there: the machine-wide
     /// ones plus its project's.
     ListCommands { session: String },
+    /// A request on one of this machine's routines; sent only to a Maya with `CAP_ROUTINES`.
+    Routine { op: crate::routine::view::RoutineOp },
     /// Forget these remembered sessions (Dismiss, Forget unticked).
     Forget { sessions: Vec<(crate::model::Harness, String)> },
     /// Become the main with this paired list (public keys only), and what
@@ -876,5 +890,21 @@ mod tests {
         let len = encode(&Down::Work(crate::work::testing::snapshot(200))).len();
         println!("a 200-item Down::Work encodes to {len} bytes");
         assert!(len < MAX_FRAME / 100, "{len} bytes");
+    }
+
+    #[test]
+    fn routines_messages_round_trip() {
+        use crate::routine::view::{MachineRoutines, RoutineAlert, RoutineOp, RoutinesSnapshot};
+        assert_eq!(CAP_ROUTINES, "routines");
+        let mine = MachineRoutines { machine: "laptop".into(), away: false, scheduler: true, alerts: vec![RoutineAlert { id: "a1".into(), at: 5, title: "t".into(), body: "b".into(), speak: Some("s".into()) }], ..Default::default() };
+        let up = Up::Routines(mine.clone());
+        assert_eq!(decode_up(&encode(&up)).unwrap(), up);
+        let down = Down::Routines(RoutinesSnapshot { machines: vec![mine] });
+        assert_eq!(decode_down(&encode(&down)).unwrap(), down);
+        let req = Up::Request { id: 4, machine: Some("laptop".into()), request: Request::Routine(RoutineOp::Answer { id: "q1".into(), answer: "yes".into() }) };
+        assert_eq!(decode_up(&encode(&req)).unwrap(), req);
+        let cmd = Down::Command { id: 1, kind: CommandKind::Routine { op: RoutineOp::Log { id: "routine-1".into(), run: "r1".into() } } };
+        assert_eq!(decode_down(&encode(&cmd)).unwrap(), cmd);
+        assert_eq!(serde_json::to_value(RoutineOp::SetEnabled { id: "routine-1".into(), enabled: false }).unwrap(), serde_json::json!({"op":"setEnabled","id":"routine-1","enabled":false}));
     }
 }

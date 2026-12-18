@@ -41,7 +41,7 @@ use super::{tcp_of, Stream};
 use super::merge::{display_names, RemoteBoard};
 use super::identity::{encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
-use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
+use super::protocol::{decode_up, encode, new_id, Attempts, CommandKind, Down, PairingWindow, Request, Up, CAP_ASK_BRAIN, CAP_CHAT, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_MIRROR, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
 use super::secure::{self, Channel, ChannelError, Fail, Got};
 use super::routing::MachineInfo;
 use super::{AssistantStatus, NetworkStatus, PairingCode};
@@ -50,6 +50,7 @@ use crate::log;
 use crate::model::Card;
 use crate::remembered::{Key, RememberedRow};
 use crate::store::now_ms;
+use crate::routine::view::{for_peer, RoutineOp, RoutinesSnapshot};
 use crate::work::WorkSnapshot;
 use base64::Engine;
 use serde_json::Value;
@@ -126,6 +127,9 @@ pub trait Notify: Send + Sync {
     }
     /// The link to the group's relay changed (`NetworkStatus::relay` too).
     fn relay_status(&self, _status: RelayStatus) {}
+    /// An assistant's routines were stored (`Up::Routines`); read them with
+    /// the boards.
+    fn routines_changed(&self) {}
     /// The relay at `info` took this main's hand-over (Make main): it holds
     /// another key as its main now, so it owes this Maya's key no release.
     fn relay_handed_over(&self, _info: &RelayInfo) {}
@@ -137,6 +141,9 @@ struct Conn {
     /// The encoded `Down::Work` last sent on this connection; None before
     /// any, and always for a Maya without `CAP_WORK`.
     work_sent: Option<Arc<str>>,
+    /// The encoded `Down::Routines` last sent on this connection; None before
+    /// any, and always for a Maya without `CAP_ROUTINES`.
+    routines_sent: Option<Arc<str>>,
     /// It came through the relay: it ends when the group's relay changes.
     relayed: bool,
 }
@@ -165,6 +172,9 @@ struct Peer {
     /// Its machine-wide slash commands, as its last `commands` said; None
     /// until it sends them, and always from an older Maya. Kept in memory only.
     commands: Option<Vec<crate::commands::AgentCommands>>,
+    /// Its routines, as its last `routines` said, as it sent them; None until
+    /// it sends them, and always from an older Maya. Kept in memory only.
+    routines: Option<crate::routine::view::MachineRoutines>,
 }
 
 pub(crate) const UNREADABLE_BOARD: &str = "sent a board this version cannot read; update Maya on both machines";
@@ -242,6 +252,9 @@ pub struct Server {
     redirect: Option<MoveTarget>,
     /// The latest My Work and its encoding, for the Mayas with `CAP_WORK`.
     work: Option<(WorkSnapshot, Arc<str>)>,
+    /// The latest routines of every machine, for the Mayas with `CAP_ROUTINES`
+    /// (each is sent it without its own entry).
+    routines: Option<RoutinesSnapshot>,
 }
 
 /// An assistant's live terminal the main relays to one viewer.
@@ -294,7 +307,7 @@ struct MirrorBoard {
 
 impl Server {
     fn new(group: GroupCopy, own: PairedAssistant, main_name: String) -> Server {
-        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, relay: group.relay, relay_gen: 0, relay_status: None, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None }
+        Server { boards: vec![], pairing: None, by_id: HashMap::new(), conns: HashMap::new(), pending: HashMap::new(), next_id: 0, attempts: Attempts::default(), code_used_up: false, paired: group.members, removed: group.removed, version: group.version, relay: group.relay, relay_gen: 0, relay_status: None, own, peers: HashMap::new(), handover: false, pairings_in_flight: HashSet::new(), mirror: None, mirror_serial: 0, wake_word: None, main_name, terminals: false, relays: HashMap::new(), redirect: None, work: None, routines: None }
     }
 
     /// The group as it is saved: no entry for this main.
@@ -463,7 +476,7 @@ impl Server {
             .filter_map(|(p, (id, label))| {
                 self.by_id.get(&id).map(|b| {
                     let can = |cap: &str| self.peers.get(&id).is_some_and(|p| p.caps.iter().any(|c| c == cap));
-                    RemoteBoard { machine: label, hostname: p.hostname.clone(), platform: p.platform.clone(), address: p.address.clone(), worktrees: can(CAP_WORKTREE), terminals: self.terminals && can(CAP_TERMINAL), terminal_choices: self.peers.get(&id).and_then(|p| p.terminals.clone()).filter(|_| b.connected && can(CAP_PICK_TERMINAL)), commands: self.peers.get(&id).and_then(|p| p.commands.clone()), custom_agents: b.custom_agents.clone().filter(|_| can(CAP_CUSTOM_AGENTS)), custom_resume: can(CAP_CUSTOM_RESUME), ..b.clone() }
+                    RemoteBoard { machine: label.clone(), hostname: p.hostname.clone(), platform: p.platform.clone(), address: p.address.clone(), worktrees: can(CAP_WORKTREE), terminals: self.terminals && can(CAP_TERMINAL), terminal_choices: self.peers.get(&id).and_then(|p| p.terminals.clone()).filter(|_| b.connected && can(CAP_PICK_TERMINAL)), commands: self.peers.get(&id).and_then(|p| p.commands.clone()), custom_agents: b.custom_agents.clone().filter(|_| can(CAP_CUSTOM_AGENTS)), custom_resume: can(CAP_CUSTOM_RESUME), routines: self.peers.get(&id).and_then(|p| p.routines.clone()).map(|r| crate::routine::view::MachineRoutines { machine: label.clone(), away: !b.connected, ..r }), ..b.clone() }
                 })
             })
             .collect();
@@ -848,6 +861,28 @@ impl ServerHandle {
             }
         }
         s.work = Some((snap, text));
+    }
+
+    /// Every machine's routines for every connected Maya with `CAP_ROUTINES`:
+    /// each is sent the snapshot without its own entry, unless that exact
+    /// encoding went last. Kept, so a Maya that connects later gets it right
+    /// after `welcome`.
+    pub fn routines(&self, snap: RoutinesSnapshot) {
+        let mut guard = lock(&self.shared);
+        let s = &mut *guard;
+        let labels: HashMap<String, String> = s.labels().into_iter().collect();
+        for (id, conn) in s.conns.iter_mut() {
+            let wants = s.peers.get(id).is_some_and(|p| p.caps.iter().any(|c| c == CAP_ROUTINES));
+            if !wants {
+                continue;
+            }
+            let mine = for_peer(&snap, labels.get(id).map(String::as_str).unwrap_or_default());
+            let text: Arc<str> = encode(&mine).into();
+            if conn.routines_sent.as_deref() != Some(&*text) && conn.tx.send(Down::Routines(mine)).is_ok() {
+                conn.routines_sent = Some(text);
+            }
+        }
+        s.routines = Some(snap);
     }
 
     /// The word this main listens for, which mirroring Mayas answer to as
@@ -1663,6 +1698,7 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, relay_gen: Option<u64>, acce
     let name = Some(clean(&name)).filter(|n| !n.is_empty()).or_else(|| Some(hostname.clone()).filter(|h| !h.is_empty())).unwrap_or_else(|| "assistant".into());
     let wants_mirror = caps.iter().any(|c| c == CAP_MIRROR);
     let wants_work = caps.iter().any(|c| c == CAP_WORK);
+    let wants_routines = caps.iter().any(|c| c == CAP_ROUTINES);
     let streams = caps.iter().any(|c| c == CAP_TERMINAL);
     let key = encode_key(&accepted.key);
     let (id, pairing) = if accepted.paired {
@@ -1741,17 +1777,24 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, relay_gen: Option<u64>, acce
                         s.send_group_to_all();
                     }
                     let serial = s.next();
-                    s.peers.insert(id.clone(), Peer { app, caps: caps.into_iter().map(|c| clean(&c)).collect(), last_seen: now, unreadable_board: false, brain_dormant_since, terminals, commands: None });
+                    // The routines of the connection before stay until the new one sends its own.
+                    let kept_routines = s.peers.get(&id).and_then(|p| p.routines.clone());
+                    s.peers.insert(id.clone(), Peer { app, caps: caps.into_iter().map(|c| clean(&c)).collect(), last_seen: now, unreadable_board: false, brain_dormant_since, terminals, commands: None, routines: kept_routines });
                     // Sent after `welcome`; a change from now on is queued behind it.
                     let work = s.work.clone().filter(|_| wants_work);
+                    let routines = s.routines.as_ref().filter(|_| wants_routines).map(|snap| {
+                        let mine = for_peer(snap, &s.label(&id));
+                        let text: Arc<str> = encode(&mine).into();
+                        (mine, text)
+                    });
                     // A newer connection replaces an older one; dropping its sender ends it.
-                    s.conns.insert(id.clone(), Conn { tx, serial, work_sent: work.as_ref().map(|w| w.1.clone()), relayed: matches!(source, Source::Relayed(_)) });
+                    s.conns.insert(id.clone(), Conn { tx, serial, work_sent: work.as_ref().map(|w| w.1.clone()), routines_sent: routines.as_ref().map(|r| r.1.clone()), relayed: matches!(source, Source::Relayed(_)) });
                     if let Some(b) = s.by_id.get_mut(&id) {
                         b.connected = true;
                     }
                     s.sync_boards();
                     let offer = wants_mirror.then(|| s.may_mirror(&id));
-                    Ok(Registered { serial, label: s.label(&id), offer, wire: s.wire(), work: work.map(|w| w.0) })
+                    Ok(Registered { serial, label: s.label(&id), offer, wire: s.wire(), work: work.map(|w| w.0), routines: routines.map(|r| r.0) })
                 }
                 Err(e) => Err(Some(e)),
             }
@@ -1759,7 +1802,7 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, relay_gen: Option<u64>, acce
             Err(None)
         }
     };
-    let Registered { serial, label, offer, wire, work } = match registered {
+    let Registered { serial, label, offer, wire, work, routines } = match registered {
         Ok(r) => r,
         Err(None) => {
             bye(ch, "removed");
@@ -1788,7 +1831,8 @@ fn admit(ctx: &Ctx, ch: &mut Chan, source: &Source, relay_gen: Option<u64>, acce
     // A newer group queued meanwhile follows from the connection's queue.
     let welcomed = send_down(ch, &Down::Welcome { name: ctx.main_name.clone(), mirror: offer, caps: ctx.notify.main_caps() })
         .and_then(|()| send_down(ch, &Down::Group(wire)))
-        .and_then(|()| work.map_or(Ok(()), |w| send_down(ch, &Down::Work(w))));
+        .and_then(|()| work.map_or(Ok(()), |w| send_down(ch, &Down::Work(w))))
+        .and_then(|()| routines.map_or(Ok(()), |r| send_down(ch, &Down::Routines(r))));
     if let Err(e) = welcomed {
         // Undone first, so the list `leave` saves no longer holds the
         // pairing it takes back.
@@ -1813,6 +1857,8 @@ struct Registered {
     wire: GroupCopy,
     /// The latest My Work, for a Maya with `CAP_WORK`.
     work: Option<WorkSnapshot>,
+    /// The latest routines without this Maya's own, for a Maya with `CAP_ROUTINES`.
+    routines: Option<RoutinesSnapshot>,
 }
 
 /// A redirect's answer to a returning member: `welcome`, the group (which
@@ -2062,7 +2108,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
                 if current {
                     s.touch(&link.id);
                     // `sync_boards` fills in the label, hostname, platform and address.
-                    s.by_id.insert(link.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards, dirs, agents, remembered, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: now_ms(), connected: true, custom_agents, custom_resume: false });
+                    s.by_id.insert(link.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards, dirs, agents, remembered, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: now_ms(), connected: true, custom_agents, custom_resume: false, routines: None });
                     s.sync_boards();
                 }
                 current
@@ -2133,6 +2179,26 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
             answer_off_thread(ctx, ch, link, tx, id, None, request)?;
         }
+        // Likewise any member may run, pause or stop a routine, or answer its
+        // question, on any machine: group membership is the trust line.
+        // An answer (text for an unattended agent) and a log (a run's whole
+        // output) need the control switch, like the gated requests below.
+        Up::Request { id, machine, request: request @ Request::Routine(_) } => {
+            let (tx, allowed) = {
+                let mut s = lock(&ctx.shared);
+                s.touch(&link.id);
+                let tx = s.conns.get(&link.id).filter(|c| c.serial == link.serial).map(|c| c.tx.clone());
+                (tx, link.wants_mirror && s.may_mirror(&link.id))
+            };
+            let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
+            if !allowed && matches!(request, Request::Routine(RoutineOp::Answer { .. } | RoutineOp::Log { .. })) {
+                let error = format!("Answering or reading the log of another machine's routine works on {}, on the machine that runs it, or on the phone.", ctx.main_name);
+                send_down(ch, &Down::Response { id, ok: false, error: Some(error), data: None })?;
+                return Ok(());
+            }
+            let machine = machine.map(|m| clean(&m)).filter(|m| !m.is_empty() && *m != ctx.main_name);
+            answer_off_thread(ctx, ch, link, tx, id, machine, request)?;
+        }
         Up::Request { id, machine, request } => {
             let (allowed, tx) = {
                 let mut s = lock(&ctx.shared);
@@ -2157,6 +2223,22 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             answer_off_thread(ctx, ch, link, tx, id, machine, request)?;
         }
         Up::Hello { .. } => log::line("network", format!("{}: ignored a hello after welcome", link.label)),
+        Up::Routines(routines) => {
+            let stored = {
+                let mut s = lock(&ctx.shared);
+                let current = s.conns.get(&link.id).is_some_and(|c| c.serial == link.serial);
+                if current {
+                    if let Some(p) = s.peers.get_mut(&link.id) {
+                        p.routines = Some(routines);
+                    }
+                    s.sync_boards();
+                }
+                current
+            };
+            if stored {
+                ctx.notify.routines_changed();
+            }
+        }
         Up::Terminals { terminals } => {
             let mut s = lock(&ctx.shared);
             if s.conns.get(&link.id).is_some_and(|c| c.serial == link.serial) {
@@ -2475,6 +2557,7 @@ pub(crate) fn kind_name(kind: &CommandKind) -> &'static str {
         CommandKind::ListCommands { .. } => "list_commands",
         CommandKind::Promote { .. } => "promote",
         CommandKind::AskBrain { .. } => "ask_brain",
+        CommandKind::Routine { .. } => "routine",
     }
 }
 
@@ -2739,6 +2822,8 @@ mod tests {
     pub(crate) struct Counter {
         pub boards: AtomicUsize,
         pub statuses: AtomicUsize,
+        /// `routines_changed` calls.
+        pub routines: AtomicUsize,
         pub paired: AtomicUsize,
         /// Session ids announced (asks and finished turns), in order.
         pub announced: Mutex<Vec<String>>,
@@ -2775,6 +2860,9 @@ mod tests {
         }
         fn status_changed(&self, _: NetworkStatus) {
             self.statuses.fetch_add(1, Ordering::SeqCst);
+        }
+        fn routines_changed(&self) {
+            self.routines.fetch_add(1, Ordering::SeqCst);
         }
         fn paired(&self, assistant: &crate::config::PairedAssistant, group: &crate::net::group::GroupCopy) -> Result<(), String> {
             self.check_under_lock();
@@ -3732,7 +3820,7 @@ mod tests {
         let mut s = Server::new(GroupCopy::default(), group::me(&NetworkConfig::default(), "bWFpbg=="), "desk".into());
         let (first, previous, _) = s.record_pairing("a2V5", "192.168.55.70", "Gnowee", "TKC-0176", "macos", false);
         assert!(previous.is_none());
-        s.by_id.insert(first.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected: false, custom_agents: None, custom_resume: false });
+        s.by_id.insert(first.id.clone(), RemoteBoard { machine: String::new(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![card("r1", "x")], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected: false, custom_agents: None, custom_resume: false, routines: None });
         // The same key from another address: the same machine, at its new address.
         let (second, previous, _) = s.record_pairing("a2V5", "192.168.55.80", "Gnowee", "TKC-0176", "macos", false);
         assert_eq!(previous.as_ref(), Some(&first));
@@ -5365,7 +5453,7 @@ mod tests {
         let (tx, rx) = channel();
         let mut s = Server::new(GroupCopy::default(), group::me(&NetworkConfig::default(), "bWFpbg=="), "main".into());
         // The assistant's new connection is in; the old one, the relay's, has not left yet.
-        s.conns.insert("a".into(), Conn { tx, serial: 2, work_sent: None, relayed: false });
+        s.conns.insert("a".into(), Conn { tx, serial: 2, work_sent: None, routines_sent: None, relayed: false });
         s.relays.insert(7, Relay { assistant: "a".into(), assistant_serial: 1, to: RelayTo::Page(Arc::new(Mutex::new(page().0))) });
         let shared = Arc::new(Mutex::new(s));
         assert_eq!(term_input(&shared, 7, "aGk=".into()), Ok(()), "not an error: that would end the view");
@@ -6012,6 +6100,124 @@ mod tests {
         assert_eq!(recv(&mut ch), Down::Work(snapshot(2)));
         handle.work(snapshot(2));
         assert!(until_pong(&mut ch).is_empty(), "the snapshot it got on connect is not sent again");
+        handle.stop();
+    }
+
+    fn mr(machine: &str) -> crate::routine::view::MachineRoutines {
+        crate::routine::view::MachineRoutines { machine: machine.into(), ..Default::default() }
+    }
+
+    fn names(d: &Down) -> Vec<String> {
+        let Down::Routines(s) = d else { panic!("expected routines, got {d:?}") };
+        s.machines.iter().map(|m| m.machine.clone()).collect()
+    }
+
+    #[test]
+    fn an_assistants_routines_reach_the_boards_and_tell_the_app() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut ch, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        send(&mut ch, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        until_pong(&mut ch);
+        assert!(handle.boards().iter().all(|b| b.routines.is_none()), "none until it sends them");
+        send(&mut ch, &Up::Routines(mr("ignored")));
+        until_pong(&mut ch);
+        let boards = handle.boards();
+        let r = boards.iter().find(|b| b.machine == "laptop").and_then(|b| b.routines.clone()).expect("its routines");
+        assert_eq!(r.machine, "laptop");
+        assert!(!r.away);
+        assert_eq!(counter.routines.load(Ordering::SeqCst), 1);
+        handle.stop();
+    }
+
+    #[test]
+    fn a_peers_routines_turn_away_when_it_disconnects_and_survive_a_reconnect() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut ch, id, me, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        send(&mut ch, &Up::Board { cards: vec![], dirs: vec![], agents: None, remembered: None, custom_agents: None });
+        send(&mut ch, &Up::Routines(mr("laptop")));
+        until_pong(&mut ch);
+        let routines = |h: &ServerHandle| h.boards().iter().find(|b| b.machine == "laptop").and_then(|b| b.routines.clone());
+        assert_eq!(routines(&handle).map(|r| r.away), Some(false));
+        drop(ch);
+        wait_until(|| !handle.status().assistants.iter().any(|a| a.id == id && a.connected));
+        assert_eq!(routines(&handle).map(|r| r.away), Some(true), "kept, and marked away");
+        let mut ch = connect_as(&handle, port, &me, "laptop", &[CAP_ROUTINES]);
+        assert!(matches!(recv(&mut ch), Down::Welcome { .. }));
+        let back = routines(&handle).expect("kept across the reconnect, before its first board");
+        assert!(!back.away);
+        handle.stop();
+    }
+
+    #[test]
+    fn a_peer_is_not_sent_its_own_routines() {
+        let (handle, port) = test_server();
+        let (mut laptop, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        let (mut pixel, _, _, _) = pair_client_caps(&handle, port, "Pixel", &[CAP_ROUTINES]);
+        let snap = crate::routine::view::RoutinesSnapshot { machines: vec![mr("Mac"), mr("laptop"), mr("Pixel")] };
+        handle.routines(snap.clone());
+        let got = until_pong(&mut laptop);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(names(&got[0]), ["Mac", "Pixel"]);
+        assert_eq!(names(&until_pong(&mut pixel)[0]), ["Mac", "laptop"]);
+        handle.routines(snap);
+        assert!(until_pong(&mut laptop).is_empty(), "the same snapshot is not sent again");
+        handle.stop();
+    }
+
+    #[test]
+    fn the_stored_routines_follow_welcome() {
+        let (handle, port) = test_server();
+        handle.routines(crate::routine::view::RoutinesSnapshot { machines: vec![mr("Mac"), mr("laptop")] });
+        let (mut ch, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        assert_eq!(names(&recv(&mut ch)), ["Mac"], "right after welcome, without its own entry");
+        let (mut plain, _, _, _) = pair_client_caps(&handle, port, "plain", &[CAP_WORK]);
+        assert!(until_pong(&mut plain).iter().all(|d| !matches!(d, Down::Routines(_))));
+        handle.routines(crate::routine::view::RoutinesSnapshot { machines: vec![mr("Mac")] });
+        assert!(until_pong(&mut plain).iter().all(|d| !matches!(d, Down::Routines(_))), "never for a peer without the cap");
+        handle.stop();
+    }
+
+    #[test]
+    fn a_routine_request_is_answered_without_mirroring() {
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut ch, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        let run = Request::Routine(crate::routine::view::RoutineOp::RunNow { id: "routine-1".into() });
+        send(&mut ch, &Up::Request { id: 1, machine: Some("laptop".into()), request: run.clone() });
+        assert!(matches!(recv(&mut ch), Down::Response { id: 1, ok: true, .. }));
+        assert_eq!(*counter.requests.lock().unwrap(), [(Some("laptop".to_string()), run)]);
+        send(&mut ch, &Up::Request { id: 2, machine: None, request: Request::ListDirs });
+        assert!(matches!(recv(&mut ch), Down::Response { id: 2, ok: false, .. }), "the gate still refuses the rest");
+        handle.stop();
+    }
+
+    #[test]
+    fn answering_or_reading_a_routines_log_needs_the_control_switch() {
+        use crate::routine::view::RoutineOp;
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let (mut plain, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        let answer = Request::Routine(RoutineOp::Answer { id: "q1".into(), answer: "yes".into() });
+        let log = Request::Routine(RoutineOp::Log { id: "routine-1".into(), run: "r1".into() });
+        for (id, request) in [(1, answer.clone()), (2, log)] {
+            send(&mut plain, &Up::Request { id, machine: Some("laptop".into()), request });
+            let Down::Response { id: got, ok: false, error: Some(e), .. } = recv(&mut plain) else { panic!("expected a refusal") };
+            assert_eq!(got, id);
+            assert!(e.starts_with("Answering or reading the log of another machine's routine works on ") && e.ends_with(", on the machine that runs it, or on the phone."), "{e}");
+        }
+        assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_ROUTINES]);
+        send(&mut phone, &Up::Request { id: 3, machine: Some("laptop".into()), request: answer.clone() });
+        let resp = loop {
+            match recv(&mut phone) {
+                r @ Down::Response { .. } => break r,
+                _ => continue,
+            }
+        };
+        assert!(matches!(resp, Down::Response { id: 3, ok: true, .. }), "{resp:?}");
+        assert_eq!(*counter.requests.lock().unwrap(), [(Some("laptop".to_string()), answer)]);
         handle.stop();
     }
 

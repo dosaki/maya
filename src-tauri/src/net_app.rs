@@ -10,7 +10,7 @@ use crate::listener::{self, Interpreted, VoiceContext};
 use crate::net::client::{pair_with, reconnect, reply_with_attachments, ClientHandle, ClientNotify, Executor, RequestLane, NOT_PAIRED, REMOVED};
 use crate::net::promote;
 use crate::net::merge;
-use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
+use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_LEAD, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
 use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
@@ -275,6 +275,7 @@ impl ClientNotify for TauriClientNotify {
         log::line("network", format!("disconnected: {error}"));
         if !self.stop.load(Ordering::SeqCst) {
             crate::work_app::link_lost(&self.app);
+            crate::routines_app::link_lost(&self.app);
         }
         // `reconnect` tries again after every failure but these two, and
         // the key store failing before it starts is final too.
@@ -326,6 +327,14 @@ impl ClientNotify for TauriClientNotify {
     fn work(&self, snap: maya_core::work::WorkSnapshot) {
         if !self.stop.load(Ordering::SeqCst) {
             crate::work_app::from_main(&self.app, snap);
+        }
+    }
+
+    /// Every other machine's routines, from the main. Takes `routines_net`
+    /// briefly and tells the page; their new banners show here, unspoken.
+    fn routines(&self, snap: maya_core::routine::view::RoutinesSnapshot) {
+        if !self.stop.load(Ordering::SeqCst) {
+            crate::routines_app::from_main(&self.app, snap);
         }
     }
 
@@ -492,6 +501,11 @@ impl Executor for TauriExecutor {
     }
     fn live_terms(&self) -> Option<Arc<dyn LiveTerms>> {
         Some(self.terms.clone())
+    }
+
+    /// The copy `emit` last built, so it holds still between board turns.
+    fn routines(&self) -> Option<maya_core::routine::view::MachineRoutines> {
+        Some(crate::routines_app::own_copy(&self.app))
     }
 }
 
@@ -681,6 +695,7 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         Request::Deployment { run_id, repo, environment_ids, approve } => crate::review_deployment_cmd(app, &repo, run_id, &environment_ids, approve).map(|()| None),
         // A mirroring Maya's Review: the Pull Requests tab's, from this main's own list.
         Request::Review { pr } => to_data(crate::start_review_of(&state, Some(pr.forge), &pr.repo, pr.number)?),
+        Request::Routine(op) => crate::routines_app::route(app, machine, op),
         Request::ListCommands => to_data(match machine {
             Some(m) => merge::commands_of(&crate::remote_boards(&state), m).unwrap_or_else(maya_core::commands::builtin_lists),
             None => maya_core::commands::shared(),
@@ -803,12 +818,13 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
         // The client opens a handover itself (`client::handle`); it never reaches an executor.
         CommandKind::Promote { .. } => Err(maya_core::net::client::CANNOT_LEAD.into()),
         CommandKind::AskBrain { question } => crate::brain_ask::answer(app, &question),
+        CommandKind::Routine { op } => crate::routines_app::serve(app, op),
     }
 }
 
 /// What an assistant offers the main to ask of it.
 fn caps_list() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into()]
+    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into(), CAP_ROUTINES.into()]
 }
 
 #[cfg(test)]
@@ -822,6 +838,11 @@ mod tests {
         assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
         assert!(caps_list().contains(&CAP_CUSTOM_AGENTS.to_string()), "it starts its custom agents");
         assert!(caps_list().contains(&CAP_CUSTOM_RESUME.to_string()), "it resumes with its custom agents");
+    }
+
+    #[test]
+    fn an_assistant_offers_routines() {
+        assert!(caps_list().contains(&CAP_ROUTINES.to_string()));
     }
 
     use crate::model::{AwaitKind, Awaiting, Choice, Harness, Question, State};

@@ -6,6 +6,7 @@ use maya_core::answer::Pick;
 use maya_core::model::{AwaitKind, Card, State};
 use maya_core::net::protocol::CommandKind;
 use maya_core::notify::body_for;
+use maya_core::routine::view::RoutineAlert;
 use maya_core::work::action::{ActionItem, Added};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -270,6 +271,28 @@ pub fn reminder_post(fire: &[ActionItem]) -> Post {
     }
 }
 
+/// What a tap on a routine's banner hands the page in place of a session:
+/// open the Routines tab.
+pub const ROUTINES_TAP: &str = "maya:routines";
+
+/// A routine's banner from `machine`: on the Decisions channel, titled with
+/// the machine, no buttons. The phone never speaks it (only the main does).
+/// The id is below zero, so it is never a session's.
+pub fn routine_post(machine: &str, a: &RoutineAlert) -> Post {
+    Post {
+        id: -notification_id(&format!("routine:{machine}/{}", a.id)),
+        kind: Kind::Decision,
+        title: format!("{} ({machine})", a.title),
+        body: a.body.clone(),
+        long_body: maya_core::state::truncate(&a.body, LONG_BODY_CHARS),
+        buttons: vec![],
+        session_id: ROUTINES_TAP.into(),
+        spoken: None,
+        quiet: false,
+        update: false,
+    }
+}
+
 impl Posted {
     /// Whether this session's notification of this kind is still up.
     pub fn has(&self, session_id: &str, kind: Kind) -> bool {
@@ -405,6 +428,19 @@ pub fn default_name(model: &str) -> String {
 mod tests {
     use super::*;
     use maya_core::model::{AwaitKind, Awaiting, Harness};
+
+    #[test]
+    fn a_routine_alert_posts_under_its_machine_and_opens_routines() {
+        let a = maya_core::routine::view::RoutineAlert { id: "a1".into(), at: 1, title: "Backup done".into(), body: "All 3 steps".into(), speak: Some("Backup done".into()) };
+        let p = routine_post("laptop", &a);
+        assert_eq!(p.title, "Backup done (laptop)");
+        assert_eq!(p.body, "All 3 steps");
+        assert_eq!(p.session_id, ROUTINES_TAP);
+        assert_eq!(p.spoken, None);
+        assert!(p.id < 0);
+        assert!(p.buttons.is_empty());
+        assert_ne!(p.id, routine_post("desk", &a).id, "the machine is in the id");
+    }
 
     fn card(id: &str, state: State, since: u64) -> Card {
         Card {

@@ -4,6 +4,7 @@
 //! `ask_user`); and the Routines tab's commands.
 
 use crate::AppState;
+use maya_core::config::NetworkRole;
 use maya_core::custom_agent::CustomAgent;
 use maya_core::log;
 use maya_core::model::Harness;
@@ -12,10 +13,14 @@ use maya_core::notify;
 use maya_core::program::{self, Program};
 use maya_core::routine::inbox::{self, Note, NoteKind};
 use maya_core::routine::run::{self, McpServer, RunSpec};
+use maya_core::net::protocol::{CommandKind, Request};
+use maya_core::net::routing::ROUTE_TIMEOUT;
+use maya_core::routine::view::{merged, LiveRun, MachineRoutines, RoutineAlert, RoutineOp, RoutineRow, RoutinesSnapshot, SeenAlerts, ALERTS_KEPT, ALERT_FRESH_MS};
+use serde_json::Value;
 use maya_core::routine::{self, schedule, Outcome, Question, Routine, RoutinesFile, RunRecord, State, Trigger};
 use maya_core::store::now_ms;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,30 +64,57 @@ pub enum Effect {
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct LiveRun {
-    pub run: String,
-    pub started: u64,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct RoutineRow {
-    pub routine: Routine,
-    pub schedule_text: String,
-    pub next: Option<u64>,
-    pub last: Option<RunRecord>,
-    pub running: Option<LiveRun>,
-    pub failures: u32,
-    pub reaches_maya: bool,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
 pub struct RoutinesView {
     pub routines: Vec<RoutineRow>,
     pub waiting: Vec<Question>,
     /// This Maya runs the routines; false when another Maya on this machine does.
     pub scheduler: bool,
+    /// This machine's name on the network.
+    pub machine: String,
+    /// The other machines' routines: on a main from the assistants, on an
+    /// assistant the main's last snapshot.
+    pub others: Vec<MachineRoutines>,
+    /// This Maya can answer a question and read a log of another machine's
+    /// routine; false on an assistant, which the main refuses without the
+    /// control switch only a phone has.
+    pub answers_others: bool,
+}
+
+/// The routines of the other machines, and this machine's copy for them.
+/// Lock rule: never held with another lock, nor across a send, a banner or speech.
+#[derive(Default)]
+pub(crate) struct RoutinesNet {
+    /// The copy `emit` last built.
+    pub own: Option<MachineRoutines>,
+    /// On a main, from the remote boards; on an assistant, the main's last snapshot.
+    pub others: Vec<MachineRoutines>,
+    pub seen: SeenAlerts,
+    /// The page's view `emit` last built, with no `others`: shown again when
+    /// only the other machines changed, with no file read.
+    view: Option<RoutinesView>,
+    /// The number `next_copy` gave the copy kept in `own`.
+    built: u64,
+}
+
+impl RoutinesNet {
+    /// Keeps `own` (and `view`, when given) built as copy number `n`, unless
+    /// a later copy is kept already: a slow `emit` must not put back an
+    /// older one.
+    fn keep(&mut self, n: u64, own: MachineRoutines, view: Option<RoutinesView>) {
+        if n < self.built {
+            return;
+        }
+        self.built = n;
+        self.own = Some(own);
+        if view.is_some() {
+            self.view = view;
+        }
+    }
+
+    /// Forgets the other machines' routines; whether there were any.
+    fn forget_others(&mut self) -> bool {
+        !std::mem::take(&mut self.others).is_empty()
+    }
 }
 
 /// A run `begin` let start: what its thread needs.
@@ -115,7 +147,18 @@ pub struct RoutineService {
     /// `scheduler.lock`, held while this Maya runs the routines: one Maya
     /// on a machine does. None in the others, which change nothing.
     scheduler: Option<std::fs::File>,
+    /// The banners raised lately, newest last, at most `ALERTS_KEPT`: they
+    /// travel in this machine's copy so every Maya shows them.
+    pub alerts: VecDeque<RoutineAlert>,
+    /// When this Maya started and the alerts made since: an alert's id.
+    born: u64,
+    made: u64,
+    /// The copies built for the others so far (`next_copy`).
+    copies: u64,
 }
+
+/// The title of a routine's third failure's banner.
+const FAILING: &str = "A routine keeps failing";
 
 /// How a routine's agent starts: its custom agent's command, or its kind's
 /// binary. Err with the reason when the custom agent is gone (or is now of
@@ -190,7 +233,7 @@ impl RoutineService {
             Err(_) => (RoutinesFile::default(), Some(format!("Maya couldn't read your routines file; fix or move {} and restart.", dir.join("routines.json").display()))),
         };
         let waiting = routine::load_waiting(&dir);
-        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None }
+        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None, alerts: VecDeque::new(), born: now_ms(), made: 0, copies: 0 }
     }
 
     /// Whether this Maya runs the routines, taking `scheduler.lock` when no
@@ -447,7 +490,20 @@ impl RoutineService {
                 log::line("routines", e);
             }
         }
+        if let Some(body) = &banner {
+            self.alert(FAILING.into(), body.clone(), None, now);
+        }
         banner
+    }
+
+    /// Keeps a banner as an alert for the other machines, dropping the
+    /// oldest past `ALERTS_KEPT`.
+    fn alert(&mut self, title: String, body: String, speak: Option<String>, at: u64) {
+        self.made += 1;
+        self.alerts.push_back(RoutineAlert { id: format!("{}-{}", self.born, self.made), at, title, body, speak });
+        while self.alerts.len() > ALERTS_KEPT {
+            self.alerts.pop_front();
+        }
     }
 
     /// Adds `text` to the run's record, unless it has `NOTES_PER_RUN` already.
@@ -470,6 +526,14 @@ impl RoutineService {
     /// `QUESTIONS_PER_RUN` questions; past that one is only kept on its
     /// record. A question is kept as asked at `now`.
     pub fn note(&mut self, n: Note, now: u64) -> Effect {
+        let effect = self.take_note(n, now);
+        if let Effect::Banner { title, body, speak } = &effect {
+            self.alert(title.clone(), body.clone(), speak.clone(), now);
+        }
+        effect
+    }
+
+    fn take_note(&mut self, n: Note, now: u64) -> Effect {
         let Some(name) = self.routine(&n.routine).map(|r| r.name.clone()) else { return Effect::Nothing };
         let Some(live) = self.running.get_mut(&n.routine).filter(|l| l.run == n.run) else { return Effect::Nothing };
         let banner = live.banners < BANNERS_PER_RUN;
@@ -569,7 +633,26 @@ impl RoutineService {
                 }
             })
             .collect();
-        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some() }
+        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some(), machine: String::new(), others: vec![], answers_others: true }
+    }
+
+    /// The number of the next copy built, taken under the lock that reads
+    /// what it is built from, so a later number means a later copy.
+    pub fn next_copy(&mut self) -> u64 {
+        self.copies += 1;
+        self.copies
+    }
+
+    /// This machine's copy for the others, named `name`: the view's rows,
+    /// waiting and scheduler, and the alerts younger than `ALERT_FRESH_MS`.
+    pub fn machine_routines(&self, now: u64, hook: bool, name: &str) -> MachineRoutines {
+        self.copy_of(&self.view(now, hook), now, name)
+    }
+
+    /// `machine_routines` from a view already built.
+    fn copy_of(&self, view: &RoutinesView, now: u64, name: &str) -> MachineRoutines {
+        let alerts = self.alerts.iter().filter(|a| now.saturating_sub(a.at) <= ALERT_FRESH_MS).cloned().collect();
+        MachineRoutines { machine: name.to_string(), away: false, routines: view.routines.clone(), waiting: view.waiting.clone(), scheduler: view.scheduler, alerts }
     }
 }
 
@@ -661,11 +744,155 @@ fn hook_installed(app: &AppHandle) -> bool {
     crate::mcp_command(&claude_dir).exists()
 }
 
+fn role(app: &AppHandle) -> NetworkRole {
+    app.state::<AppState>().store.lock().unwrap().config.network.role
+}
+
+/// Builds the page's view and this machine's copy, keeps the copy for the
+/// main (`own`), and tells the page with the other machines' routines. Then
+/// the copy goes on its way: up with the next board from an assistant, out
+/// with the snapshot from a main.
 fn emit(app: &AppHandle) -> RoutinesView {
+    let state = app.state::<AppState>();
     let hook = hook_installed(app);
-    let view = app.state::<AppState>().routines.lock().unwrap().view(now_ms(), hook);
+    let name = crate::work_app::this_name(&state);
+    let now = now_ms();
+    let (number, mut view, own) = {
+        let mut s = state.routines.lock().unwrap();
+        let view = s.view(now, hook);
+        let own = s.copy_of(&view, now, &name);
+        (s.next_copy(), view, own)
+    };
+    view.machine = name;
+    view.answers_others = role(app) != NetworkRole::Assistant;
+    // The latest view kept, which is this one unless a later emit got there first.
+    let view = {
+        let mut n = state.routines_net.lock().unwrap();
+        n.keep(number, own, Some(view.clone()));
+        RoutinesView { others: n.others.clone(), ..n.view.clone().unwrap_or(view) }
+    };
     let _ = app.emit("routines", &view);
+    if role(app) == NetworkRole::Assistant {
+        crate::net_app::push_board(app);
+    } else {
+        share(app);
+    }
     view
+}
+
+/// Tells the page again with the other machines' routines as they now are,
+/// from the view `emit` last built; `emit` when there is none yet.
+fn emit_others(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let shown = {
+        let n = state.routines_net.lock().unwrap();
+        n.view.clone().map(|v| RoutinesView { others: n.others.clone(), ..v })
+    };
+    match shown {
+        Some(view) => {
+            let _ = app.emit("routines", &view);
+        }
+        None => {
+            emit(app);
+        }
+    }
+}
+
+/// On a main: every machine's routines to every Maya and phone that takes
+/// them, when a server runs. Each lock is taken alone; the send holds none.
+pub(crate) fn share(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Some(server) = state.network.lock().unwrap().server.clone() else { return };
+    let others = maya_core::net::merge::routines_of(&crate::remote_boards(&state));
+    let own = state.routines_net.lock().unwrap().own.clone();
+    server.routines(merged(own, others));
+}
+
+/// This machine's copy as the main is sent it: the one `emit` last built,
+/// or, before it ran, one built now and kept.
+pub(crate) fn own_copy(app: &AppHandle) -> MachineRoutines {
+    let state = app.state::<AppState>();
+    if let Some(own) = state.routines_net.lock().unwrap().own.clone() {
+        return own;
+    }
+    let hook = hook_installed(app);
+    let name = crate::work_app::this_name(&state);
+    let (number, own) = {
+        let mut s = state.routines.lock().unwrap();
+        (s.next_copy(), s.machine_routines(now_ms(), hook, &name))
+    };
+    let mut n = state.routines_net.lock().unwrap();
+    n.keep(number, own, None);
+    n.own.clone().unwrap_or_default()
+}
+
+/// On a main, after the assistants' boards or routines changed (a link that
+/// went down turns its machine away): the other machines' routines are read
+/// again from memory, and the page and every Maya are told when they
+/// changed. Their new banners are shown either way.
+pub(crate) fn network_changed(app: &AppHandle) {
+    if role(app) == NetworkRole::Assistant {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let others = maya_core::net::merge::routines_of(&crate::remote_boards(&state));
+    let (changed, fresh) = {
+        let mut n = state.routines_net.lock().unwrap();
+        let fresh = n.seen.fresh(&others, now_ms());
+        let changed = n.others != others;
+        if changed {
+            n.others = others;
+        }
+        (changed, fresh)
+    };
+    if changed {
+        emit_others(app);
+        share(app);
+    }
+    alerts(app, fresh);
+}
+
+/// On an assistant, the main's `Down::Routines`: the other machines'
+/// routines, shown with their new banners. A late one from a main this Maya
+/// no longer follows is dropped.
+pub(crate) fn from_main(app: &AppHandle, snap: RoutinesSnapshot) {
+    if role(app) != NetworkRole::Assistant {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let fresh = {
+        let mut n = state.routines_net.lock().unwrap();
+        let fresh = n.seen.fresh(&snap.machines, now_ms());
+        n.others = snap.machines;
+        fresh
+    };
+    emit_others(app);
+    alerts(app, fresh);
+}
+
+/// The link to the main is down, or this Maya's role changed: with no fresh
+/// view of the other machines, only this one's routines show.
+pub(crate) fn link_lost(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let cleared = state.routines_net.lock().unwrap().forget_others();
+    if cleared {
+        emit_others(app);
+    }
+}
+
+/// The other machines' new banners, titled with the machine, under the
+/// reminders' rules: spoken only on the main, and only an alert's own line.
+fn alerts(app: &AppHandle, fresh: Vec<(String, RoutineAlert)>) {
+    if fresh.is_empty() {
+        return;
+    }
+    let a = crate::reminder_rules(app);
+    for (machine, alert) in fresh {
+        notify::banner(&format!("{} ({machine})", alert.title), "", &alert.body, a.banner_sound, notify::BannerClick::Routines);
+        if let (true, Some(line)) = (a.speak, alert.speak) {
+            a.say(line);
+        }
+    }
 }
 
 /// Banners (and, where reminders speak, the spoken lines) for `effects`,
@@ -695,7 +922,7 @@ fn failing(app: &AppHandle, body: Option<String>) {
     let Some(body) = body else { return };
     log::line("routines", &body);
     let a = crate::reminder_rules(app);
-    notify::banner("A routine keeps failing", "", &body, a.banner_sound, notify::BannerClick::Routines);
+    notify::banner(FAILING, "", &body, a.banner_sound, notify::BannerClick::Routines);
 }
 
 /// The program for `r`, and the claude folder; the store lock is held only
@@ -826,6 +1053,8 @@ fn take_over(app: &AppHandle, told: &mut bool) {
 
 /// The routines' thread: every second the runs' notes, every 15 s what is due.
 pub(crate) fn poll(app: &AppHandle) {
+    // This machine's copy, early, for the main.
+    emit(app);
     let mut checked: Option<Instant> = None;
     let mut told = false;
     loop {
@@ -859,7 +1088,11 @@ pub(crate) fn quit(app: &AppHandle) {
 #[tauri::command(async)]
 pub(crate) fn routines_view(app: AppHandle) -> RoutinesView {
     let hook = hook_installed(&app);
-    app.state::<AppState>().routines.lock().unwrap().view(now_ms(), hook)
+    let state = app.state::<AppState>();
+    let view = state.routines.lock().unwrap().view(now_ms(), hook);
+    let machine = crate::work_app::this_name(&state);
+    let others = state.routines_net.lock().unwrap().others.clone();
+    RoutinesView { machine, others, answers_others: role(&app) != NetworkRole::Assistant, ..view }
 }
 
 #[tauri::command(async)]
@@ -879,36 +1112,56 @@ pub(crate) fn routine_delete(app: AppHandle, id: String) -> Result<(), String> {
 
 #[tauri::command(async)]
 pub(crate) fn routine_run_now(app: AppHandle, id: String) -> Result<(), String> {
-    start(&app, &id, Trigger::RunNow, false)
+    run_now(&app, &id)
+}
+
+fn run_now(app: &AppHandle, id: &str) -> Result<(), String> {
+    start(app, id, Trigger::RunNow, false)
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_set_enabled(app: AppHandle, id: String, enabled: bool) -> Result<Routine, String> {
-    let saved = app.state::<AppState>().routines.lock().unwrap().set_enabled(&id, enabled, now_ms())?;
-    emit(&app);
+    set_enabled(&app, &id, enabled)
+}
+
+fn set_enabled(app: &AppHandle, id: &str, enabled: bool) -> Result<Routine, String> {
+    let saved = app.state::<AppState>().routines.lock().unwrap().set_enabled(id, enabled, now_ms())?;
+    emit(app);
     Ok(saved)
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_stop(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<AppState>().routines.lock().unwrap().stop(&id)
+    stop(&app, &id)
+}
+
+fn stop(app: &AppHandle, id: &str) -> Result<(), String> {
+    app.state::<AppState>().routines.lock().unwrap().stop(id)
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_history(app: AppHandle, id: String) -> Vec<RunRecord> {
-    app.state::<AppState>().routines.lock().unwrap().history(&id)
+    history(&app, &id)
+}
+
+fn history(app: &AppHandle, id: &str) -> Vec<RunRecord> {
+    app.state::<AppState>().routines.lock().unwrap().history(id)
 }
 
 /// The last `LOG_TAIL` bytes of a run's log.
 #[tauri::command(async)]
 pub(crate) fn routine_log(app: AppHandle, id: String, run: String) -> Result<String, String> {
+    log_of(&app, &id, &run)
+}
+
+fn log_of(app: &AppHandle, id: &str, run: &str) -> Result<String, String> {
     let state = app.state::<AppState>();
     let path = {
         let s = state.routines.lock().unwrap();
-        if s.routine(&id).is_none() || !routine_id(&id) || !run_id(&run) {
+        if s.routine(id).is_none() || !routine_id(id) || !run_id(run) {
             return Err("That run is gone.".into());
         }
-        routine::log_path(&s.dir, &id, &run)
+        routine::log_path(&s.dir, id, run)
     };
     tail(&path, LOG_TAIL).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { "That run left no log.".into() } else { format!("Could not read the log: {e}") })
 }
@@ -928,6 +1181,10 @@ fn tail(path: &Path, max: u64) -> std::io::Result<String> {
 /// and the answer, and the question leaves Waiting for you.
 #[tauri::command(async)]
 pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Result<(), String> {
+    answer_question(&app, &id, &answer)
+}
+
+fn answer_question(app: &AppHandle, id: &str, answer: &str) -> Result<(), String> {
     let answer = answer.trim().to_string();
     if answer.is_empty() {
         return Err("Type an answer.".into());
@@ -938,17 +1195,75 @@ pub(crate) fn routine_answer(app: AppHandle, id: String, answer: String) -> Resu
         let q = s.waiting.iter().find(|q| q.id == id).ok_or("That question is gone.")?;
         s.routine(&q.routine).cloned().ok_or(GONE)?
     };
-    let (program, claude_dir) = program_here(&app, &r);
-    let begun = state.routines.lock().unwrap().answer(&id, &answer, &r, now_ms(), program)?;
-    launch(&app, begun, &claude_dir);
-    emit(&app);
+    let (program, claude_dir) = program_here(app, &r);
+    let begun = state.routines.lock().unwrap().answer(id, &answer, &r, now_ms(), program)?;
+    launch(app, begun, &claude_dir);
+    emit(app);
     Ok(())
 }
 
 #[tauri::command(async)]
 pub(crate) fn routine_dismiss(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<AppState>().routines.lock().unwrap().dismiss(&id)?;
-    emit(&app);
+    dismiss(&app, &id)
+}
+
+fn dismiss(app: &AppHandle, id: &str) -> Result<(), String> {
+    app.state::<AppState>().routines.lock().unwrap().dismiss(id)?;
+    emit(app);
+    Ok(())
+}
+
+fn json<T: Serialize>(v: T) -> Result<Option<Value>, String> {
+    serde_json::to_value(v).map(Some).map_err(|e| e.to_string())
+}
+
+/// Runs `op` on this machine, through the code the commands use. `History`
+/// gives the runs, `Log` the text, `SetEnabled` the saved routine.
+pub(crate) fn serve(app: &AppHandle, op: RoutineOp) -> Result<Option<Value>, String> {
+    match op {
+        RoutineOp::RunNow { id } => run_now(app, &id).map(|()| None),
+        RoutineOp::SetEnabled { id, enabled } => json(set_enabled(app, &id, enabled)?),
+        RoutineOp::Stop { id } => stop(app, &id).map(|()| None),
+        RoutineOp::Answer { id, answer } => answer_question(app, &id, &answer).map(|()| None),
+        RoutineOp::Dismiss { id } => dismiss(app, &id).map(|()| None),
+        RoutineOp::History { id } => json(history(app, &id)),
+        RoutineOp::Log { id, run } => json(log_of(app, &id, &run)?),
+    }
+}
+
+/// Runs `op` on the machine shown as `machine` (`None`: this one), on a main:
+/// here, or sent to the owner as a command.
+pub(crate) fn route(app: &AppHandle, machine: Option<&str>, op: RoutineOp) -> Result<Option<Value>, String> {
+    let Some(m) = machine else { return serve(app, op) };
+    let state = app.state::<AppState>();
+    if m == crate::work_app::this_name(&state) {
+        return serve(app, op);
+    }
+    route_check(&crate::remote_boards(&state), m)?;
+    crate::net_app::send_command(app, m, CommandKind::Routine { op }, ROUTE_TIMEOUT)
+}
+
+/// A request on a routine of `machine`, from the page: to the main when this
+/// Maya is an assistant, otherwise as `route` says.
+#[tauri::command(async)]
+pub(crate) fn routine_on(app: AppHandle, machine: String, op: RoutineOp) -> Result<Option<Value>, String> {
+    let state = app.state::<AppState>();
+    if role(&app) == NetworkRole::Assistant {
+        let lane = state.lane.clone();
+        return lane.request(Some(machine), Request::Routine(op), ROUTE_TIMEOUT).map_err(|e| if e == maya_core::net::client::NOT_CONNECTED { "Maya is not connected to the main.".to_string() } else { e });
+    }
+    route(&app, Some(&machine), op)
+}
+
+/// Whether a request for the assistant shown as `machine` can go: it is
+/// connected and its Maya knows routines. Pure, so a test can pin it.
+pub(crate) fn route_check(remotes: &[maya_core::net::merge::RemoteBoard], machine: &str) -> Result<(), String> {
+    if !maya_core::net::merge::is_connected(remotes, machine) {
+        return Err(format!("{machine} is away."));
+    }
+    if !maya_core::net::merge::takes_routines(remotes, machine) {
+        return Err(format!("{machine}'s Maya is too old for routines."));
+    }
     Ok(())
 }
 
@@ -1466,5 +1781,113 @@ mod tests {
         s.file.state.clear();
         s.skip(&r.id, false, t0() + 20 * MIN);
         assert_eq!(s.file.state[&r.id], State { since: t0() + 20 * MIN, failures: 0 });
+    }
+
+    #[test]
+    fn a_runs_banners_and_the_failure_banner_become_alerts() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        let start = started(&mut s, &r.id, t0());
+        let tell = |text: &str| NoteKind::TellMaya { text: text.into(), urgent: false };
+        assert!(matches!(s.note(note("q1", &r.id, &start.record.id, ask("Pay?")), t0()), Effect::Banner { .. }));
+        assert_eq!(s.alerts.len(), 1);
+        let a = s.alerts[0].clone();
+        assert_eq!((a.at, a.title.as_str(), a.body.as_str(), a.speak.as_deref()), (t0(), "Gmail check asks", "Pay?", None));
+        s.note(note("n1", &r.id, &start.record.id, NoteKind::Notify { title: "Mail".into(), body: "From Ana".into() }), t0() + 1);
+        assert_eq!(s.alerts[1].speak.as_deref(), Some("Gmail check: Mail."), "the effect's speak line");
+        s.note(note("t1", &r.id, &start.record.id, tell("3 new mails")), t0());
+        assert_eq!(s.alerts.len(), 2, "no banner, no alert");
+        s.finished(&r.id, ended(&start, Outcome::Done, None, t0() + MIN));
+
+        // The third failure in a row: one alert, as `failing` banners it.
+        for _ in 0..3 {
+            let go = started(&mut s, &r.id, t0());
+            s.finished(&r.id, ended(&go, Outcome::Failed, Some("Not signed in"), t0() + 2 * MIN));
+        }
+        assert_eq!(s.alerts.len(), 3);
+        let a = s.alerts[2].clone();
+        assert_eq!((a.at, a.title.as_str(), a.body.as_str(), a.speak), (t0() + 2 * MIN, "A routine keeps failing", "Gmail check has failed 3 times: Not signed in", None));
+
+        // And when it is `begin` that records the third failure.
+        let go = started(&mut s, &r.id, t0());
+        s.finished(&r.id, ended(&go, Outcome::Done, None, t0() + 3 * MIN));
+        for _ in 0..2 {
+            let go = started(&mut s, &r.id, t0());
+            s.finished(&r.id, ended(&go, Outcome::Failed, Some("x"), t0() + 3 * MIN));
+        }
+        assert!(matches!(s.begin(&r, Trigger::RunNow, false, t0() + 4 * MIN, None, Err("No agent.".into())), Ok(Begun::Failed { banner: Some(_), .. })));
+        assert_eq!(s.alerts.len(), 4);
+        assert_eq!((s.alerts[3].at, s.alerts[3].body.as_str()), (t0() + 4 * MIN, "Gmail check has failed 3 times: No agent."));
+        let ids: std::collections::HashSet<_> = s.alerts.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(ids.len(), 4, "each alert its own id");
+    }
+
+    #[test]
+    fn the_alerts_keep_twenty_and_the_copy_drops_old_ones() {
+        let (_t, mut s) = service();
+        let now = maya_core::now_ms();
+        s.save_routine(draft("Gmail check", every_15()), now).unwrap();
+        for i in 0..25 {
+            let at = if i < 24 { now - ALERT_FRESH_MS - 1 } else { now - ALERT_FRESH_MS };
+            s.alert(format!("t{i}"), "b".into(), None, at);
+        }
+        assert_eq!(s.alerts.len(), ALERTS_KEPT);
+        assert_eq!(s.alerts[0].title, "t5", "the oldest go");
+        let copy = s.machine_routines(now, true, "laptop");
+        assert_eq!(copy.machine, "laptop");
+        assert!(!copy.away);
+        assert_eq!(copy.alerts.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["t24"]);
+        let view = s.view(now, true);
+        assert_eq!((copy.routines, copy.waiting, copy.scheduler), (view.routines, view.waiting, view.scheduler));
+    }
+
+    fn copy(machine: &str) -> MachineRoutines {
+        MachineRoutines { machine: machine.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn leaving_the_network_forgets_the_other_machines() {
+        let mut n = RoutinesNet::default();
+        assert!(!n.forget_others(), "nothing to forget");
+        n.others = vec![copy("laptop")];
+        assert!(n.forget_others());
+        assert!(n.others.is_empty());
+    }
+
+    #[test]
+    fn an_older_copy_never_replaces_a_newer_one() {
+        let (_t, mut s) = service();
+        let mut n = RoutinesNet::default();
+        let (first, second) = (s.next_copy(), s.next_copy());
+        assert!(second > first);
+        let view = |m: &str| RoutinesView { machine: m.into(), ..s.view(t0(), true) };
+        n.keep(second, copy("new"), Some(view("new")));
+        n.keep(first, copy("old"), Some(view("old")));
+        assert_eq!((n.own.as_ref().map(|o| o.machine.as_str()), n.view.as_ref().map(|v| v.machine.as_str())), (Some("new"), Some("new")));
+        n.keep(second + 1, copy("newer"), None);
+        assert_eq!((n.own.as_ref().map(|o| o.machine.as_str()), n.view.as_ref().map(|v| v.machine.as_str())), (Some("newer"), Some("new")), "no view: the last one stays");
+    }
+
+    fn board(machine: &str, connected: bool, routines: Option<maya_core::routine::view::MachineRoutines>) -> maya_core::net::merge::RemoteBoard {
+        maya_core::net::merge::RemoteBoard { machine: machine.into(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, routines }
+    }
+
+    #[test]
+    fn a_request_for_an_away_machine_is_refused_at_once() {
+        let remotes = vec![board("laptop", false, Some(Default::default()))];
+        assert_eq!(route_check(&remotes, "laptop"), Err("laptop is away.".into()));
+        assert_eq!(route_check(&[], "laptop"), Err("laptop is away.".into()), "an unknown machine is away too");
+    }
+
+    #[test]
+    fn an_older_assistant_is_refused_without_sending() {
+        let remotes = vec![board("laptop", true, None)];
+        assert_eq!(route_check(&remotes, "laptop"), Err("laptop's Maya is too old for routines.".into()));
+    }
+
+    #[test]
+    fn a_connected_assistant_that_sends_routines_can_be_asked() {
+        let remotes = vec![board("laptop", true, Some(Default::default()))];
+        assert_eq!(route_check(&remotes, "laptop"), Ok(()));
     }
 }

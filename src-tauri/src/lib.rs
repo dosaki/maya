@@ -194,6 +194,9 @@ pub struct AppState {
     /// Routines on this machine. Lock rule: never held with another lock,
     /// nor across spawning, waiting, a banner or speech (see `routines_app`).
     pub(crate) routines: Mutex<routines_app::RoutineService>,
+    /// The other machines' routines and this machine's copy for them. Lock
+    /// rule: never held with another lock, nor across a send, a banner or speech.
+    pub(crate) routines_net: Mutex<routines_app::RoutinesNet>,
     /// The session list the window was last sent. Lock rule: never held with another lock.
     pub sessions_sent: Mutex<last_sent::LastSent>,
     /// This Maya's network key pair, read from the key store at first use.
@@ -308,6 +311,12 @@ fn save_network(path: &std::path::Path, config: &mut Config, f: impl FnOnce(&mut
 impl Notify for TauriNetNotify {
     fn board_changed(&self) {
         refresh_and_emit(&self.app);
+        // A link that went down turns its machine's routines away.
+        routines_app::network_changed(&self.app);
+    }
+
+    fn routines_changed(&self) {
+        routines_app::network_changed(&self.app);
     }
 
     fn board_seeded(&self, cards: &[Card]) {
@@ -351,6 +360,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_CUSTOM_AGENTS.to_string());
         // A custom agent's resume: on this machine, or relayed to one that can.
         caps.push(net::protocol::CAP_CUSTOM_RESUME.to_string());
+        // Routines: any member's request on a machine's routines, through this main.
+        caps.push(net::protocol::CAP_ROUTINES.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -1606,6 +1617,10 @@ fn start_main(app: &AppHandle, show_code: bool) {
             }
             // The new server sends the To do lists to each Maya that asks.
             work_app::refresh(app);
+            // And every machine's routines.
+            routines_app::share(app);
+            // A restarted main's page drops the others it no longer has.
+            routines_app::network_changed(app);
             // Relays the group left that were never told to forget it are
             // asked again, off this thread: each may take seconds.
             let a = app.clone();
@@ -2478,6 +2493,9 @@ fn apply_config_change(app: &AppHandle, before: &Config, config: &Config) {
     // The page's role, and where its To do list comes from.
     if before.network.role != config.network.role {
         work_app::refresh(app);
+        // The other machines' routines came with the old role: a new main
+        // reads them from its assistants, a new assistant from its main.
+        routines_app::link_lost(app);
     }
     for change in net::network_change(before, config) {
         match change {
@@ -2521,7 +2539,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), routines: Mutex::new(routines), sessions_sent: Mutex::new(last_sent::LastSent::default()), identity: Mutex::new(None), relay_ops: Mutex::new(()), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
+        .manage(AppState { store: Mutex::new(store), notifier: Mutex::new(notify::Notifier::default()), reviews: Mutex::new(ReviewState::default()), work_items: Mutex::new(work_items_app::WorkItemsState::default()), started_file: Mutex::new(()), forge_me: Mutex::new(work_items_app::MeCache::default()), coral_me: Mutex::new(None), deployments: Mutex::new(DeploymentState::default()), deployment_repos: Mutex::new(deployments::ApprovalRepos::default()), pr_notifier: Mutex::new(reviews::PrNotifier::default()), voice: Mutex::new(VoiceState::default()), chat: Mutex::new(chat), window: Mutex::new(maya_core::window::Window::default()), brain: Mutex::new(brain), network: Mutex::new(net::NetworkState::default()), work: Mutex::new(work), routines: Mutex::new(routines), routines_net: Mutex::new(routines_app::RoutinesNet::default()), sessions_sent: Mutex::new(last_sent::LastSent::default()), identity: Mutex::new(None), relay_ops: Mutex::new(()), lane: std::sync::Arc::new(net::client::RequestLane::default()), git_generation: std::sync::atomic::AtomicU64::new(0), config_existed })
         .manage(updater::Pending::default())
         // Closing the window quits Maya, so it asks first too; "Quit
         // anyway" then exits the app.
@@ -2673,7 +2691,8 @@ pub fn run() {
             routines_app::routine_history,
             routines_app::routine_log,
             routines_app::routine_answer,
-            routines_app::routine_dismiss
+            routines_app::routine_dismiss,
+            routines_app::routine_on
         ])
         .setup(move |app| {
             let log_path = dir.join("maya").join("maya.log");

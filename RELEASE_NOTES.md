@@ -1,3 +1,15 @@
+# 0.76.0
+
+## New
+
+- The Routines tab lists the routines of every machine in the group, each under its own heading. From any Maya you can run, pause, resume and stop another machine's routines, open their History, and dismiss their questions.
+- Answering a routine's question, or reading its run logs, works on the main Maya, on the machine that runs the routine, and on the phone. The other Mayas show the question and say where to answer it.
+- The phone has a Routines tab: see every machine's routines and the questions waiting for you, run, pause and stop them, and answer. It cannot create, edit or delete a routine.
+- A machine that is away shows its routines greyed out, headed "\<machine\> is away", with its buttons disabled. A Maya that leaves the group stops showing the other machines' routines.
+- A routine's banners and questions reach every Maya and the phone. Only the main Maya speaks them; the others show the banner, and the phone posts a notification.
+- The routine form says which machine runs the routine. Creating and editing stay on that machine.
+- A new page, docs/local-agent-gmail.md, explains how to give a local agent your Gmail.
+
 # 0.75.0
 
 ## New

@@ -21,7 +21,7 @@ use super::relay_link;
 use super::{tcp_of, Stream};
 use super::identity::{decode_key, encode_key, Keypair};
 use super::live::{self, FrameSink, LiveTerms, TermEvent, TermFrame, TermView};
-use super::protocol::{decode_down, encode, Attachment, CommandKind, Down, Request, Up, CAP_PICK_TERMINAL, DEFAULT_PORT, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
+use super::protocol::{decode_down, encode, Attachment, CommandKind, Down, Request, Up, CAP_PICK_TERMINAL, CAP_ROUTINES, DEFAULT_PORT, MAX_FRAME, PRE_AUTH_FRAME, PROTOCOL};
 use super::secure::{self, Channel, ChannelError, Fail, Got};
 use super::routing::MachineInfo;
 use crate::config::{NetworkConfig, NetworkRole};
@@ -127,6 +127,10 @@ pub trait Executor: Send + Sync {
     fn commands(&self) -> Option<Vec<crate::commands::AgentCommands>> {
         None
     }
+    /// This machine's routines, for the main to merge; `None` from a Maya without them.
+    fn routines(&self) -> Option<crate::routine::view::MachineRoutines> {
+        None
+    }
     /// The terminals this Maya streams to the main; `None` from a Maya with none.
     fn live_terms(&self) -> Option<Arc<dyn LiveTerms>> {
         None
@@ -207,6 +211,9 @@ pub trait ClientNotify: Send + Sync {
     /// The main's My Work (`Down::Work`), sent to a Maya whose `hello`
     /// carried `CAP_WORK`. Runs on the client thread: do not wait here.
     fn work(&self, _snap: crate::work::WorkSnapshot) {}
+    /// The main's routines of every machine (`Down::Routines`), sent to a
+    /// Maya that said `CAP_ROUTINES`. Runs on the client thread: do not wait here.
+    fn routines(&self, _snap: crate::routine::view::RoutinesSnapshot) {}
 }
 
 /// Requests to the main from this Maya's page, matched to their answers by
@@ -774,7 +781,7 @@ fn over(mut ws: Ws, via_relay: bool, proven: Option<TransportState>, config: &Ne
         notify.connected(&main);
         notify.mirror_offer(mirror);
         notify.main_caps(&caps);
-        pump(&mut ch, exec, notify, stop, config, &identity.public_b64(), &proved, caps.iter().any(|c| c == CAP_PICK_TERMINAL), sent)
+        pump(&mut ch, exec, notify, stop, config, &identity.public_b64(), &proved, caps.iter().any(|c| c == CAP_PICK_TERMINAL), caps.iter().any(|c| c == CAP_ROUTINES), sent)
     });
     finish(&mut ch.ws);
     out
@@ -812,7 +819,7 @@ fn handshake(ch: &mut Chan, config: &NetworkConfig, exec: &Arc<dyn Executor>, no
 /// Runs a welcomed connection until it drops or `stop` is set. `main` is
 /// the key the main proved in the handshake.
 #[allow(clippy::too_many_arguments)]
-fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, stop: &AtomicBool, config: &NetworkConfig, key: &str, main: &str, reads_terminals: bool, mut last_terminals: Option<TerminalChoices>) -> Result<(), String> {
+fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, stop: &AtomicBool, config: &NetworkConfig, key: &str, main: &str, reads_terminals: bool, reads_routines: bool, mut last_terminals: Option<TerminalChoices>) -> Result<(), String> {
     let (tx, rx) = channel::<Up>();
     let lane = notify.lane();
     let _attached = Attached(lane.as_ref().map(|l| (l.clone(), l.attach(tx.clone()))));
@@ -829,6 +836,8 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
     let mut streams = Streams { terms: exec.live_terms(), subs: HashMap::new() };
     // The commands this connection's main was last sent; none yet, so the first board turn sends them.
     let mut last_commands: Option<Vec<crate::commands::AgentCommands>> = None;
+    // The routines this connection's main was last sent; none yet, so the first board turn sends them.
+    let mut last_routines: Option<crate::routine::view::MachineRoutines> = None;
     let mut tick = TICK;
     loop {
         if stopped(stop) {
@@ -870,6 +879,12 @@ fn pump(ch: &mut Chan, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>,
             if let Some(now) = exec.commands().filter(|c| last_commands.as_ref() != Some(c)) {
                 send_up(ch, &Up::Commands { agents: now.clone() })?;
                 last_commands = Some(now);
+            }
+            if reads_routines {
+                if let Some(now) = exec.routines().filter(|r| last_routines.as_ref() != Some(r)) {
+                    send_up(ch, &Up::Routines(now.clone()))?;
+                    last_routines = Some(now);
+                }
             }
         }
         if last_ping.elapsed() >= PING_EVERY {
@@ -987,6 +1002,7 @@ fn handle(down: Down, exec: &Arc<dyn Executor>, notify: &Arc<dyn ClientNotify>, 
         Down::Chat { turn } => notify.chat_turn(turn),
         Down::Brain { status } => notify.brain_status(status),
         Down::Work(snap) => notify.work(snap),
+        Down::Routines(snap) => notify.routines(snap),
     }
     Ok(())
 }
@@ -1620,9 +1636,13 @@ mod tests {
     }
 
     fn serving_exec(exec: Arc<dyn Executor>, reads_terminals: bool, sent: Option<TerminalChoices>, stop: Arc<AtomicBool>) -> (Chan, std::thread::JoinHandle<Result<(), String>>) {
+        serving_caps(exec, reads_terminals, false, sent, stop)
+    }
+
+    fn serving_caps(exec: Arc<dyn Executor>, reads_terminals: bool, reads_routines: bool, sent: Option<TerminalChoices>, stop: Arc<AtomicBool>) -> (Chan, std::thread::JoinHandle<Result<(), String>>) {
         let (mut assistant, main) = loopback();
         let notify: Arc<dyn ClientNotify> = Arc::new(Silent);
-        let run = std::thread::spawn(move || pump(&mut assistant, &exec, &notify, &stop, &NetworkConfig::default(), "me", "", reads_terminals, sent));
+        let run = std::thread::spawn(move || pump(&mut assistant, &exec, &notify, &stop, &NetworkConfig::default(), "me", "", reads_terminals, reads_routines, sent));
         (main, run)
     }
 
@@ -1657,6 +1677,7 @@ mod tests {
         now: Mutex<Option<TerminalChoices>>,
         board: AtomicBool,
         commands: Mutex<Option<Vec<crate::commands::AgentCommands>>>,
+        routines: Mutex<Option<crate::routine::view::MachineRoutines>>,
     }
 
     impl Executor for Choosing {
@@ -1674,6 +1695,9 @@ mod tests {
         }
         fn commands(&self) -> Option<Vec<crate::commands::AgentCommands>> {
             self.commands.lock().unwrap().clone()
+        }
+        fn routines(&self) -> Option<crate::routine::view::MachineRoutines> {
+            self.routines.lock().unwrap().clone()
         }
     }
 
@@ -1760,6 +1784,73 @@ mod tests {
         assert_eq!(first_commands(&mut main), command_list("review"));
         stop.store(true, Ordering::SeqCst);
         assert_eq!(run.join().unwrap(), Ok(()));
+    }
+
+    /// Reads the main's end for `window`, returning the routines frames seen.
+    fn routines_within(main: &mut Chan, window: Duration) -> Vec<crate::routine::view::MachineRoutines> {
+        let end = Instant::now() + window;
+        let mut seen = vec![];
+        while Instant::now() < end {
+            if let Ok(Got::Text(t)) = main.read() {
+                if let Ok(Up::Routines(r)) = crate::net::protocol::decode_up(&t) {
+                    seen.push(r);
+                }
+            }
+        }
+        seen
+    }
+
+    fn machine_routines(machine: &str) -> crate::routine::view::MachineRoutines {
+        crate::routine::view::MachineRoutines { machine: machine.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn routines_go_up_to_a_main_that_reads_them_and_only_when_changed() {
+        let exec = Arc::new(Choosing { routines: Mutex::new(Some(machine_routines("laptop"))), ..Default::default() });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut main, run) = serving_caps(exec.clone(), false, true, None, stop.clone());
+        let first = routines_within(&mut main, QUIET);
+        assert_eq!(first, [machine_routines("laptop")]);
+        for _ in 0..2 {
+            exec.board.store(true, Ordering::SeqCst);
+            assert!(routines_within(&mut main, QUIET).is_empty(), "the same value is not sent again");
+        }
+        *exec.routines.lock().unwrap() = Some(machine_routines("laptop2"));
+        exec.board.store(true, Ordering::SeqCst);
+        assert_eq!(routines_within(&mut main, QUIET), [machine_routines("laptop2")]);
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(run.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn a_main_without_the_cap_is_sent_no_routines() {
+        let exec = Arc::new(Choosing { routines: Mutex::new(Some(machine_routines("laptop"))), ..Default::default() });
+        let stop = Arc::new(AtomicBool::new(false));
+        let (mut main, run) = serving_caps(exec, false, false, None, stop.clone());
+        assert!(routines_within(&mut main, QUIET).is_empty());
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(run.join().unwrap(), Ok(()));
+    }
+
+    #[test]
+    fn down_routines_reaches_the_app() {
+        #[derive(Default)]
+        struct Worker(Mutex<Vec<crate::routine::view::RoutinesSnapshot>>);
+        impl ClientNotify for Worker {
+            fn paired(&self, _: &str) {}
+            fn connected(&self, _: &str) {}
+            fn disconnected(&self, _: &str) {}
+            fn removed(&self) {}
+            fn routines(&self, snap: crate::routine::view::RoutinesSnapshot) {
+                self.0.lock().unwrap().push(snap);
+            }
+        }
+        let worker = Arc::new(Worker::default());
+        let (exec, notify): (Arc<dyn Executor>, Arc<dyn ClientNotify>) = (Arc::new(Hosting(None)), worker.clone());
+        let (tx, _rx) = channel();
+        let snap = crate::routine::view::RoutinesSnapshot { machines: vec![machine_routines("a")] };
+        handle_for_test(Down::Routines(snap.clone()), &exec, &notify, &tx, &NetworkConfig::default(), "me").unwrap();
+        assert_eq!(*worker.0.lock().unwrap(), [snap]);
     }
 
     #[test]
