@@ -3,7 +3,7 @@
 ## New
 
 - A Native session's terminal look now has a "Latest reply" panel above the live terminal. It shows the session's latest reply as formatted Markdown, with its images. Fold it away when you want more room for the terminal; Maya remembers that you folded it.
-- Images that agents write in their replies (`![chart](path)`) now show in the session viewer (both looks), in Maya's chat and on the phone. PNG, JPEG, GIF and WebP files up to 10 MB work. A picture file on the session's machine shows at once, and the phone or another Maya gets it from the machine that has it. Click an image to open it full size.
+- Images that agents and Maya write in their replies (`![chart](path)`) now show in the session viewer (both looks), in Maya's chat and on the phone. PNG, JPEG, GIF and WebP files up to 10 MB work. A picture file on the session's machine shows at once, and the phone or another Maya gets it from the machine that has it. Click an image to open it full size.
 - Images from the web show as a "Load image from \<host\>" button, and load only when you click it.
 - Your own messages and the release notes do not show images. A Maya that is too old to send images shows the image's name instead.
 - For safety, another machine or the phone only gets an image that the session's replies named, and only when the file is a real picture.

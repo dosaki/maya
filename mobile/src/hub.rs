@@ -393,8 +393,6 @@ impl Hub {
         serde_json::json!({"dot": "idle", "pending": null, "job": null, "ready": false, "dormant": dormant})
     }
 
-    /// An image the main's Chat names: asked only of a main that announced
-    /// `CAP_IMAGES`, since an older one would not know the request.
     /// An image a session names: asked of the main only when it announced
     /// `CAP_IMAGES`, since an older one never answers a request it cannot decode.
     pub fn session_image(&self, session_id: &str, path: String) -> Result<maya_core::image::ImageData, String> {
@@ -405,6 +403,8 @@ impl Hub {
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
+    /// An image the main's Chat names: asked only of a main that announced
+    /// `CAP_IMAGES`, since an older one would not know the request.
     pub fn chat_image(&self, path: String) -> Result<maya_core::image::ImageData, String> {
         if !self.main_images.load(Ordering::SeqCst) {
             return Err(maya_core::net::routing::NO_IMAGES.into());

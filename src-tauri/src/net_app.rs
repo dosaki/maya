@@ -265,7 +265,6 @@ impl ClientNotify for TauriClientNotify {
         self.set(|l| l.via_relay = yes);
     }
     fn connected(&self, main_name: &str) {
-        MAIN_IMAGES.store(false, Ordering::SeqCst);
         let name = main_name.to_string();
         // `via_relay` was told just before this and stays.
         self.set(|l| *l = AssistantLink { connected: true, main_name: Some(name), error: None, retrying: false, mirror: None, voice: false, chat: false, wake_word: None, via_relay: l.via_relay });
@@ -274,7 +273,6 @@ impl ClientNotify for TauriClientNotify {
     }
     fn disconnected(&self, error: &str) {
         log::line("network", format!("disconnected: {error}"));
-        MAIN_IMAGES.store(false, Ordering::SeqCst);
         if !self.stop.load(Ordering::SeqCst) {
             crate::work_app::link_lost(&self.app);
             crate::routines_app::link_lost(&self.app);
@@ -321,7 +319,6 @@ impl ClientNotify for TauriClientNotify {
     /// Changes to the action items go up only to a main that keeps them.
     fn main_caps(&self, caps: &[String]) {
         if !self.stop.load(Ordering::SeqCst) {
-            MAIN_IMAGES.store(caps.iter().any(|c| c == CAP_IMAGES), Ordering::SeqCst);
             crate::work_app::main_caps(&self.app, caps.iter().any(|c| c == CAP_WORK));
         }
     }
@@ -686,11 +683,6 @@ fn serve_voice(app: &AppHandle, request: Request) -> Result<Option<Value>, Strin
     }
 }
 
-/// Whether the followed main announced `CAP_IMAGES`.
-pub(crate) fn main_announced_images() -> bool {
-    MAIN_IMAGES.load(Ordering::SeqCst)
-}
-
 /// Answers a mirroring Maya's request as this Maya's own page would:
 /// a session's command goes to whichever machine lists it, a machine's
 /// command to the machine named (`None` is this Mac), and the listings
@@ -857,19 +849,6 @@ fn caps_list() -> Vec<String> {
     vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into(), CAP_ROUTINES.into(), CAP_IMAGES.into()]
 }
 
-/// The main this assistant follows announced `CAP_IMAGES` in its `welcome`.
-/// Cleared when a link begins or ends; an older main never answers an `Image`.
-static MAIN_IMAGES: AtomicBool = AtomicBool::new(false);
-
-/// Refuses an image for a session routed through the main when this
-/// Maya is an assistant whose main cannot serve one.
-pub fn check_main_images(assistant: bool, announced: bool) -> Result<(), String> {
-    if assistant && !announced {
-        return Err(maya_core::net::routing::NO_IMAGES.into());
-    }
-    Ok(())
-}
-
 /// An image another Maya asks of this machine's Chat: only one a reply of
 /// Maya's names, so a peer cannot read a file the chat never showed.
 fn chat_image_for_peer(turns: &[maya_core::brain::chat::ChatTurn], link: &str) -> Result<maya_core::image::ImageData, String> {
@@ -890,13 +869,6 @@ mod tests {
         assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
         assert!(caps_list().contains(&CAP_CUSTOM_AGENTS.to_string()), "it starts its custom agents");
         assert!(caps_list().contains(&CAP_CUSTOM_RESUME.to_string()), "it resumes with its custom agents");
-    }
-
-    #[test]
-    fn an_assistant_asks_a_main_for_images_only_when_it_announced_them() {
-        assert_eq!(check_main_images(true, false), Err(maya_core::net::routing::NO_IMAGES.to_string()));
-        assert_eq!(check_main_images(true, true), Ok(()));
-        assert_eq!(check_main_images(false, false), Ok(()), "a main asks the machine itself");
     }
 
     #[test]
