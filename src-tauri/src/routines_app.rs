@@ -15,7 +15,7 @@ use maya_core::routine::inbox::{self, Note, NoteKind};
 use maya_core::routine::run::{self, McpServer, RunSpec};
 use maya_core::net::protocol::{CommandKind, Request};
 use maya_core::net::routing::ROUTE_TIMEOUT;
-use maya_core::routine::view::{merged, LiveRun, MachineRoutines, RoutineAlert, RoutineOp, RoutineRow, RoutinesSnapshot, SeenAlerts, ALERTS_KEPT, ALERT_FRESH_MS};
+use maya_core::routine::view::{merged, LiveRun, MachineRoutines, MayaNote, RoutineAlert, RoutineOp, RoutineRow, RoutinesSnapshot, SeenAlerts, Told, ALERTS_KEPT, ALERT_FRESH_MS, TOLD_KEPT};
 use serde_json::Value;
 use maya_core::routine::{self, schedule, Outcome, Question, Routine, RoutinesFile, RunRecord, State, Trigger};
 use maya_core::store::now_ms;
@@ -78,6 +78,8 @@ pub struct RoutinesView {
     /// routine; false on an assistant, which the main refuses without the
     /// control switch only a phone has.
     pub answers_others: bool,
+    /// This Maya runs Maya's brain, so a routine can be "Maya (herself)" here.
+    pub herself: bool,
 }
 
 /// The routines of the other machines, and this machine's copy for them.
@@ -150,6 +152,9 @@ pub struct RoutineService {
     /// The banners raised lately, newest last, at most `ALERTS_KEPT`: they
     /// travel in this machine's copy so every Maya shows them.
     pub alerts: VecDeque<RoutineAlert>,
+    /// The notes for Maya's brain made lately, newest last, at most
+    /// `TOLD_KEPT`: they travel in this machine's copy like `alerts`.
+    pub told: VecDeque<MayaNote>,
     /// When this Maya started and the alerts made since: an alert's id.
     born: u64,
     made: u64,
@@ -233,7 +238,7 @@ impl RoutineService {
             Err(_) => (RoutinesFile::default(), Some(format!("Maya couldn't read your routines file; fix or move {} and restart.", dir.join("routines.json").display()))),
         };
         let waiting = routine::load_waiting(&dir);
-        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None, alerts: VecDeque::new(), born: now_ms(), made: 0, copies: 0 }
+        RoutineService { dir, file, waiting, running: HashMap::new(), quitting: false, unreadable, scheduler: None, alerts: VecDeque::new(), told: VecDeque::new(), born: now_ms(), made: 0, copies: 0 }
     }
 
     /// Whether this Maya runs the routines, taking `scheduler.lock` when no
@@ -307,6 +312,7 @@ impl RoutineService {
     /// Adds a routine (an empty id) or changes one. A new one, one turned
     /// on, and one with a new schedule count slots from `now` only.
     pub fn save_routine(&mut self, mut r: Routine, now: u64) -> Result<Routine, String> {
+        routine::normalize_herself(&mut r);
         routine::validate(&r)?;
         let mut file = self.file.clone();
         if r.id.is_empty() {
@@ -492,6 +498,7 @@ impl RoutineService {
         }
         if let Some(body) = &banner {
             self.alert(FAILING.into(), body.clone(), None, now);
+            self.tell(&name, Told::Failing { reason: record.error.clone().unwrap_or_else(|| "no reason was given".into()) }, now);
         }
         banner
     }
@@ -504,6 +511,27 @@ impl RoutineService {
         while self.alerts.len() > ALERTS_KEPT {
             self.alerts.pop_front();
         }
+    }
+
+    /// Keeps a note for Maya's brain, dropping the oldest past `TOLD_KEPT`.
+    fn tell(&mut self, routine: &str, what: Told, at: u64) {
+        self.made += 1;
+        self.told.push_back(MayaNote { id: format!("{}-{}", self.born, self.made), at, routine: routine.to_string(), what });
+        while self.told.len() > TOLD_KEPT {
+            self.told.pop_front();
+        }
+    }
+
+    /// Records a finished run of a "Maya (herself)" routine at once: `Ok`
+    /// is `Done` ("Sent to Maya."), an `Err` that outcome with its reason.
+    /// Some(banner body) on the third failure in a row, as `finished`.
+    pub fn handed(&mut self, r: &Routine, trigger: Trigger, late: bool, now: u64, outcome: Result<(), (Outcome, String)>) -> Option<String> {
+        let base = RunRecord { ended: Some(now), ..Self::record(&r.id, Outcome::Done, trigger, late, now) };
+        let record = match outcome {
+            Ok(()) => RunRecord { summary: Some("Sent to Maya.".into()), ..base },
+            Err((outcome, why)) => RunRecord { outcome, error: Some(why), ..base },
+        };
+        self.end_run(&r.id, record)
     }
 
     /// Adds `text` to the run's record, unless it has `NOTES_PER_RUN` already.
@@ -551,8 +579,9 @@ impl RoutineService {
                 Effect::Nothing
             }
             NoteKind::TellMaya { text, urgent } => {
-                let effect = if urgent && banner { raise(name, text.clone(), None) } else { Effect::Nothing };
-                self.add_note(&n.routine, &n.run, text);
+                let effect = if urgent && banner { raise(name.clone(), text.clone(), None) } else { Effect::Nothing };
+                self.add_note(&n.routine, &n.run, text.clone());
+                self.tell(&name, Told::Says { text }, now);
                 effect
             }
             NoteKind::AskUser { question, .. } if live.questions >= QUESTIONS_PER_RUN => {
@@ -563,6 +592,7 @@ impl RoutineService {
             NoteKind::AskUser { question, options } => {
                 live.questions += 1;
                 let effect = if banner { raise(format!("{name} asks"), question.clone(), None) } else { Effect::Nothing };
+                self.tell(&name, Told::Asks { question: n.id.clone(), text: question.clone(), options: options.clone() }, now);
                 self.waiting.push(Question { id: n.id, routine: n.routine, run: n.run, question, options, at: now });
                 self.save_waiting();
                 effect
@@ -629,11 +659,11 @@ impl RoutineService {
                     last,
                     running: self.running.get(&r.id).map(|l| LiveRun { run: l.run.clone(), started: l.started }),
                     failures: self.file.state.get(&r.id).map_or(0, |s| s.failures),
-                    reaches_maya: hook && run::reaches_maya_by_itself(r.agent),
+                    reaches_maya: r.herself || (hook && run::reaches_maya_by_itself(r.agent)),
                 }
             })
             .collect();
-        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some(), machine: String::new(), others: vec![], answers_others: true }
+        RoutinesView { routines, waiting: self.waiting.clone(), scheduler: self.scheduler.is_some(), machine: String::new(), others: vec![], answers_others: true, herself: false }
     }
 
     /// The number of the next copy built, taken under the lock that reads
@@ -644,7 +674,7 @@ impl RoutineService {
     }
 
     /// This machine's copy for the others, named `name`: the view's rows,
-    /// waiting and scheduler, and the alerts younger than `ALERT_FRESH_MS`.
+    /// waiting and scheduler, and the alerts and notes younger than `ALERT_FRESH_MS`.
     pub fn machine_routines(&self, now: u64, hook: bool, name: &str) -> MachineRoutines {
         self.copy_of(&self.view(now, hook), now, name)
     }
@@ -652,7 +682,8 @@ impl RoutineService {
     /// `machine_routines` from a view already built.
     fn copy_of(&self, view: &RoutinesView, now: u64, name: &str) -> MachineRoutines {
         let alerts = self.alerts.iter().filter(|a| now.saturating_sub(a.at) <= ALERT_FRESH_MS).cloned().collect();
-        MachineRoutines { machine: name.to_string(), away: false, routines: view.routines.clone(), waiting: view.waiting.clone(), scheduler: view.scheduler, alerts, ..Default::default() }
+        let told = self.told.iter().filter(|n| now.saturating_sub(n.at) <= ALERT_FRESH_MS).cloned().collect();
+        MachineRoutines { machine: name.to_string(), away: false, routines: view.routines.clone(), waiting: view.waiting.clone(), scheduler: view.scheduler, alerts, told, creates: true, ..Default::default() }
     }
 }
 
@@ -765,6 +796,7 @@ fn emit(app: &AppHandle) -> RoutinesView {
     };
     view.machine = name;
     view.answers_others = role(app) != NetworkRole::Assistant;
+    view.herself = crate::brain_route::runs_brain(&state.store.lock().unwrap().config);
     // The latest view kept, which is this one unless a later emit got there first.
     let view = {
         let mut n = state.routines_net.lock().unwrap();
@@ -941,6 +973,9 @@ fn program_here(app: &AppHandle, r: &Routine) -> (Result<Program, String>, PathB
 fn start(app: &AppHandle, id: &str, trigger: Trigger, late: bool) -> Result<(), String> {
     let state = app.state::<AppState>();
     let r = state.routines.lock().unwrap().routine(id).cloned().ok_or(GONE)?;
+    if r.herself {
+        return hand_to_maya(app, &r, trigger, late);
+    }
     let (program, claude_dir) = program_here(app, &r);
     let begun = {
         let mut s = state.routines.lock().unwrap();
@@ -955,6 +990,27 @@ fn start(app: &AppHandle, id: &str, trigger: Trigger, late: bool) -> Result<(), 
         launch(app, begun, &claude_dir);
     }
     emit(app);
+    Ok(())
+}
+
+/// Runs a "Maya (herself)" routine: its instructions go to the brain as a
+/// request, and the run is recorded at once. No lock is held while the
+/// brain is called.
+fn hand_to_maya(app: &AppHandle, r: &Routine, trigger: Trigger, late: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    state.routines.lock().unwrap().here()?;
+    let runs = crate::brain_route::runs_brain(&state.store.lock().unwrap().config);
+    let outcome = if !runs {
+        Err((Outcome::Skipped, "Maya (herself) runs where Maya's brain runs, and it doesn't run here.".to_string()))
+    } else if !crate::brain_app::ready(app) {
+        Err((Outcome::Failed, "Maya's brain isn't running right now.".to_string()))
+    } else {
+        crate::brain_app::scheduled(app, &r.name, &r.instructions);
+        Ok(())
+    };
+    let banner = state.routines.lock().unwrap().handed(r, trigger, late, now_ms(), outcome);
+    emit(app);
+    failing(app, banner);
     Ok(())
 }
 
@@ -1092,7 +1148,8 @@ pub(crate) fn routines_view(app: AppHandle) -> RoutinesView {
     let view = state.routines.lock().unwrap().view(now_ms(), hook);
     let machine = crate::work_app::this_name(&state);
     let others = state.routines_net.lock().unwrap().others.clone();
-    RoutinesView { machine, others, answers_others: role(&app) != NetworkRole::Assistant, ..view }
+    let herself = crate::brain_route::runs_brain(&state.store.lock().unwrap().config);
+    RoutinesView { machine, others, answers_others: role(&app) != NetworkRole::Assistant, herself, ..view }
 }
 
 #[tauri::command(async)]
@@ -1217,6 +1274,27 @@ fn json<T: Serialize>(v: T) -> Result<Option<Value>, String> {
     serde_json::to_value(v).map(Some).map_err(|e| e.to_string())
 }
 
+/// Saves a routine Maya made for this machine, which owns it.
+fn create(app: &AppHandle, routine: Routine) -> Result<Routine, String> {
+    if !routine.id.is_empty() {
+        return Err("A new routine has no id.".into());
+    }
+    let state = app.state::<AppState>();
+    let (runs, has_custom) = {
+        let store = state.store.lock().unwrap();
+        (crate::brain_route::runs_brain(&store.config), routine.custom.as_deref().is_none_or(|id| store.config.custom_agent(id).is_some()))
+    };
+    if routine.herself && !runs {
+        return Err("Routines for Maya herself are made on the main.".into());
+    }
+    if !has_custom {
+        return Err("That agent isn't on this machine.".into());
+    }
+    let saved = state.routines.lock().unwrap().save_routine(routine, now_ms())?;
+    emit(app);
+    Ok(saved)
+}
+
 /// Runs `op` on this machine, through the code the commands use. `History`
 /// gives the runs, `Log` the text, `SetEnabled` the saved routine.
 pub(crate) fn serve(app: &AppHandle, op: RoutineOp) -> Result<Option<Value>, String> {
@@ -1228,7 +1306,7 @@ pub(crate) fn serve(app: &AppHandle, op: RoutineOp) -> Result<Option<Value>, Str
         RoutineOp::Dismiss { id } => dismiss(app, &id).map(|()| None),
         RoutineOp::History { id } => json(history(app, &id)),
         RoutineOp::Log { id, run } => json(log_of(app, &id, &run)?),
-        RoutineOp::Create { .. } => Err("This machine does not take a new routine from Maya yet.".into()),
+        RoutineOp::Create { routine } => json(create(app, routine)?),
     }
 }
 
@@ -1840,6 +1918,82 @@ mod tests {
         assert_eq!(copy.alerts.iter().map(|a| a.title.as_str()).collect::<Vec<_>>(), ["t24"]);
         let view = s.view(now, true);
         assert_eq!((copy.routines, copy.waiting, copy.scheduler), (view.routines, view.waiting, view.scheduler));
+    }
+
+    fn herself(name: &str) -> Routine {
+        Routine { herself: true, agent: Harness::ClaudeCode, model: Some("opus".into()), folder: Some("~/dev".into()), ..draft(name, every_15()) }
+    }
+
+    #[test]
+    fn told_notes_come_from_tell_ask_and_the_third_failure() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(draft("Gmail check", every_15()), t0()).unwrap();
+        let start = started(&mut s, &r.id, t0());
+        let tell = NoteKind::TellMaya { text: "3 new mails".into(), urgent: false };
+        assert!(matches!(s.note(note("t1", &r.id, &start.record.id, tell), t0()), Effect::Nothing));
+        assert_eq!(s.told.len(), 1);
+        assert_eq!((s.told[0].routine.as_str(), s.told[0].at, s.told[0].what.clone()), ("Gmail check", t0(), Told::Says { text: "3 new mails".into() }));
+        s.note(note("q1", &r.id, &start.record.id, ask("Pay?")), t0());
+        assert_eq!(s.told[1].what, Told::Asks { question: "q1".into(), text: "Pay?".into(), options: vec!["Yes".into(), "No".into()] });
+        for i in 2..=QUESTIONS_PER_RUN + 1 {
+            s.note(note(&format!("q{i}"), &r.id, &start.record.id, ask("More?")), t0());
+        }
+        let asks = s.told.iter().filter(|n| matches!(n.what, Told::Asks { .. })).count();
+        assert_eq!(asks as u32, QUESTIONS_PER_RUN, "the question past the cap gives no note");
+        s.finished(&r.id, ended(&start, Outcome::Done, None, t0() + MIN));
+        for _ in 0..3 {
+            let go = started(&mut s, &r.id, t0());
+            s.finished(&r.id, ended(&go, Outcome::Failed, Some("Not signed in"), t0() + 2 * MIN));
+        }
+        let last = s.told.back().unwrap();
+        assert_eq!((last.at, last.what.clone()), (t0() + 2 * MIN, Told::Failing { reason: "Not signed in".into() }));
+        let ids: std::collections::HashSet<_> = s.told.iter().map(|n| n.id.clone()).collect();
+        assert_eq!(ids.len(), s.told.len(), "each note its own id");
+
+        let copy = s.machine_routines(t0() + 2 * MIN, true, "laptop");
+        assert!(copy.creates);
+        assert_eq!(copy.told.len(), s.told.len());
+        let later = s.machine_routines(t0() + 2 * MIN + ALERT_FRESH_MS + 1, true, "laptop");
+        assert!(later.told.is_empty(), "old notes are dropped from the copy");
+        assert!(later.creates);
+        for i in 0..TOLD_KEPT + 5 {
+            s.tell("Gmail check", Told::Says { text: format!("n{i}") }, t0());
+        }
+        assert_eq!(s.told.len(), TOLD_KEPT);
+    }
+
+    #[test]
+    fn a_herself_routine_saves_without_an_agent() {
+        let (_t, mut s) = service();
+        let saved = s.save_routine(herself("Review start"), t0()).unwrap();
+        assert!(saved.herself);
+        assert_eq!((saved.agent, saved.custom, saved.model, saved.folder), (Harness::Other, None, None, None));
+        let view = s.view(t0(), true);
+        assert!(view.routines[0].reaches_maya);
+        assert!(s.view(t0(), false).routines[0].reaches_maya, "with or without maya-hook");
+    }
+
+    #[test]
+    fn a_herself_run_is_recorded_at_once() {
+        let (_t, mut s) = service();
+        let r = s.save_routine(herself("Review start"), t0()).unwrap();
+        assert_eq!(s.handed(&r, Trigger::Schedule, false, t0(), Ok(())), None);
+        let runs = s.history(&r.id);
+        assert_eq!(runs.len(), 1);
+        assert_eq!((runs[0].outcome, runs[0].summary.as_deref(), runs[0].ended), (Outcome::Done, Some("Sent to Maya."), Some(t0())));
+        assert_eq!(s.file.state[&r.id].failures, 0);
+        for i in 0..3 {
+            let why = "Maya (herself) runs where Maya's brain runs, and it doesn't run here.";
+            assert_eq!(s.handed(&r, Trigger::Schedule, false, t0() + MIN + i, Err((Outcome::Skipped, why.into()))), None);
+        }
+        assert_eq!(s.file.state[&r.id].failures, 0, "a skip counts no failure");
+        assert_eq!(s.history(&r.id)[0].error.as_deref().map(|e| e.starts_with("Maya (herself)")), Some(true));
+        assert!(s.alerts.is_empty() && s.told.is_empty());
+        let down = "Maya's brain isn't running right now.";
+        assert_eq!(s.handed(&r, Trigger::RunNow, false, t0() + 2 * MIN, Err((Outcome::Failed, down.into()))), None);
+        assert_eq!(s.handed(&r, Trigger::RunNow, false, t0() + 3 * MIN, Err((Outcome::Failed, down.into()))), None);
+        assert_eq!(s.handed(&r, Trigger::RunNow, false, t0() + 4 * MIN, Err((Outcome::Failed, down.into()))), Some(format!("Review start has failed 3 times: {down}")));
+        assert!(s.running.is_empty(), "running never holds the routine");
     }
 
     fn copy(machine: &str) -> MachineRoutines {

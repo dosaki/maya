@@ -253,6 +253,12 @@ pub(crate) fn ready(app: &AppHandle) -> bool {
     app.state::<AppState>().brain.lock().unwrap().ready
 }
 
+/// A "Maya (herself)" routine's instructions, handed to her at its time.
+/// For now it only logs.
+pub(crate) fn scheduled(_app: &AppHandle, name: &str, instructions: &str) {
+    maya_core::log::line("routines", format!("{name} is handed to Maya: {} characters", instructions.chars().count()));
+}
+
 /// Starts her session: on a main (or unnetworked) machine only, resuming the
 /// saved one when `record::decide` says so. On an assistant she stays
 /// dormant.
