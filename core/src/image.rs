@@ -54,8 +54,18 @@ fn is_network(path: &Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_network(_path: &Path) -> bool {
-    false
+fn is_network(path: &Path) -> bool {
+    use std::path::Component;
+    // Automounted network roots: touching a path under them makes this
+    // machine contact the host it names (macOS mounts /net/<host> on demand).
+    const ROOTS: [&str; 3] = ["net", "Network", "afs"];
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return false;
+    }
+    // `/..` and `/.` are still the root.
+    let first = parts.find(|c| !matches!(c, Component::ParentDir | Component::CurDir));
+    matches!(first, Some(Component::Normal(name)) if ROOTS.iter().any(|r| name == *r))
 }
 
 /// Turns the link text of a Markdown image into a file path. A relative path
@@ -278,6 +288,15 @@ mod tests {
         for link in [r"\\host\share\a.png", "//host/share/a.png", "file:////host/share/a.png", r"\\?\UNC\host\share\a.png"] {
             assert_eq!(resolve(link, None), Err(NETWORK.to_string()), "{link}");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn automounted_network_roots_are_refused() {
+        for link in ["/net/host/share/a.png", "//net/host/a.png", "/../net/host/a.png", "/Network/Servers/host/a.png", "/afs/cell/a.png", "file:///net/host/a.png"] {
+            assert_eq!(resolve(link, None), Err(NETWORK.to_string()), "{link}");
+        }
+        assert_eq!(resolve("/tmp/net/a.png", None), Ok(PathBuf::from("/tmp/net/a.png")), "only the root counts");
     }
 
     #[test]

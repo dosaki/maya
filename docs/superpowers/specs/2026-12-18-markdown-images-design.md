@@ -86,7 +86,7 @@ purpose.
 
 Built in 0.78.0 on branch feat/markdown-images. Rulings made during the build:
 
-- Network paths (Windows UNC) are refused.
+- Network paths are refused: Windows UNC and device paths, and the automounted roots /net, /Network and /afs elsewhere.
 - The network gate matches whole link targets only.
 - A Maya or phone asks a main only when the main announced it can send images.
 - The open reply panel has a fixed 40% height, so new replies do not resize the terminal.
