@@ -1747,6 +1747,8 @@ fn session_history(app: AppHandle, state: TauriState<AppState>, session_id: Stri
 #[tauri::command(async)]
 fn session_image(app: AppHandle, state: TauriState<AppState>, session_id: String, path: String) -> Result<maya_core::image::ImageData, String> {
     if let Some(machine) = remote_machine_of(&state, &session_id) {
+        let assistant = state.store.lock().unwrap().config.network.role == config::NetworkRole::Assistant;
+        net_app::check_main_images(assistant, net_app::main_announced_images())?;
         maya_core::net::routing::check_remote_images(&remote_boards(&state), &machine)?;
         return route_data(&app, &machine, CommandKind::Image { session: session_id, path });
     }

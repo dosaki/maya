@@ -395,6 +395,16 @@ impl Hub {
 
     /// An image the main's Chat names: asked only of a main that announced
     /// `CAP_IMAGES`, since an older one would not know the request.
+    /// An image a session names: asked of the main only when it announced
+    /// `CAP_IMAGES`, since an older one never answers a request it cannot decode.
+    pub fn session_image(&self, session_id: &str, path: String) -> Result<maya_core::image::ImageData, String> {
+        if !self.main_images.load(Ordering::SeqCst) {
+            return Err(maya_core::net::routing::NO_IMAGES.into());
+        }
+        let value = self.send(session_id, |session| CommandKind::Image { session, path })?.ok_or("The assistant sent no result.")?;
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
     pub fn chat_image(&self, path: String) -> Result<maya_core::image::ImageData, String> {
         if !self.main_images.load(Ordering::SeqCst) {
             return Err(maya_core::net::routing::NO_IMAGES.into());
@@ -1738,6 +1748,17 @@ mod tests {
     #[test]
     fn the_phone_asks_to_follow_mirror_chat_and_my_work_but_not_lead() {
         assert_eq!(phone_caps(), vec![CAP_FOLLOW.to_string(), CAP_MIRROR.into(), maya_core::net::protocol::CAP_CHAT.into(), maya_core::net::protocol::CAP_WORK.into(), CAP_ROUTINES.to_string(), CAP_IMAGES.to_string()]);
+    }
+
+    #[test]
+    fn a_session_image_goes_only_to_a_main_that_announced_images() {
+        let (hub, _, _, notify) = work_hub(true);
+        notify.main_caps(&[]);
+        assert_eq!(hub.session_image("s1", "a.png".into()), Err(maya_core::net::routing::NO_IMAGES.to_string()));
+        assert!(!hub.requested.lock().unwrap().iter().any(|r| matches!(r, Request::Command(CommandKind::Image { .. }))), "nothing was sent");
+        notify.main_caps(&[CAP_IMAGES.into()]);
+        let _ = hub.session_image("s1", "a.png".into());
+        assert!(hub.requested.lock().unwrap().iter().any(|r| matches!(r, Request::Command(CommandKind::Image { .. }))));
     }
 
     #[test]

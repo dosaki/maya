@@ -52,7 +52,7 @@ pub fn session_history(hub: H, session_id: String) -> Result<Vec<Turn>, String> 
 /// An image a session's reply names, from the machine that runs it.
 #[tauri::command(async)]
 pub fn session_image(hub: H, session_id: String, path: String) -> Result<maya_core::image::ImageData, String> {
-    data(hub.send(&session_id, |session| CommandKind::Image { session, path })?)
+    hub.session_image(&session_id, path)
 }
 
 /// An image the main's Chat names.

@@ -139,9 +139,20 @@ pub fn read(link: &str, folder: Option<&Path>) -> Result<ImageData, String> {
     Ok(ImageData { url: format!("data:{mime};base64,{b64}") })
 }
 
-/// True when `link` is not empty and some text contains it.
+/// True when `link` is not empty and some text holds it as a whole
+/// target: bounded on each side by the text's end, whitespace, a bracket
+/// or a quote, so `chart.png` is not named by `art.png` or `/bar.png` by `foo/bar.png`.
 pub fn mentioned<'a>(texts: impl IntoIterator<Item = &'a str>, link: &str) -> bool {
-    !link.is_empty() && texts.into_iter().any(|t| t.contains(link))
+    !link.is_empty() && texts.into_iter().any(|t| names(t, link))
+}
+
+fn names(text: &str, link: &str) -> bool {
+    let edge = |c: char| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\'');
+    text.match_indices(link).any(|(i, m)| {
+        let before = text[..i].chars().next_back().is_none_or(edge);
+        let after = text[i + m.len()..].chars().next().is_none_or(edge);
+        before && after
+    })
 }
 
 #[cfg(test)]
@@ -274,5 +285,10 @@ mod tests {
         assert!(mentioned(["see ![c](/tmp/c.png)"], "/tmp/c.png"));
         assert!(!mentioned(["see ![c](/tmp/c.png)"], "/tmp/d.png"));
         assert!(!mentioned(["see ![c](/tmp/c.png)"], ""));
+        assert!(!mentioned(["![c](chart.png)"], "art.png"), "a part of a name is not the name");
+        assert!(!mentioned(["![c](foo/bar.png)"], "/bar.png"));
+        assert!(mentioned(["![c](chart.png \"t\")"], "chart.png"));
+        assert!(mentioned(["![c](<my chart.png>)"], "my chart.png"));
+        assert!(mentioned(["chart.png"], "chart.png"));
     }
 }
