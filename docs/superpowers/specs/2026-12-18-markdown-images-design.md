@@ -81,3 +81,13 @@ purpose.
 - How images are cached between repaints.
 - The exact name and shape of the new request and capability.
 - How a full-size image is shown (an overlay, for example).
+
+## Built
+
+Built in 0.78.0 on branch feat/markdown-images. Rulings made during the build:
+
+- Network paths (Windows UNC) are refused.
+- The network gate matches whole link targets only.
+- A Maya or phone asks a main only when the main announced it can send images.
+- The open reply panel has a fixed 40% height, so new replies do not resize the terminal.
+- Web images never show in views without images.
