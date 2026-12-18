@@ -59,6 +59,38 @@ pub struct MachineRoutines {
     pub scheduler: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub alerts: Vec<RoutineAlert>,
+    /// Recent notes for Maya's brain, newest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub told: Vec<MayaNote>,
+    /// This machine's Maya takes a `RoutineOp::Create`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub creates: bool,
+}
+
+/// How many notes for the brain a machine keeps.
+pub const TOLD_KEPT: usize = 20;
+
+/// Something a routine told Maya, or a failure she should hear about.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MayaNote {
+    pub id: String,
+    pub at: u64,
+    /// The routine's name.
+    pub routine: String,
+    pub what: Told,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Told {
+    Says { text: String },
+    /// `question` is the question's id and `text` is the question.
+    Asks { question: String, text: String, options: Vec<String> },
+    Failing { reason: String },
+    /// A note from a newer Maya, which this one cannot read; it is kept so the rest decodes, and said to no one.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Every machine's routines, own machine first.
@@ -80,6 +112,8 @@ pub enum RoutineOp {
     Dismiss { id: String },
     History { id: String },
     Log { id: String, run: String },
+    /// A new routine, made on its own machine. Only the main sends it.
+    Create { routine: Routine },
 }
 
 /// The main's own machine first, then the others by name.
@@ -102,24 +136,59 @@ pub struct SeenAlerts {
     seen: HashMap<String, HashSet<String>>,
 }
 
+/// What `SeenAlerts` needs to know of an item a machine lists.
+trait Stamped {
+    fn id(&self) -> &str;
+    fn at(&self) -> u64;
+}
+
+impl Stamped for RoutineAlert {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+}
+
+impl Stamped for MayaNote {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn at(&self) -> u64 {
+        self.at
+    }
+}
+
 impl SeenAlerts {
     /// The `(machine, alert)` pairs not posted yet. On first sight of a
     /// machine, alerts older than `FIRST_SIGHT_MS` are marked seen and left
     /// out, so a restart does not replay old banners. Ids a machine no longer
     /// lists are forgotten.
     pub fn fresh(&mut self, machines: &[MachineRoutines], now: u64) -> Vec<(String, RoutineAlert)> {
+        self.fresh_in(machines, now, |m| &m.alerts)
+    }
+
+    /// The same, over the notes for the brain. Keep one `SeenAlerts` for
+    /// alerts and another for notes.
+    pub fn fresh_told(&mut self, machines: &[MachineRoutines], now: u64) -> Vec<(String, MayaNote)> {
+        self.fresh_in(machines, now, |m| &m.told)
+    }
+
+    fn fresh_in<T: Stamped + Clone>(&mut self, machines: &[MachineRoutines], now: u64, items: impl Fn(&MachineRoutines) -> &Vec<T>) -> Vec<(String, T)> {
         let mut out = Vec::new();
         for m in machines {
             let first = !self.seen.contains_key(&m.machine);
             let seen = self.seen.entry(m.machine.clone()).or_default();
-            let listed: HashSet<&str> = m.alerts.iter().map(|a| a.id.as_str()).collect();
+            let list = items(m);
+            let listed: HashSet<&str> = list.iter().map(|a| a.id()).collect();
             seen.retain(|id| listed.contains(id.as_str()));
-            for a in &m.alerts {
-                if seen.contains(&a.id) {
+            for a in list {
+                if seen.contains(a.id()) {
                     continue;
                 }
-                seen.insert(a.id.clone());
-                if first && now.saturating_sub(a.at) > FIRST_SIGHT_MS {
+                seen.insert(a.id().to_string());
+                if first && now.saturating_sub(a.at()) > FIRST_SIGHT_MS {
                     continue;
                 }
                 out.push((m.machine.clone(), a.clone()));
@@ -161,5 +230,31 @@ mod tests {
         seen.fresh(std::slice::from_ref(&with), 10);
         seen.fresh(&[MachineRoutines { machine: "m".into(), ..Default::default() }], 10);
         assert!(seen.seen["m"].is_empty());
+    }
+
+    #[test]
+    fn told_notes_post_once_and_skip_old_ones_on_first_sight() {
+        let n = |id: &str, at: u64| MayaNote { id: id.into(), at, routine: "Gmail check".into(), what: Told::Says { text: "hi".into() } };
+        let now = 1_000_000_000;
+        let one = MachineRoutines { machine: "laptop".into(), told: vec![n("old", now - FIRST_SIGHT_MS - 1), n("new", now - 1000)], ..Default::default() };
+        let mut seen = SeenAlerts::default();
+        assert_eq!(seen.fresh_told(std::slice::from_ref(&one), now).iter().map(|(_, x)| x.id.as_str()).collect::<Vec<_>>(), ["new"]);
+        assert!(seen.fresh_told(std::slice::from_ref(&one), now).is_empty(), "a re-sent snapshot posts nothing");
+        let two = MachineRoutines { told: vec![n("new", now - 1000), n("later", now - FIRST_SIGHT_MS - 5)], ..one.clone() };
+        assert_eq!(seen.fresh_told(&[two], now).iter().map(|(m, x)| (m.as_str(), x.id.as_str())).collect::<Vec<_>>(), [("laptop", "later")], "after first sight, any new id posts");
+        seen.fresh_told(&[MachineRoutines { machine: "laptop".into(), ..Default::default() }], now);
+        assert_eq!(seen.fresh_told(std::slice::from_ref(&one), now).len(), 2, "forgotten ids post again, old or not, once the machine is known");
+    }
+
+    #[test]
+    fn a_copy_without_told_or_creates_reads_as_none() {
+        let m: MachineRoutines = serde_json::from_str(r#"{"machine":"m"}"#).unwrap();
+        assert!(m.told.is_empty() && !m.creates);
+        let json = serde_json::to_string(&m).unwrap();
+        assert!(!json.contains("told") && !json.contains("creates"), "{json}");
+        let note = MayaNote { id: "n1".into(), at: 1, routine: "R".into(), what: Told::Asks { question: "q1".into(), text: "Go?".into(), options: vec![] } };
+        let full = MachineRoutines { told: vec![note], creates: true, ..m };
+        let back: MachineRoutines = serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
     }
 }

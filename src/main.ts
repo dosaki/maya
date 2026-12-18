@@ -80,6 +80,7 @@ async function openRoutineFormFor(routine: Routine | null): Promise<void> {
     agents,
     custom,
     machine: routines?.machine ?? "",
+    herself: routines?.herself ?? false,
     onDone: () => void invoke<RoutinesView>("routines_view").then(setRoutines).catch(() => {}),
   });
 }

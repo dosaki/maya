@@ -286,9 +286,9 @@ pub(crate) fn find_session<'a>(cards: &'a [Card], wanted: &str) -> Result<&'a Ca
 }
 
 /// Actions that are announced and wait in the action window before they run;
-/// report, focus, compact, open and todo_list run at once.
+/// report, focus, compact, open, todo_list and routine_runs run at once.
 pub fn waits(action: &Value) -> bool {
-    matches!(action["kind"].as_str(), Some("reply") | Some("answer") | Some("start") | Some("resume") | Some("resume_all") | Some("review") | Some("todo_add") | Some("todo_done"))
+    matches!(action["kind"].as_str(), Some("reply") | Some("answer") | Some("start") | Some("resume") | Some("resume_all") | Some("review") | Some("todo_add") | Some("todo_done") | Some("routine_run") | Some("routine_pause") | Some("routine_resume") | Some("routine_answer") | Some("routine_create"))
 }
 
 /// The pull request the user meant: `repo#number`, `#number` or `number`
@@ -1099,6 +1099,14 @@ mod tests {
         for k in ["report", "focus", "compact", "open"] {
             assert!(!waits(&serde_json::json!({"kind": k})), "{k}");
         }
+    }
+
+    #[test]
+    fn routine_changes_wait_and_reading_runs_does_not() {
+        for k in ["routine_run", "routine_pause", "routine_resume", "routine_answer", "routine_create"] {
+            assert!(waits(&serde_json::json!({"kind": k})), "{k}");
+        }
+        assert!(!waits(&serde_json::json!({"kind": "routine_runs"})));
     }
 
     fn row(machine: Option<&str>, waiting: bool, id: &str) -> crate::remembered::RememberedRow {

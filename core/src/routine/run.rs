@@ -455,6 +455,7 @@ mod tests {
             limit_min: 30,
             enabled: true,
             created_at: 1,
+            herself: false,
         };
         let plain = prompt(&r, None);
         assert!(plain.starts_with("You are running the routine \"Morning digest\" for the user, unattended, with nobody watching. Put anything the user must do on their list with add_action_item. Use notify for something they should see now, and tell_maya to pass something to Maya. Before spending money, changing an account, or doing anything that cannot be undone, ask with ask_user and stop. End with a one-line summary of what you did."), "{plain}");

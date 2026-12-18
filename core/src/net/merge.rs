@@ -67,9 +67,10 @@ pub fn commands_of(remotes: &[RemoteBoard], machine: &str) -> Option<Vec<crate::
     remotes.iter().find(|b| b.machine == machine).and_then(|b| b.commands.clone())
 }
 
-/// Every assistant's routines, as each last sent them.
+/// Every assistant's routines, as each last sent them, each named by its own
+/// board so a copy can't pose as the main or another machine.
 pub fn routines_of(remotes: &[RemoteBoard]) -> Vec<crate::routine::view::MachineRoutines> {
-    remotes.iter().filter_map(|b| b.routines.clone()).collect()
+    remotes.iter().filter_map(|b| b.routines.clone().map(|r| crate::routine::view::MachineRoutines { machine: b.machine.clone(), ..r })).collect()
 }
 
 /// Whether the assistant shown as `machine` sends its routines: its Maya is
@@ -206,6 +207,14 @@ mod tests {
 
     fn board(machine: &str, hostname: &str, ids: &[&str], received_at: u64, connected: bool) -> RemoteBoard {
         RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None, custom_resume: false, routines: None }
+    }
+
+    #[test]
+    fn a_routines_copy_is_named_by_its_board_not_by_itself() {
+        let mut b = board("laptop", "h1", &[], 1_000, true);
+        b.routines = Some(crate::routine::view::MachineRoutines { machine: "Mac".into(), ..Default::default() });
+        let got = routines_of(&[b]);
+        assert_eq!(got.iter().map(|m| m.machine.as_str()).collect::<Vec<_>>(), ["laptop"]);
     }
 
     #[test]

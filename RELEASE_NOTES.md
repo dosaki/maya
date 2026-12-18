@@ -1,3 +1,11 @@
+# 0.77.0
+
+## New
+
+- Maya knows your routines: ask her to run, pause or resume one, to read its last runs, or to set up a new one on any of your machines ("every weekday at 8, check my Gmail with claude-work").
+- What a routine tells Maya, a question it asks you, and a routine that keeps failing now reach her, and she passes them on in her own words. Answer a routine's question by telling her.
+- A routine can run as Maya herself: at its time, its instructions go to her, for a morning briefing or a look at the board. Pick "Maya (herself)" as the agent on the main.
+
 # 0.76.0
 
 ## New

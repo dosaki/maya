@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { resetPendingForTests } from "./pending";
-import { AGENT_NOTE, INSTRUCTIONS_PLACEHOLDER, UNATTENDED_NOTE, openRoutineForm } from "./routine-form";
+import { AGENT_NOTE, HERSELF_NOTE, INSTRUCTIONS_PLACEHOLDER, UNATTENDED_NOTE, openRoutineForm } from "./routine-form";
 import { toInputValue } from "./due";
 import type { AgentInfo } from "./newsession";
 import type { Routine } from "./types";
@@ -14,7 +14,7 @@ const agents: AgentInfo[] = [
 ];
 const invoke = vi.fn();
 const onDone = vi.fn();
-const open = (r: Routine | null = null, machine = "") => openRoutineForm(document.body, r, { invoke, agents, custom: [{ id: "c1", command: "claude-max", kind: "claude-code" }], machine, onDone });
+const open = (r: Routine | null = null, machine = "", herself = false) => openRoutineForm(document.body, r, { invoke, agents, custom: [{ id: "c1", command: "claude-max", kind: "claude-code" }], machine, herself, onDone });
 const set = (s: string, v: string) => {
   const e = q<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>(s);
   e.value = v;
@@ -40,6 +40,37 @@ describe("routine form", () => {
     document.body.innerHTML = "";
     open();
     expect(document.querySelector(".routineform__machine")?.textContent).toBe("Runs on this machine");
+  });
+
+  it("offers_maya_herself_where_her_brain_runs", async () => {
+    const texts = () => [...document.querySelectorAll<HTMLOptionElement>("select[name=agent] option")].map((o) => o.textContent);
+    open();
+    expect(texts()).not.toContain("Maya (herself)");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    document.body.innerHTML = "";
+    open(null, "", true);
+    const t = texts();
+    expect(t.indexOf("Maya (herself)")).toBe(t.length - 1);
+    const hidden = () => ["select[name=model]", "input[name=folder]", "input[name=limit]"].map((s) => q(s).closest("label")!.hidden);
+    expect(hidden()).toEqual([false, false, false]);
+    set("input[name=name]", "Review");
+    set("textarea[name=instructions]", "start my review sessions");
+    set("select[name=agent]", "herself");
+    expect(hidden()).toEqual([true, true, true]);
+    const notes = [...document.querySelectorAll<HTMLElement>(".routineform__note")];
+    expect(notes.find((n) => n.textContent === HERSELF_NOTE)!.hidden).toBe(false);
+    expect(notes.find((n) => n.textContent === AGENT_NOTE)!.hidden).toBe(true);
+    expect(notes.find((n) => n.textContent === UNATTENDED_NOTE)!.hidden).toBe(true);
+    save();
+    await flush();
+    expect(saved()).toMatchObject({ herself: true, agent: "other" });
+  });
+
+  it("editing a herself routine selects Maya (herself), even where her brain does not run", () => {
+    const r = { id: "r1", name: "Review", instructions: "x", agent: "other", herself: true, schedule: { kind: "manual" }, limitMin: 30, enabled: true, createdAt: 1 } as Routine;
+    open(r);
+    const sel = q<HTMLSelectElement>("select[name=agent]");
+    expect(sel.options[sel.selectedIndex].textContent).toBe("Maya (herself)");
   });
 
   it("a new routine saves every field", async () => {

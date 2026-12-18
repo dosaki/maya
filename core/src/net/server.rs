@@ -2191,6 +2191,11 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
                 (tx, link.wants_mirror && s.may_mirror(&link.id))
             };
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
+            if matches!(request, Request::Routine(RoutineOp::Create { .. })) {
+                let error = format!("New routines are made on their own machine, or by Maya on {}.", ctx.main_name);
+                send_down(ch, &Down::Response { id, ok: false, error: Some(error), data: None })?;
+                return Ok(());
+            }
             if !allowed && matches!(request, Request::Routine(RoutineOp::Answer { .. } | RoutineOp::Log { .. })) {
                 let error = format!("Answering or reading the log of another machine's routine works on {}, on the machine that runs it, or on the phone.", ctx.main_name);
                 send_down(ch, &Down::Response { id, ok: false, error: Some(error), data: None })?;
@@ -2209,7 +2214,7 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
             let refusal = if !allowed {
                 Some(format!("{} has not allowed this Maya to control its sessions.", ctx.main_name))
-            } else if matches!(request, Request::Command(CommandKind::Promote { .. } | CommandKind::AskBrain { .. })) {
+            } else if matches!(request, Request::Command(CommandKind::Promote { .. } | CommandKind::AskBrain { .. } | CommandKind::Routine { .. })) {
                 Some("That cannot be requested.".to_string())
             } else {
                 None
@@ -6218,6 +6223,79 @@ mod tests {
         };
         assert!(matches!(resp, Down::Response { id: 3, ok: true, .. }), "{resp:?}");
         assert_eq!(*counter.requests.lock().unwrap(), [(Some("laptop".to_string()), answer)]);
+        handle.stop();
+    }
+
+    #[test]
+    fn a_member_cannot_create_a_routine_through_the_main() {
+        use crate::routine::view::RoutineOp;
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let main = main_name_of(&NetworkConfig::default());
+        let routine = crate::routine::Routine {
+            id: String::new(),
+            name: "Gmail check".into(),
+            instructions: "Check my mail.".into(),
+            agent: crate::model::Harness::ClaudeCode,
+            custom: None,
+            model: None,
+            folder: None,
+            schedule: crate::routine::Schedule::Manual,
+            limit_min: 30,
+            enabled: true,
+            created_at: 0,
+            herself: false,
+        };
+        let create = Request::Routine(RoutineOp::Create { routine });
+        let (mut plain, _, _, _) = pair_client_caps(&handle, port, "laptop", &[CAP_ROUTINES]);
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_ROUTINES]);
+        for (ch, id) in [(&mut plain, 1), (&mut phone, 2)] {
+            send(ch, &Up::Request { id, machine: Some("laptop".into()), request: create.clone() });
+            let resp = loop {
+                match recv(ch) {
+                    r @ Down::Response { .. } => break r,
+                    _ => continue,
+                }
+            };
+            let Down::Response { id: got, ok: false, error: Some(e), .. } = resp else { panic!("expected a refusal: {resp:?}") };
+            assert_eq!(got, id);
+            assert_eq!(e, format!("New routines are made on their own machine, or by Maya on {main}."));
+        }
+        assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
+        handle.stop();
+    }
+
+    #[test]
+    fn a_member_cannot_send_a_routine_command_past_the_gate() {
+        use crate::routine::view::RoutineOp;
+        let counter = Arc::new(Counter::default());
+        let (handle, port) = test_server_with(counter.clone());
+        let routine = crate::routine::Routine {
+            id: String::new(),
+            name: "Gmail check".into(),
+            instructions: "Check my mail.".into(),
+            agent: crate::model::Harness::ClaudeCode,
+            custom: None,
+            model: None,
+            folder: None,
+            schedule: crate::routine::Schedule::Manual,
+            limit_min: 30,
+            enabled: true,
+            created_at: 0,
+            herself: false,
+        };
+        let (mut phone, _, _, _) = pair_client_caps(&handle, port, "Pixel", &["mirror", CAP_ROUTINES]);
+        let request = Request::Command(CommandKind::Routine { op: RoutineOp::Create { routine } });
+        send(&mut phone, &Up::Request { id: 1, machine: Some("laptop".into()), request });
+        let resp = loop {
+            match recv(&mut phone) {
+                r @ Down::Response { .. } => break r,
+                _ => continue,
+            }
+        };
+        let Down::Response { id: 1, ok: false, error: Some(e), .. } = resp else { panic!("expected a refusal: {resp:?}") };
+        assert_eq!(e, "That cannot be requested.");
+        assert!(counter.requests.lock().unwrap().is_empty(), "never asked");
         handle.stop();
     }
 

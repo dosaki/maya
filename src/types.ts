@@ -601,6 +601,8 @@ export interface Routine {
   custom?: string | null;
   model?: string | null;
   folder?: string | null;
+  /** The agent is Maya herself: at each run the instructions go to her brain as a message. Absent when false. */
+  herself?: boolean;
   schedule: RoutineSchedule;
   limitMin: number;
   enabled: boolean;
@@ -648,6 +650,8 @@ export interface RoutinesView {
   waiting: RoutineQuestion[];
   /** This Maya runs the routines; false when another Maya on this machine does. */
   scheduler: boolean;
+  /** This Maya runs the brain, so a routine can have Maya (herself) as its agent. */
+  herself?: boolean;
   /** This Maya's name; "" or absent when there is none. */
   machine?: string;
   /** The other machines' routines, from the main. */

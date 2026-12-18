@@ -89,6 +89,11 @@ describe("renderRoutines", () => {
     expect(invoke).toHaveBeenCalledWith("routine_dismiss", { id: "q1" });
   });
 
+  it("a_herself_routine_reads_maya_herself", () => {
+    renderRoutines(root, view([row(routine("r1", { agent: "other", herself: true }))]), NOW, deps());
+    expect(root.querySelector(".routines__agent")?.textContent).toBe("Maya (herself)");
+  });
+
   it("a row shows agent, schedule, last outcome and next run", () => {
     const r = routine("r1", { model: "opus" });
     renderRoutines(root, view([row(r, { last: record("a"), next: at(17, 12, 15) }), row(routine("r2", { agent: "codex", enabled: false }), { next: at(18, 9, 0) })]), NOW, deps());
