@@ -2209,16 +2209,17 @@ fn handle(ctx: &Ctx, ch: &mut Chan, link: &Link, up: Up) -> Result<(), String> {
                 let mut s = lock(&ctx.shared);
                 s.touch(&link.id);
                 let tx = s.conns.get(&link.id).filter(|c| c.serial == link.serial).map(|c| c.tx.clone());
-                (link.wants_mirror && s.may_mirror(&link.id), tx, s.boards.clone())
+                let boards = if matches!(request, Request::Command(CommandKind::Image { .. })) { s.boards.clone() } else { Vec::new() };
+                (link.wants_mirror && s.may_mirror(&link.id), tx, boards)
             };
             let Some(tx) = tx else { return Err(NOT_CURRENT.into()) };
-            let image_target = machine.as_deref().map(clean).filter(|m| !m.is_empty() && *m != ctx.main_name);
             let refusal = if !allowed {
                 Some(format!("{} has not allowed this Maya to control its sessions.", ctx.main_name))
             } else if matches!(request, Request::Command(CommandKind::Promote { .. } | CommandKind::AskBrain { .. } | CommandKind::Routine { .. })) {
                 Some("That cannot be requested.".to_string())
-            } else if let (Request::Command(CommandKind::Image { .. }), Some(m)) = (&request, &image_target) {
-                super::routing::check_remote_images(&boards, m).err()
+            } else if let Request::Command(CommandKind::Image { session, .. }) = &request {
+                // Routed by session, as the app does: the board that lists it is its machine.
+                boards.iter().find(|b| b.cards.iter().any(|c| c.session_id == *session)).and_then(|b| super::routing::check_remote_images(&boards, &b.machine).err())
             } else {
                 None
             };
@@ -3643,7 +3644,7 @@ mod tests {
         send(&mut old, &Up::Board { cards: vec![card("s9", "work")], dirs: vec![], agents: None, remembered: None, custom_agents: None });
         wait_until(|| handle.boards().len() == 1);
         let image = Request::Command(CommandKind::Image { session: "s9".into(), path: "/x/a.png".into() });
-        send(&mut phone, &Up::Request { id: 7, machine: Some("old".into()), request: image });
+        send(&mut phone, &Up::Request { id: 7, machine: None, request: image });
         let Down::Response { id: 7, ok: false, error: Some(e), .. } = recv(&mut phone) else { panic!("expected a refusal") };
         assert!(e.contains(crate::net::routing::NO_IMAGES), "{e}");
         assert!(counter.requests.lock().unwrap().is_empty(), "nothing went on");
