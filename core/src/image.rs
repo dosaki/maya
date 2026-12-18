@@ -12,6 +12,7 @@ pub const NOT_AN_IMAGE: &str = "That file is not a PNG, JPEG, GIF or WebP image.
 pub const TOO_BIG: &str = "That image is larger than 10 MB.";
 pub const OUTSIDE: &str = "That path is outside the session's folder.";
 pub const NO_FOLDER: &str = "A relative image path needs the session's folder.";
+pub const NETWORK: &str = "Maya does not open images from network paths.";
 pub const NOT_MENTIONED: &str = "The session never showed that image.";
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -41,6 +42,22 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// On Windows only a local drive is read: a UNC or device path would open a
+/// network connection just by showing a reply.
+#[cfg(windows)]
+fn is_network(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) => !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        _ => false,
+    }
+}
+
+#[cfg(not(windows))]
+fn is_network(_path: &Path) -> bool {
+    false
+}
+
 /// Turns the link text of a Markdown image into a file path. A relative path
 /// is resolved in `folder` and must stay inside it once canonicalised.
 pub fn resolve(link: &str, folder: Option<&Path>) -> Result<PathBuf, String> {
@@ -59,6 +76,9 @@ pub fn resolve(link: &str, folder: Option<&Path>) -> Result<PathBuf, String> {
         text = &decoded;
     }
     let expanded = crate::config::expand_home(text);
+    if is_network(&expanded) {
+        return Err(NETWORK.to_string());
+    }
     if expanded.is_absolute() {
         return Ok(expanded);
     }
@@ -239,6 +259,14 @@ mod tests {
         let want = p.canonicalize().unwrap();
         assert_eq!(resolve("<my chart.png>", Some(d.path())).unwrap(), want);
         assert_eq!(resolve("my%20chart.png", Some(d.path())).unwrap(), want);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn network_paths_are_refused() {
+        for link in [r"\\host\share\a.png", "//host/share/a.png", "file:////host/share/a.png", r"\\?\UNC\host\share\a.png"] {
+            assert_eq!(resolve(link, None), Err(NETWORK.to_string()), "{link}");
+        }
     }
 
     #[test]
