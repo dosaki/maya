@@ -2125,7 +2125,7 @@ mod tests {
     }
 
     fn board(machine: &str, connected: bool, routines: Option<maya_core::routine::view::MachineRoutines>) -> maya_core::net::merge::RemoteBoard {
-        maya_core::net::merge::RemoteBoard { machine: machine.into(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, routines }
+        maya_core::net::merge::RemoteBoard { machine: machine.into(), hostname: String::new(), platform: String::new(), address: String::new(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, images: false, routines }
     }
 
     #[test]

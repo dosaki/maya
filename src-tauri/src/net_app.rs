@@ -693,6 +693,8 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
         voice @ (Request::Interpret { .. } | Request::Execute { .. }) => serve_voice(app, voice),
         Request::ChatHistory => to_data(serde_json::json!({ "turns": listener::chat_history(app.state()), "status": crate::brain_app::status(app) })),
         Request::ChatSend { text } => listener::chat_send(app.clone(), text).map(|()| None),
+        // Temporary: Task 3 answers it from the chat.
+        Request::ChatImage { .. } => Err("Not yet.".into()),
         Request::ChatSeen => {
             listener::chat_seen(app.clone());
             Ok(None)
@@ -836,6 +838,8 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
         CommandKind::Promote { .. } => Err(maya_core::net::client::CANNOT_LEAD.into()),
         CommandKind::AskBrain { question } => crate::brain_ask::answer(app, &question),
         CommandKind::Routine { op } => crate::routines_app::serve(app, op),
+        // Temporary: Task 3 reads the image here.
+        CommandKind::Image { .. } => Err("Not yet.".into()),
     }
 }
 

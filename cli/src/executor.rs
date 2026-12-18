@@ -93,6 +93,8 @@ impl Executor for CliExecutor {
             CommandKind::Promote { .. } => Err(maya_core::net::client::CANNOT_LEAD.into()),
             CommandKind::AskBrain { .. } => Err("This Maya has no brain to ask.".into()),
             CommandKind::Routine { .. } => Err("This machine runs no routines.".into()),
+            // Temporary: Task 3 reads the image here.
+            CommandKind::Image { .. } => Err("Not yet.".into()),
         }
     }
 
