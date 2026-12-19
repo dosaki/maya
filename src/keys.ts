@@ -40,6 +40,11 @@ export function setEnterAddsLine(on: boolean): void {
   enterAddsLine = on;
 }
 
+/** Whether Enter in a text box adds a line instead of sending (on the phone). */
+export function enterAddsLines(): boolean {
+  return enterAddsLine;
+}
+
 /** The keys the boxes follow from now on. */
 export function setKeyBindings(keys: KeyBindings): void {
   current = keys;

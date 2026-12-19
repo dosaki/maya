@@ -57,7 +57,6 @@
    wider than the screen ends in an ellipsis. */
 .modal__titles { flex-wrap: wrap; align-items: center; row-gap: 2px; }
 .modal__titles > * { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.modal__attach { margin-right: 6px; }
 /* The menu takes taps: taller rows, and a box the keyboard does not zoom into. */
 .menu { max-height: 60%; padding: 10px 12px; }
 .menu__row { min-height: 44px; padding: 10px 12px; }

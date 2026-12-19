@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { setEnterAddsLine } from "./keys";
 import { MENU_PICK, renderMenu, type MenuPick } from "./menu";
 import { sessionTicks } from "./options";
 import type { Card, Question } from "./types";
@@ -214,5 +215,32 @@ describe("renderMenu", () => {
     menu.querySelector<HTMLElement>("[data-row='0']")!.click();
     document.body.removeEventListener(MENU_PICK, outer);
     expect(outer).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the own answer box", () => {
+  afterEach(() => setEnterAddsLine(false));
+
+  const typeOwn = (menu: HTMLElement) => {
+    const box = menu.querySelector<HTMLTextAreaElement>("textarea.menu__own")!;
+    box.value = "my answer";
+    const ev = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    box.dispatchEvent(ev);
+    return ev;
+  };
+
+  it("sends on Enter", () => {
+    const { menu, picks } = mount();
+    expect(typeOwn(menu).defaultPrevented).toBe(true);
+    expect(picks).toEqual([{ questionIndex: 0, pick: { kind: "own", text: "my answer" } }]);
+  });
+
+  it("adds a line on Enter on the phone, and sends from its button", () => {
+    setEnterAddsLine(true);
+    const { menu, picks } = mount();
+    expect(typeOwn(menu).defaultPrevented).toBe(false);
+    expect(picks).toEqual([]);
+    menu.querySelector<HTMLButtonElement>("button[data-action=own]")!.click();
+    expect(picks).toEqual([{ questionIndex: 0, pick: { kind: "own", text: "my answer" } }]);
   });
 });

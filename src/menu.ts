@@ -1,3 +1,4 @@
+import { enterAddsLines } from "./keys";
 import { sessionTicks } from "./options";
 import type { Card, Pick } from "./types";
 
@@ -166,7 +167,8 @@ export function renderMenu(card: Card, next: number, opts: { enabled: boolean; k
   });
   menu.addEventListener("keydown", (ev) => {
     if (box && ev.target === box) {
-      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) {
+      // On the phone Enter adds a line; its Send button sends.
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && !enterAddsLines()) {
         ev.preventDefault();
         sendOwn(box);
       }
