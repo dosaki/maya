@@ -921,13 +921,14 @@ describe("renderModal", () => {
     expect(h.onPick).toHaveBeenCalledWith(0, { kind: "options", indexes: [1] }, send);
   });
 
-  it("Stop shows only when canStop, and sits next to Send", () => {
+  it("Stop shows only when canStop, as an icon in its slot beside the box", () => {
     const h = handlers();
     const working = { ...base, state: "working" as const, stateSince: 5000 };
     const el = renderModal({ card: working, turns: [], status: null, draft: "" }, h, 6000);
-    const stop = el.querySelector<HTMLButtonElement>(".modal__composer button[data-action=stop]")!;
-    expect(stop.textContent).toBe("Stop");
-    expect(stop.nextElementSibling?.getAttribute("data-action")).toBe("send");
+    const stop = el.querySelector<HTMLButtonElement>(".modal__composer .modal__side .modal__stop-slot button[data-action=stop]")!;
+    expect(stop.textContent!.trim()).toBe("");
+    expect(stop.querySelector("svg.icon-stop")).not.toBeNull();
+    expect(stop.getAttribute("aria-label")).toBe("Stop");
     expect(stop.disabled).toBe(false);
     stop.click();
     expect(h.onStop).toHaveBeenCalledWith(stop);
@@ -938,6 +939,30 @@ describe("renderModal", () => {
     // While asking, Stop sits in the menu's foot.
     const q = renderModal({ card: asking, turns: [], status: null, draft: "", next: 0 }, h, 6000);
     expect(q.querySelector(".menu__foot button[data-action=stop]")).not.toBeNull();
+  });
+
+  it("keeps Stop's slot with nothing to stop, between the box and Send", () => {
+    const el = renderModal({ card: base, turns: [], status: null, draft: "" }, handlers(), 6000);
+    const side = el.querySelector(".modal__composer .modal__side")!;
+    expect(side.previousElementSibling?.tagName).toBe("TEXTAREA");
+    expect(side.nextElementSibling?.getAttribute("data-action")).toBe("send");
+    const slot = side.querySelector(".modal__stop-slot")!;
+    expect(slot.childElementCount).toBe(0);
+  });
+
+  it("puts Stop into its slot on a repaint, keeping the box and its draft", () => {
+    const h = handlers();
+    const root = renderModal({ card: base, turns: [], status: null, draft: "" }, h, 6000);
+    const ta = root.querySelector<HTMLTextAreaElement>("textarea")!;
+    ta.value = "half typed";
+    const working = { ...base, state: "working" as const, stateSince: 5000 };
+    patchModal(root, renderModal({ card: working, turns: [], status: null, draft: "" }, h, 6000));
+    expect(root.querySelector(".modal__stop-slot button[data-action=stop]")).not.toBeNull();
+    expect(root.querySelectorAll(".modal__stop-slot")).toHaveLength(1);
+    expect(root.querySelector("textarea")).toBe(ta);
+    expect(ta.value).toBe("half typed");
+    patchModal(root, renderModal({ card: base, turns: [], status: null, draft: "" }, h, 6000));
+    expect(root.querySelector(".modal__stop-slot")!.childElementCount).toBe(0);
   });
 
   it("shows the machine in the header and drops the terminal button from the awaiting banner for a remote card", () => {
@@ -1028,7 +1053,10 @@ describe("the Attach button", () => {
       Object.defineProperty(pick, "files", { value: [file] });
       pick.dispatchEvent(new Event("change"));
       expect(h.onPasteFiles).toHaveBeenCalledWith([{ name: "note.txt", file }]);
-      expect(attach.textContent).toBe("Attach");
+      expect(attach.textContent!.trim()).toBe("");
+      expect(attach.querySelector("svg.icon-attach")).not.toBeNull();
+      expect(attach.getAttribute("aria-label")).toBe("Attach files");
+      expect(attach.nextElementSibling?.classList.contains("modal__stop-slot")).toBe(true);
     } finally {
       setComposerOptions({ attachButton: false });
     }

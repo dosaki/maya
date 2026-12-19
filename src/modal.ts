@@ -5,7 +5,7 @@ import { composeMessage, makeAttachments, pastedFiles, renderChips, type Attachm
 import { imageLinks, renderMarkdown } from "./markdown";
 import { forgetImages } from "./images";
 import { projectName } from "./format";
-import { iconElement } from "./icons";
+import { iconButton, iconElement } from "./icons";
 import { MENU_PICK, renderMenu, type MenuPick } from "./menu";
 import { keepEqualChildren, morph } from "./morph";
 import { pending, pendingName } from "./pending";
@@ -835,7 +835,7 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
   const tweaks = renderTweaks(h, caps, m.agent ?? (claude ? CLAUDE_AGENT : { harness: m.card.harness, models: [], efforts: [], modes: [] }), m.card.sessionId, m.card.model);
   if (tweaks) panel.append(tweaks);
 
-  const stop = stopButton(m.card, nowMs, "card__btn modal__stop", "text", `viewer-stop:${m.card.sessionId}`);
+  const stop = stopButton(m.card, nowMs, "card__btn modal__stop", "icon", `viewer-stop:${m.card.sessionId}`);
   stop?.addEventListener("click", () => h.onStop(stop));
   if (menu) {
     // While the session asks, the menu stands in for the composer: typed
@@ -904,6 +904,10 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
     send.dataset.action = "send";
     send.dataset.pending = `viewer-send:${m.card.sessionId}`;
     send.addEventListener("click", trySend);
+    // Attach and Stop sit in a column beside the box. Stop's slot keeps its
+    // place with nothing to stop, so the box keeps its width as turns come
+    // and go.
+    const side = el("div", "modal__side");
     if (composer.attachButton) {
       const pick = el("input", "modal__file");
       pick.type = "file";
@@ -914,16 +918,18 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
         if (files.length > 0) h.onPasteFiles?.(files);
         pick.value = "";
       });
-      const attach = el("button", "card__btn modal__attach", "Attach");
-      attach.type = "button";
+      const attach = iconButton("attach", "Attach files", "card__btn modal__attach");
       attach.dataset.action = "attach";
       attach.addEventListener("click", () => pick.click());
-      form.append(prompt, ta, pick, attach);
+      side.append(attach);
+      form.append(prompt, ta, pick);
     } else {
       form.append(prompt, ta);
     }
-    if (stop) form.append(stop);
-    form.append(send);
+    const slot = el("div", "modal__stop-slot");
+    if (stop) slot.append(stop);
+    side.append(slot);
+    form.append(side, send);
     if (menu) form.append(menu.element);
     panel.append(form);
     panel.append(statusFoot(m.card, nowMs));
@@ -938,7 +944,7 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
  * Updates an already-rendered modal from a fresh render without touching the
  * composer, so focus, caret, selection and a half-typed draft survive
  * background refreshes. History, state badge, banner and status line are
- * transplanted from `fresh`; so is the composer's Stop button, and the menu
+ * transplanted from `fresh`; so is the composer's Stop slot, and the menu
  * only when it is for another question or came out of the open delay.
  */
 export function patchModal(root: HTMLElement, fresh: HTMLElement): void {
@@ -988,7 +994,7 @@ export function patchModal(root: HTMLElement, fresh: HTMLElement): void {
   const pending = [...panel.querySelectorAll<HTMLSelectElement>(".modal__tweaks select")].some((s) => s.value !== "");
   if (!pending) swap(".modal__tweaks", ".modal__chips, .modal__composer");
   swap(".modal__chips", ".modal__composer");
-  swap(".modal__composer .modal__stop", ".modal__composer [data-action=send]");
+  swap(".modal__composer .modal__stop-slot");
   const menu = panel.querySelector<HTMLElement>(".menu");
   const freshMenu = freshPanel.querySelector<HTMLElement>(".menu");
   if (menu && freshMenu && menu.dataset.key !== freshMenu.dataset.key) menu.replaceWith(freshMenu);

@@ -481,6 +481,12 @@ body { margin: 0; background: var(--bg); }
 .slash__name { flex: 0 1 auto; min-width: 0; max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--gold); }
 .slash__desc { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .modal__input { flex: 1; resize: vertical; min-height: 60px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
+/* Attach and Stop beside the box, one above the other; Stop's slot keeps its
+   size with nothing to stop, so the box keeps its width. */
+.modal__side { display: flex; flex-direction: column; gap: 6px; align-self: flex-start; flex: none; }
+.modal__stop-slot { width: 32px; height: 32px; }
+.modal__side .card__btn--icon { box-sizing: border-box; width: 32px; height: 32px; padding: 0; }
+.modal__side .icon { width: 16px; height: 16px; }
 .modal__status { padding: 6px 16px 12px; font-size: 12.5px; }
 .modal__status--ok { color: var(--completed); }
 .modal__status--error { color: #dc2626; }

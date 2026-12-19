@@ -1,3 +1,4 @@
+import attach from "./assets/icons/attach.svg?raw";
 import branch from "./assets/icons/branch.svg?raw";
 import checkCircle from "./assets/icons/check-circle.svg?raw";
 import clock from "./assets/icons/clock.svg?raw";
@@ -34,6 +35,8 @@ const FILES = {
   "pull-request": pullRequest, branch, refresh, "check-circle": checkCircle, "x-circle": xCircle, comment, clock, tick, team, spinner,
   // The My Work rows: Edit (a pencil), the add row's More (three dots) and Start (a play triangle).
   edit, more, play,
+  // A session's message box: Attach (a paperclip).
+  attach,
 } as const;
 
 export type IconName = keyof typeof FILES;
