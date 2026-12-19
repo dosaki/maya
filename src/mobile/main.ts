@@ -26,6 +26,7 @@ import { updates } from "../update";
 import { makeCardHistory } from "./card-history";
 import { chatTabShown } from "./chat-tab";
 import { initVoice } from "./voice";
+import { setEnterAddsLine } from "../keys";
 import { keepFocusedAboveKeyboard } from "./keyboard";
 import { closeOverlays, closeOverlaysOnTabTaps } from "./overlays";
 import { homeTab, MY_WORK_TAP, myWorkTabShown, openWorkTarget, workCounts } from "./mywork-tab";
@@ -39,6 +40,8 @@ import { activeColumn, columnWidth, columnsFor, openingColumn, renderStrip, rend
 
 setLocalMachine(false);
 setComposerOptions({ attachButton: true, keyboardHints: false, terminalKeys: true, builtinCommands: true });
+// Its on-screen keyboard's Enter adds a line; the Send button sends.
+setEnterAddsLine(true);
 // A session is a pane under the top bar, sized by the page, not a window to drag.
 setPanelResizable(false);
 

@@ -14,7 +14,7 @@ vi.mock("./live", () => ({
 }));
 
 import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
-import { comboLabel, defaultKeys, setKeyBindings } from "./keys";
+import { comboLabel, defaultKeys, setEnterAddsLine, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
 /** One rule of styles.css: the at-rules it sits in, its selectors and its declarations. */
@@ -798,6 +798,25 @@ describe("renderModal", () => {
       expect(h.onSend).toHaveBeenCalledWith("two");
     } finally {
       setKeyBindings(defaultKeys());
+    }
+  });
+
+  it("on the phone, adds a line on Enter and hints at the Send button", () => {
+    setEnterAddsLine(true);
+    try {
+      const h = handlers();
+      const el = renderModal({ card: base, turns: [], status: null, draft: "" }, h);
+      const ta = el.querySelector<HTMLTextAreaElement>("textarea")!;
+      expect(ta.placeholder).toContain("(tap Send to send");
+      ta.value = "two";
+      const ev = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+      ta.dispatchEvent(ev);
+      expect(ev.defaultPrevented).toBe(false);
+      expect(h.onSend).not.toHaveBeenCalled();
+      el.querySelector<HTMLButtonElement>("button[data-action=send]")!.click();
+      expect(h.onSend).toHaveBeenCalledWith("two");
+    } finally {
+      setEnterAddsLine(false);
     }
   });
 

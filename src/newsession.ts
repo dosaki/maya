@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { showToast } from "./toast";
 import { pending } from "./pending";
 import { openStarted } from "./nativeopen";
-import { composerKey, sendShortcut } from "./keys";
+import { composerKey, keyHint } from "./keys";
 import { hasLocalMachine, initialChoices, machineChoices, type MachineChoice, type MachineInfo } from "./machines";
 import { brainChoice, defaultAgent } from "./brain";
 import { renderTerminalPick } from "./terminalpick";
@@ -420,7 +420,7 @@ export function renderNewSession(m: NewSessionModel, h: NewSessionHandlers): HTM
   const ta = el("textarea", "modal__input");
   ta.name = "prompt";
   ta.rows = 5;
-  ta.placeholder = `What should this session do? (${sendShortcut()} to start)`;
+  ta.placeholder = `What should this session do? (${keyHint("start", "Start")})`;
   ta.value = m.prompt;
   promptLabel.append(ta);
 
@@ -569,7 +569,7 @@ function renderSendForm(m: NewSessionModel, target: Card, h: NewSessionHandlers)
   const ta = el("textarea", "modal__input");
   ta.name = "prompt";
   ta.rows = 5;
-  ta.placeholder = `What should this session do? (${sendShortcut()} to send)`;
+  ta.placeholder = `What should this session do? (${keyHint("send", "Send")})`;
   ta.value = m.prompt;
   promptLabel.append(ta);
   const send = el("button", "card__btn card__btn--primary", m.busy ? "Sending…" : "Send");

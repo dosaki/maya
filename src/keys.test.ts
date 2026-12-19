@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { addCombo, asKeyBindings, comboLabel, comboOf, composerKey, defaultKeys, removeCombo, sendShortcut, setKeyBindings } from "./keys";
+import { addCombo, asKeyBindings, comboLabel, comboOf, composerKey, defaultKeys, keyHint, removeCombo, sendShortcut, setEnterAddsLine, setKeyBindings } from "./keys";
 
 const original = navigator.userAgent;
 const pretend = (ua: string) => Object.defineProperty(navigator, "userAgent", { value: ua, configurable: true });
@@ -14,7 +14,10 @@ beforeEach(() => {
   setKeyBindings(defaultKeys());
 });
 
-afterEach(() => pretend(original));
+afterEach(() => {
+  pretend(original);
+  setEnterAddsLine(false);
+});
 
 describe("the default keys", () => {
   it("send on Enter, and make a new line on Option+Enter and ⌘+Enter on a Mac", () => {
@@ -126,6 +129,39 @@ describe("composerKey", () => {
     expect(input.value).toBe("name");
     composerKey(enter(), input, send);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("on the phone", () => {
+  it("leaves Enter in a text box to the box, so it adds a line and never sends", () => {
+    setEnterAddsLine(true);
+    setKeyBindings({ send: ["Enter", "Meta+Enter"], newLine: ["Alt+Enter"] });
+    const ta = document.createElement("textarea");
+    const send = vi.fn();
+    for (const ev of [enter(), enter({ metaKey: true }), enter({ altKey: true })]) {
+      composerKey(ev, ta, send);
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(send).not.toHaveBeenCalled();
+    expect(ta.value).toBe("");
+  });
+
+  it("still acts on Enter in a one-line field, which has no line to add", () => {
+    setEnterAddsLine(true);
+    const input = document.createElement("input");
+    const send = vi.fn();
+    const ev = enter();
+    composerKey(ev, input, send);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(ev.defaultPrevented).toBe(true);
+  });
+
+  it("hints at the button instead of a key", () => {
+    expect(keyHint("send", "Send")).toBe("↵ to send");
+    expect(keyHint("start", "Start")).toBe("↵ to start");
+    setEnterAddsLine(true);
+    expect(keyHint("send", "Send")).toBe("tap Send to send");
+    expect(keyHint("start", "Start")).toBe("tap Start to start");
   });
 });
 

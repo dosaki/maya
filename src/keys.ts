@@ -28,6 +28,18 @@ export function defaultKeys(): KeyBindings {
 
 let current: KeyBindings = defaultKeys();
 
+/**
+ * On the phone, Enter in a text box adds a line, whatever the keys say: its
+ * on-screen keyboard's Enter is the only way to start one, and Send is a
+ * button. A one-line field still acts on Enter, since it has no line to add.
+ */
+let enterAddsLine = false;
+
+/** Turns the phone's Enter on (the phone's page does, at start) or off. */
+export function setEnterAddsLine(on: boolean): void {
+  enterAddsLine = on;
+}
+
 /** The keys the boxes follow from now on. */
 export function setKeyBindings(keys: KeyBindings): void {
   current = keys;
@@ -60,6 +72,7 @@ export function comboOf(ev: KeyboardEvent): string | null {
  */
 export function composerKey(ev: KeyboardEvent, box: HTMLTextAreaElement | HTMLInputElement, send: () => void): void {
   if (ev.isComposing) return;
+  if (enterAddsLine && box instanceof HTMLTextAreaElement) return;
   const combo = comboOf(ev);
   if (!combo) return;
   if (current.send.includes(combo)) {
@@ -97,6 +110,11 @@ export function comboLabel(combo: string): string {
   }
   const meta = isWindows() ? "Win" : isLinux() ? "Super" : "Meta";
   return keys.map((k) => (k === "Meta" ? meta : k)).join("+");
+}
+
+/** How a box hints at sending: "↵ to send", or on the phone "tap Send to send", naming its `button`. */
+export function keyHint(verb: string, button: string): string {
+  return enterAddsLine ? `tap ${button} to ${verb}` : `${sendShortcut()} to ${verb}`;
 }
 
 /** The first Send combination, for hints such as "⌘↵ to send". */

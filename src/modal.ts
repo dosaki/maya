@@ -15,7 +15,7 @@ import type { Progress } from "./progress";
 import { capabilitiesOf, harnessBadge, type Capabilities } from "./harness";
 import { COMPACT_AT, STATE_LABEL, compactButton, prButton, prRef, remoteTitle, type AgentCommands, type Card, type CommandInfo, type Pick, type Turn, type ViewerTheme } from "./types";
 import { renderToolTurn, resetToolUi } from "./toolturn";
-import { composerKey, sendShortcut } from "./keys";
+import { composerKey, keyHint } from "./keys";
 import { attachSlashMenu, type SlashMenu } from "./slash";
 import { cachedCommands, commandsKey, rememberCommands } from "./slash-cache";
 import { costText, hasReset, stageFor, usageStrip, type Stage } from "./usage";
@@ -866,8 +866,8 @@ export function renderModal(m: ModalModel, h: ModalHandlers, nowMs: number = Dat
     // Promise only the terminal lines this agent takes (see `caps`).
     const runs = [caps.slashLines && "/commands", caps.shellLines && "!shell lines"].filter(Boolean).join(" and ");
     ta.placeholder = claude
-      ? `Message this session… (${sendShortcut()} to send, paste or drop files to attach; a /command or !shell line is typed into its terminal)`
-      : `Message this session… (${sendShortcut()} to send; typed into its terminal as one line${runs ? `, so ${runs} run there` : ""})`;
+      ? `Message this session… (${keyHint("send", "Send")}, paste or drop files to attach; a /command or !shell line is typed into its terminal)`
+      : `Message this session… (${keyHint("send", "Send")}; typed into its terminal as one line${runs ? `, so ${runs} run there` : ""})`;
     ta.value = m.draft;
     ta.rows = 3;
     const trySend = () => {
