@@ -1,3 +1,9 @@
+# 0.78.1
+
+## Fixed
+
+- When the conversation Maya saved to pick up again no longer exists, she now starts a fresh one at once. Before, she tried the missing conversation again every 30 seconds and never started.
+
 # 0.78.0
 
 ## New
