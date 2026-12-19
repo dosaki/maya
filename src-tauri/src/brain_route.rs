@@ -274,6 +274,15 @@ pub(crate) fn failed_resume(resumed: bool, turn_seen: bool, ran_ms: u64, since_f
     resumed && !turn_seen && (ran_ms < RESUME_GRACE_MS || since_first_message_ms.is_some_and(|m| m < RESUME_GRACE_MS))
 }
 
+/// Whether the end of a turn proves her session works, so that it is saved
+/// to resume: an ended turn always does, a failed one only in a fresh
+/// session. A resume of a conversation that is gone fails its turn and then
+/// exits (Claude Code reports "No conversation found" as a failed result);
+/// taken as proof, it would be saved again and resumed forever.
+pub(crate) fn proves_session(resumed: bool, failed: bool) -> bool {
+    !(resumed && failed)
+}
+
 /// The id to save her record with when her agent names her session
 /// (`Ready`): only once her first turn has saved one, and only when it
 /// names another (Antigravity relaunched on a conversation it could not
@@ -809,6 +818,14 @@ mod tests {
         assert!(!failed_resume(true, false, 10 * g, Some(g)));
         assert!(!failed_resume(true, true, 1_000, Some(1_000)), "a turn ended: it resumed");
         assert!(!failed_resume(false, false, 1_000, Some(1_000)), "a fresh session that dies is a plain exit");
+    }
+
+    #[test]
+    fn a_failed_turn_proves_a_fresh_session_but_not_a_resumed_one() {
+        assert!(proves_session(false, false), "an ended turn proves a fresh session");
+        assert!(proves_session(true, false), "an ended turn proves a resumed session");
+        assert!(proves_session(false, true), "a fresh session's failed turn (a stop, an API error) still proves it");
+        assert!(!proves_session(true, true), "a resume of a conversation that is gone fails its turn, then exits");
     }
 
     #[test]
