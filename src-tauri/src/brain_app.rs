@@ -595,7 +595,8 @@ fn on_event(app: &AppHandle, generation: u64, e: Event) -> bool {
             Event::TurnEnded { context_tokens, .. } | Event::TurnFailed { context_tokens } => {
                 // Her first turn proves the session: only now is it saved to
                 // resume, and a fresh start explained.
-                if !std::mem::replace(&mut b.turn_seen, true) {
+                let failed = matches!(e, Event::TurnFailed { .. });
+                if brain_route::proves_session(b.resumed, failed) && !std::mem::replace(&mut b.turn_seen, true) {
                     match b.session_id.clone().or_else(|| b.assumed_id.clone()) {
                         Some(id) => save_record(&b, id),
                         None => log::line("brain", "her session has no id to save"),
