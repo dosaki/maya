@@ -1,3 +1,10 @@
+# 0.79.0
+
+## New
+
+- In a session's view, Attach and Stop are now icons (a paperclip and a square) in a column beside the message box, Attach above Stop. Stop keeps its place even when there is nothing to stop, so the box no longer changes width when a turn starts or ends.
+- On the phone, Enter in a message box now starts a new line. Tap Send to send, as the hint in the box now says. In a one-line field, such as a folder path, Enter still acts.
+
 # 0.78.1
 
 ## Fixed
