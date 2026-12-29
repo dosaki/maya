@@ -227,7 +227,7 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
   const swap: SwapHandle | null = opts.format
     ? attachSwap(term, {
         imageUrl: (src) => (opts.sessionId ? sessionImageUrl(opts.sessionId, src) : null),
-        onLog: (text) => void invoke("log_line", { source: "swap", text }).catch(() => undefined),
+        onLog: (text) => void invoke("log_line", { text }).catch(() => undefined),
         // Maya's keys still work while text is selected in a cover.
         appKey: ownKey,
       })
@@ -243,6 +243,8 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
   const openLink = (e: MouseEvent) => {
     const a = e.target instanceof Element ? e.target.closest(".swap-layer a[href]") : null;
     if (!a) return;
+    // A picture inside a link opens swap's pop-over, not the link.
+    if (e.target instanceof HTMLImageElement && e.target.closest(".swap-body")) return;
     // Swap's "Load image" button inside a link has already stopped the click.
     const handled = e.defaultPrevented;
     e.preventDefault();

@@ -656,10 +656,11 @@ fn log_lines() -> Vec<log::Line> {
     log::lines()
 }
 
-/// Adds a line from the page to the log, under its own source.
+/// Adds a line from swap, the formatted-replies page code, to the log; the
+/// source is fixed, so the page cannot name its own.
 #[tauri::command(async)]
-fn log_line(source: String, text: String) {
-    log::line(&source, log::clip(&text, 500));
+fn log_line(text: String) {
+    log::line("swap", log::page_text(&text));
 }
 
 /// Forgets the lines shown on the Debug tab; the file keeps everything.

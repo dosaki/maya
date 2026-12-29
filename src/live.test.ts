@@ -891,6 +891,25 @@ describe("covers", () => {
     expect(calls("open_url")).toEqual([]);
   });
 
+  it("leaves a linked picture to swap's pop-over, and still opens the link's text", () => {
+    const h = host();
+    mountLive(h, { pid: 1 }, { sessionId: "s", format: true });
+    const { a, inner } = coverLink(h);
+    const body = document.createElement("div");
+    body.className = "swap-body";
+    const img = document.createElement("img");
+    a.parentElement!.append(body);
+    body.append(a);
+    a.append(img);
+    invoke.mockClear();
+    const ev = new MouseEvent("click", { bubbles: true, cancelable: true });
+    img.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(false);
+    expect(calls("open_url")).toEqual([]);
+    inner.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(calls("open_url")).toEqual([["open_url", { url: "https://example.com/a" }]]);
+  });
+
   it("opens no cover link when the terminal does not format, or after dispose", () => {
     const h = host();
     mountLive(h, { pid: 1 }, { format: false });
@@ -910,7 +929,7 @@ describe("covers", () => {
     mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
     invoke.mockClear();
     swapOpts().onLog!("covered u1:0");
-    expect(calls("log_line")).toEqual([["log_line", { source: "swap", text: "covered u1:0" }]]);
+    expect(calls("log_line")).toEqual([["log_line", { text: "covered u1:0" }]]);
   });
 
   it("raw_shortcut_toggles", async () => {
