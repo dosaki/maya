@@ -653,6 +653,24 @@ pub fn session_history(l: &Local, session_id: &str) -> Result<Vec<transcript::Tu
     }
 }
 
+/// The text Claude wrote in the session's last turns, for the viewer's reply
+/// covers; with `after`, only the replies after that id. Empty for a session
+/// that is not a local Claude one (foreign or OpenCode server).
+pub fn session_replies(l: &Local, session_id: &str, after: Option<&str>) -> Result<Vec<transcript::Reply>, String> {
+    if server_card(l, session_id, false)?.is_some() {
+        return Ok(vec![]);
+    }
+    let path = {
+        let store = l.store.lock().unwrap();
+        if store.foreign(session_id).is_some() {
+            return Ok(vec![]);
+        }
+        let s = store.session(session_id).ok_or("Session is no longer running.")?;
+        store.transcript_path_for(&s)
+    };
+    Ok(transcript::replies_after(transcript::read_replies(&path, transcript::MAX_REPLIES), after))
+}
+
 /// A session's history as a reply to another machine: tool output and
 /// diffs cut to `transcript::REMOTE_OUTPUT_LINES` lines.
 pub fn remote_history(l: &Local, session_id: &str) -> Result<Vec<transcript::Turn>, String> {
@@ -672,7 +690,11 @@ pub fn remote_image(l: &Local, session_id: &str, link: &str) -> Result<crate::im
     let turns = session_history(l, session_id)?;
     let said = turns.iter().filter(|t| matches!(t.kind, transcript::TurnKind::Assistant | transcript::TurnKind::Peer)).map(|t| t.text.as_str());
     if !crate::image::mentioned(said, link) {
-        return Err(crate::image::NOT_MENTIONED.into());
+        // A Claude session's replies reach further back than its history turns.
+        let replies = session_replies(l, session_id, None)?;
+        if !crate::image::mentioned(replies.iter().map(|r| r.text.as_str()), link) {
+            return Err(crate::image::NOT_MENTIONED.into());
+        }
     }
     session_image(l, session_id, link)
 }
@@ -2787,6 +2809,32 @@ mod tests {
     }
 
     #[test]
+    fn session_replies_is_empty_for_a_foreign_session() {
+        let line = serde_json::json!({"type":"assistant","uuid":"u1","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}});
+        let (_d, store, _p) = store_with_codex(&format!("{line}\n"));
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert_eq!(session_replies(&l, "c1", None), Ok(vec![]));
+    }
+
+    #[test]
+    fn session_replies_reads_a_claude_session_and_errs_when_it_is_gone() {
+        let (_d, store) = store_with_session("s1", 4242);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert_eq!(session_replies(&l, "nope", None), Err("Session is no longer running.".into()));
+        let s = store.lock().unwrap().session("s1").unwrap();
+        let path = store.lock().unwrap().transcript_path_for(&s);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let line = serde_json::json!({"type":"assistant","uuid":"u1","cwd":"/w","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}});
+        std::fs::write(&path, format!("{line}\n")).unwrap();
+        let got = session_replies(&l, "s1", None).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "u1:0");
+        assert!(session_replies(&l, "s1", Some("u1:0")).unwrap().is_empty());
+    }
+
+    #[test]
     fn a_peer_message_in_the_history_stays_a_peer_turn() {
         let (_d, store) = store_with_session("s1", 4242);
         let s = store.lock().unwrap().session("s1").unwrap();
@@ -2813,7 +2861,8 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let lines: Vec<String> = turns
             .iter()
-            .map(|(role, text)| serde_json::json!({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string())
+            .enumerate()
+            .map(|(i, (role, text))| serde_json::json!({"type": role, "uuid": format!("u{i}"), "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string())
             .collect();
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         (repo, d, store)
@@ -2827,6 +2876,32 @@ mod tests {
         assert!(remote_image(&l, "s1", "chart.png").is_ok());
         assert_eq!(remote_image(&l, "s1", "other.png"), Err(crate::image::NOT_MENTIONED.into()));
         assert!(session_image(&l, "s1", "other.png").is_ok(), "this machine's own page needs no mention");
+    }
+
+    #[test]
+    fn remote_image_serves_a_picture_named_only_in_an_older_reply() {
+        let mut turns: Vec<(String, String)> = vec![("assistant".into(), "ANCHOR".into())];
+        for i in 0..35 {
+            turns.push(("user".into(), format!("q{i}")));
+            turns.push(("assistant".into(), format!("a{i}")));
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let png = repo.path().join("a.png");
+        std::fs::write(&png, PNG_BYTES).unwrap();
+        turns[0].1 = format!("Here: ![a]({})", png.to_string_lossy());
+        let refs: Vec<(&str, &str)> = turns.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
+        let (_r, _d, store) = image_session(&refs);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert!(remote_image(&l, "s1", &png.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn remote_image_still_refuses_a_picture_named_nowhere() {
+        let (_r, _d, store) = image_session(&[("assistant", "no pictures here"), ("assistant", "![c](chart.png)")]);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert_eq!(remote_image(&l, "s1", "other.png"), Err(crate::image::NOT_MENTIONED.into()));
     }
 
     #[test]

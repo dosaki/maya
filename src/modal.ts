@@ -20,7 +20,7 @@ import { attachSlashMenu, type SlashMenu } from "./slash";
 import { cachedCommands, commandsKey, rememberCommands } from "./slash-cache";
 import { costText, hasReset, stageFor, usageStrip, type Stage } from "./usage";
 import { renderAnsi } from "./ansi";
-import type { LiveHandle, LiveTarget } from "./live";
+import type { LiveHandle, LiveOptions, LiveTarget, Reply } from "./live";
 import { EXTRA_KEYS, type ExtraKey } from "./livekeys";
 import { folderName } from "./nativeopen";
 
@@ -66,6 +66,17 @@ export function viewerTheme(): ViewerTheme {
  */
 export function isLive(card: Card, theme: ViewerTheme | undefined): boolean {
   return theme === "terminal" && !!card.native && (!card.machine || !!card.live);
+}
+
+let formatReplies = true;
+
+/** Whether a live Claude terminal covers finished replies with rendered Markdown; applies to the next terminal that opens. */
+export function formatsTerminalReplies(): boolean {
+  return formatReplies;
+}
+
+export function setFormatTerminalReplies(on: boolean): void {
+  formatReplies = on;
 }
 
 /** Sets the viewer's look; an open panel is redrawn at once. */
@@ -682,12 +693,18 @@ function statusFoot(card: Card, nowMs: number): HTMLElement {
   return foot;
 }
 
-/** The phone's row of extra keys under the live terminal: the keys its on-screen keyboard cannot send. */
+/**
+ * The phone's row of extra keys under the live terminal: the keys its
+ * on-screen keyboard cannot send. Raw starts hidden: it shows once the
+ * terminal mounted there formats (see `syncLive`).
+ */
 function renderLiveKeys(h: ModalHandlers): HTMLElement {
   const row = el("div", "modal__keys");
   for (const [key, label] of EXTRA_KEYS) {
     const button = el("button", "card__btn", label);
     button.type = "button";
+    button.dataset.key = key;
+    if (key === "raw") button.hidden = true;
     // Taking no focus, the terminal keeps it and the keyboard stays up.
     button.addEventListener("pointerdown", (e) => e.preventDefault());
     button.addEventListener("mousedown", (e) => e.preventDefault());
@@ -1044,7 +1061,10 @@ export function makeSendGuard(send: (text: string) => Promise<void>, lock: { inF
  * `fallback`: the timer that reads a working session's history now and then,
  * and `shown`, which does it at once when the page is shown again.
  */
-let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
+/** A mounted live terminal, with how far its session's replies were fetched. */
+type LiveMount = { el: HTMLElement; handle: LiveHandle; after: string | null; fetching: boolean; again?: boolean };
+
+let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: LiveMount; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
 /** Numbers each history read, so an older answer never replaces a newer one. */
 let historyReads = 0;
 let progress: Progress | null = null;
@@ -1135,17 +1155,21 @@ let liveCode: Promise<typeof import("./live")> | null = null;
 /**
  * Mounts a live terminal in `el` once its code has loaded. A handle
  * disposed before then, or an element gone from the page, mounts nothing;
- * a focus asked for meanwhile is given once it mounts.
+ * a focus asked for meanwhile is given once it mounts, and replies given
+ * meanwhile reach it then.
  */
-function mountLater(el: HTMLElement, target: LiveTarget): LiveHandle {
+export function mountLater(el: HTMLElement, target: LiveTarget, opts: LiveOptions): LiveHandle {
   let handle: LiveHandle | null = null;
   let disposed = false;
   let focus = false;
+  let early: Reply[] = [];
   liveCode ??= import("./live");
   liveCode
     .then(({ mountLive }) => {
       if (disposed || !el.isConnected) return;
-      handle = mountLive(el, target);
+      handle = mountLive(el, target, opts);
+      if (early.length) handle.addReplies(early);
+      early = [];
       if (focus) handle.focus();
     })
     .catch((e) => {
@@ -1165,6 +1189,14 @@ function mountLater(el: HTMLElement, target: LiveTarget): LiveHandle {
     press(key) {
       handle?.press(key);
     },
+    addReplies(replies) {
+      if (handle) handle.addReplies(replies);
+      else if (opts.format && !disposed) early.push(...replies);
+    },
+    toggleRaw() {
+      handle?.toggleRaw();
+    },
+    formats: opts.format,
   };
 }
 
@@ -1183,8 +1215,46 @@ function syncLive(host: HTMLElement, focus: boolean): void {
   const card = current.model.card;
   // A session on another Maya is reached by its id, through the main.
   const target: LiveTarget = card.machine ? { session: card.sessionId, remote: true } : { pid: card.pid };
-  if (el && !current.live) current.live = { el, handle: mountLater(el, target) };
+  if (el && !current.live) {
+    const format = card.harness === "claude-code" && formatsTerminalReplies();
+    current.live = { el, handle: mountLater(el, target, { sessionId: card.sessionId, format }), after: null, fetching: false };
+    void loadReplies(current.live);
+  }
+  // The phone's Raw key shows only over a terminal that formats.
+  const rawButton = host.querySelector<HTMLButtonElement>('.modal__keys [data-key="raw"]');
+  if (rawButton) rawButton.hidden = !current.live?.handle.formats;
   if (focus) current.live?.handle.focus();
+}
+
+/**
+ * Fetches the replies a formatting terminal has not got yet and hands them
+ * over. A failed fetch (an older Maya, a timeout, the session gone) changes
+ * nothing, so the next one asks from the same place; an answer for a
+ * terminal that is no longer the open one is dropped.
+ */
+async function loadReplies(mount: LiveMount): Promise<void> {
+  if (!mount.handle.formats || current?.live !== mount) return;
+  // One fetch at a time; a request meanwhile is asked again once it ends, since it may name replies written after the fetch began.
+  if (mount.fetching) {
+    mount.again = true;
+    return;
+  }
+  const sessionId = current.model.card.sessionId;
+  mount.fetching = true;
+  try {
+    const got = await invoke<Reply[]>("session_replies", { sessionId, after: mount.after });
+    if (current?.live !== mount || !Array.isArray(got) || !got.length) return;
+    mount.after = got[got.length - 1].id;
+    mount.handle.addReplies(got);
+  } catch {
+    // Nothing changes on screen; the next refresh asks again.
+  } finally {
+    mount.fetching = false;
+    if (mount.again) {
+      mount.again = false;
+      if (current?.live === mount) void loadReplies(mount);
+    }
+  }
 }
 
 /**
@@ -1449,6 +1519,7 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
   if (!current) return;
   const { card } = current.model;
   current.lastFetchAt = Date.now();
+  if (current.live) void loadReplies(current.live);
   const read = ++historyReads;
   let turns: Turn[];
   let failed = false;
@@ -1627,7 +1698,8 @@ export function openTermViewer(term: number, dir: string): void {
     if (e.key === "Escape" && !(e.target instanceof Element && e.target.closest(".modal__live"))) closeModal();
   };
   document.addEventListener("keydown", keyHandler);
-  const handle = mountLater(host.querySelector<HTMLElement>(".modal__live")!, { term });
+  // A session just started has no card yet, so no harness: its terminal never formats.
+  const handle = mountLater(host.querySelector<HTMLElement>(".modal__live")!, { term }, { format: false });
   bare = { handle, keyHandler };
   handle.focus();
 }

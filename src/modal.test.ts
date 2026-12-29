@@ -4,16 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
-const live = vi.hoisted(() => ({ mounts: [] as { host: HTMLElement; pid?: number; term?: number; session?: string; remote?: boolean; dispose: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn>; press: ReturnType<typeof vi.fn> }[] }));
+type LiveOpts = { sessionId?: string; format: boolean };
+const live = vi.hoisted(() => ({ mounts: [] as { host: HTMLElement; pid?: number; term?: number; session?: string; remote?: boolean; opts: LiveOpts; formats: boolean; dispose: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn>; press: ReturnType<typeof vi.fn>; addReplies: ReturnType<typeof vi.fn>; toggleRaw: ReturnType<typeof vi.fn> }[] }));
 vi.mock("./live", () => ({
-  mountLive: (host: HTMLElement, target: { pid?: number; term?: number; session?: string; remote?: boolean }) => {
-    const m = { host, pid: target.pid, term: target.term, session: target.session, remote: target.remote, dispose: vi.fn(), focus: vi.fn(), press: vi.fn() };
+  mountLive: (host: HTMLElement, target: { pid?: number; term?: number; session?: string; remote?: boolean }, opts: LiveOpts) => {
+    const m = { host, pid: target.pid, term: target.term, session: target.session, remote: target.remote, opts, formats: opts?.format ?? false, dispose: vi.fn(), focus: vi.fn(), press: vi.fn(), addReplies: vi.fn(), toggleRaw: vi.fn() };
     live.mounts.push(m);
     return m;
   },
 }));
 
-import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
+import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, mountLater, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
 import { comboLabel, defaultKeys, setEnterAddsLine, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
@@ -1769,8 +1770,42 @@ describe("a Native session's live terminal", () => {
     await openModal({ ...native, machine: "desk", live: true });
     await flush();
     expect(live.mounts.map((m) => [m.session, m.remote, m.pid])).toEqual([["n1", true, undefined]]);
+    expect(live.mounts[0].opts.sessionId).toBe("n1");
     closeModal();
     setViewerTheme("chat");
+  });
+
+  it("mountLater hands the terminal its options, and replies given before it loads reach it once it mounts", async () => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    const handle = mountLater(el, { pid: 3 }, { sessionId: "s", format: true });
+    // Known before the terminal's code loads: the phone's Raw key follows it.
+    expect(handle.formats).toBe(true);
+    const reply = { id: "u1:0", text: "**hi**", cwd: "/p", agent: "claude" as const };
+    handle.addReplies([reply]);
+    await flush();
+    const m = live.mounts[live.mounts.length - 1];
+    expect(m.opts).toEqual({ sessionId: "s", format: true });
+    expect(m.addReplies).toHaveBeenCalledWith([reply]);
+    handle.addReplies([{ ...reply, id: "u2:0" }]);
+    expect(m.addReplies).toHaveBeenLastCalledWith([{ ...reply, id: "u2:0" }]);
+    handle.toggleRaw();
+    expect(m.toggleRaw).toHaveBeenCalledTimes(1);
+    handle.dispose();
+    el.remove();
+
+    // A terminal that does not format keeps nothing for later.
+    const plainEl = document.createElement("div");
+    document.body.append(plainEl);
+    const plain = mountLater(plainEl, { pid: 4 }, { format: false });
+    expect(plain.formats).toBe(false);
+    plain.addReplies([reply]);
+    await flush();
+    const p = live.mounts[live.mounts.length - 1];
+    expect(p.opts).toEqual({ format: false });
+    expect(p.addReplies).not.toHaveBeenCalled();
+    plain.dispose();
+    plainEl.remove();
   });
 
   it("the phone's live viewer shows the extra keys and they type", async () => {
@@ -1782,7 +1817,10 @@ describe("a Native session's live terminal", () => {
       const panel = host().querySelector(".modal__panel")!;
       expect([...panel.children].map((c) => c.className)).toEqual(["modal__head", "modal__reply", "modal__live modal__live--remote", "modal__keys", "modal__statusline modal__statusline--foot"]);
       const buttons = [...host().querySelectorAll<HTMLButtonElement>(".modal__keys button")];
-      expect(buttons.map((b) => b.textContent)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→"]);
+      expect(buttons.map((b) => b.textContent)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→", "Raw"]);
+      // Raw shows only over a terminal that formats Claude's replies; this one does.
+      expect(live.mounts[0].formats).toBe(true);
+      expect(buttons.filter((b) => b.hidden)).toEqual([]);
       // Pressing a key keeps the terminal's focus, so the keyboard stays up.
       const down = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
       buttons[2].dispatchEvent(down);
@@ -1794,6 +1832,7 @@ describe("a Native session's live terminal", () => {
       await flush();
       host().querySelectorAll<HTMLButtonElement>(".modal__keys button")[0].click();
       expect(live.mounts[0].press).toHaveBeenLastCalledWith("esc");
+      expect(host().querySelector<HTMLButtonElement>('.modal__keys [data-key="raw"]')!.hidden).toBe(false);
       expect(live.mounts).toHaveLength(1);
       closeModal();
       // Only a live viewer has them.
@@ -1806,6 +1845,145 @@ describe("a Native session's live terminal", () => {
       setViewerTheme("chat");
     }
     expect(css(".modal__keys")).toMatchObject({ display: "flex", "overflow-x": "auto" });
+  });
+
+  describe("feeding the terminal its session's replies", () => {
+    const r = (id: string) => ({ id, text: `text ${id}`, cwd: "/x" });
+    const asked = () => invoke.mock.calls.filter((c) => c[0] === "session_replies").map((c) => c[1]);
+    let answer: (cmd: string, args?: unknown) => unknown;
+    beforeEach(() => {
+      answer = () => [r("u1:0"), r("u1:1")];
+      invoke.mockImplementation((cmd: string, args?: unknown) => (cmd === "session_history" ? Promise.resolve(turns) : cmd === "session_replies" ? Promise.resolve(answer(cmd, args)) : Promise.resolve(null)));
+      setViewerTheme("terminal");
+    });
+    afterEach(async () => {
+      closeModal();
+      setViewerTheme("chat");
+      const { setFormatTerminalReplies } = await import("./modal");
+      setFormatTerminalReplies(true);
+    });
+
+    it("fetches_replies_when_the_terminal_mounts", async () => {
+      await openModal(native);
+      await flush();
+      expect(asked()[0]).toEqual({ sessionId: "n1", after: null });
+      expect(live.mounts[0].opts).toMatchObject({ sessionId: "n1", format: true });
+      expect(live.mounts[0].addReplies).toHaveBeenCalledWith([r("u1:0"), r("u1:1")]);
+    });
+
+    it("refetches_after_the_last_reply", async () => {
+      await openModal(native);
+      await flush();
+      answer = () => [r("u2:0")];
+      refreshModal([{ ...native, state: "working", stateSince: 9 }]);
+      await flush();
+      expect(asked()[asked().length - 1]).toEqual({ sessionId: "n1", after: "u1:1" });
+      expect(live.mounts[0].addReplies).toHaveBeenLastCalledWith([r("u2:0")]);
+      // Nothing new keeps the cursor where it was.
+      answer = () => [];
+      refreshModal([{ ...native, state: "idle", stateSince: 10 }]);
+      await flush();
+      refreshModal([{ ...native, state: "working", stateSince: 11 }]);
+      await flush();
+      expect(asked()[asked().length - 1]).toEqual({ sessionId: "n1", after: "u2:0" });
+    });
+
+    it("no_fetch_for_codex_or_with_the_setting_off", async () => {
+      await openModal({ ...native, harness: "codex" });
+      await flush();
+      expect(live.mounts[0].opts.format).toBe(false);
+      closeModal();
+      const { setFormatTerminalReplies } = await import("./modal");
+      setFormatTerminalReplies(false);
+      await openModal(native);
+      await flush();
+      expect(live.mounts[1].opts.format).toBe(false);
+      refreshModal([{ ...native, state: "working", stateSince: 9 }]);
+      await flush();
+      expect(asked()).toEqual([]);
+    });
+
+    it("old_session_replies_never_reach_a_new_session", async () => {
+      let release: (v: unknown) => void = () => {};
+      const first = new Promise((res) => (release = res));
+      let calls = 0;
+      answer = () => (calls++ === 0 ? first : [r("v1:0")]);
+      await openModal(native);
+      await flush();
+      closeModal();
+      await openModal({ ...native, sessionId: "n2", pid: 43 });
+      await flush();
+      release([r("old:0")]);
+      await flush();
+      expect(asked().slice(0, 2)).toEqual([
+        { sessionId: "n1", after: null },
+        { sessionId: "n2", after: null },
+      ]);
+      expect(asked().filter((a) => (a as { sessionId: string }).sessionId === "n1")).toHaveLength(1);
+      expect(live.mounts[0].addReplies).not.toHaveBeenCalled();
+      expect(live.mounts[1].addReplies).toHaveBeenCalledWith([r("v1:0")]);
+    });
+
+    it("a_failed_fetch_changes_nothing_and_retries", async () => {
+      let fail = true;
+      answer = () => (fail ? Promise.reject(new Error("timeout")) : [r("u1:0")]);
+      await openModal(native);
+      await flush();
+      expect(live.mounts[0].addReplies).not.toHaveBeenCalled();
+      expect(host().querySelector(".modal__status--error, .modal__banner")).toBeNull();
+      fail = false;
+      refreshModal([{ ...native, state: "working", stateSince: 9 }]);
+      await flush();
+      expect(asked().slice(0, 2)).toEqual([
+        { sessionId: "n1", after: null },
+        { sessionId: "n1", after: null },
+      ]);
+      expect(live.mounts[0].addReplies).toHaveBeenCalledWith([r("u1:0")]);
+    });
+
+    it("asks again for replies it was too busy to fetch, with the cursor as it stands", async () => {
+      for (const rejects of [false, true]) {
+        let release: (v: unknown) => void = () => {};
+        let fail: (e: unknown) => void = () => {};
+        const first = new Promise((res, rej) => ((release = res), (fail = rej)));
+        let calls = 0;
+        answer = () => (calls++ === 0 ? first : []);
+        invoke.mockClear();
+        await openModal(native);
+        await flush();
+        expect(asked()).toHaveLength(1);
+        refreshModal([{ ...native, state: "working", stateSince: 9 }]);
+        await flush();
+        expect(asked()).toHaveLength(1);
+        if (rejects) fail(new Error("timeout"));
+        else release([r("u1:0"), r("u1:1")]);
+        await flush();
+        expect(asked()[1]).toEqual({ sessionId: "n1", after: rejects ? null : "u1:1" });
+        closeModal();
+      }
+    });
+
+    it("shows the phone's Raw key only over a terminal that formats", async () => {
+      setComposerOptions({ terminalKeys: true });
+      try {
+        const raw = () => host().querySelector<HTMLButtonElement>('.modal__keys [data-key="raw"]')!;
+        await openModal({ ...native, machine: "desk", live: true });
+        await flush();
+        expect(raw().hidden).toBe(false);
+        closeModal();
+        await openModal({ ...native, machine: "desk", live: true, harness: "codex" });
+        await flush();
+        expect(raw().hidden).toBe(true);
+        closeModal();
+        const { setFormatTerminalReplies } = await import("./modal");
+        setFormatTerminalReplies(false);
+        await openModal({ ...native, machine: "desk", live: true });
+        await flush();
+        expect(raw().hidden).toBe(true);
+      } finally {
+        setComposerOptions({ terminalKeys: false });
+      }
+    });
   });
 
   it("Escape inside the live terminal does not close the viewer", async () => {
@@ -1853,6 +2031,8 @@ describe("the viewer of a Native session with no card yet", () => {
     await flush();
     expect(host().querySelector(".modal__title")?.textContent).toBe("eye");
     expect(live.mounts.map((m) => [m.term, m.pid])).toEqual([[9, undefined]]);
+    // A session with no card yet has no harness: its terminal never formats.
+    expect(live.mounts[0].opts).toEqual({ format: false });
     expect(live.mounts[0].host).toBe(host().querySelector(".modal__live"));
     expect(live.mounts[0].focus).toHaveBeenCalled();
     // Escape inside the terminal is the program's.
@@ -2054,5 +2234,16 @@ describe("renaming a session in the viewer", () => {
     finish(null);
     await vi.advanceTimersByTimeAsync(0);
     expect(host().querySelector(".modal__status")?.textContent).toContain("Renamed to new-name");
+  });
+});
+
+describe("formatting terminal replies", () => {
+  it("is on until set off", async () => {
+    const { formatsTerminalReplies, setFormatTerminalReplies } = await import("./modal");
+    expect(formatsTerminalReplies()).toBe(true);
+    setFormatTerminalReplies(false);
+    expect(formatsTerminalReplies()).toBe(false);
+    setFormatTerminalReplies(true);
+    expect(formatsTerminalReplies()).toBe(true);
   });
 });

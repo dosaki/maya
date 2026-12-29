@@ -10,9 +10,9 @@ use crate::listener::{self, Interpreted, VoiceContext};
 use crate::net::client::{pair_with, reconnect, reply_with_attachments, ClientHandle, ClientNotify, Executor, RequestLane, NOT_PAIRED, REMOVED};
 use crate::net::promote;
 use crate::net::merge;
-use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_IMAGES, CAP_LEAD, CAP_PICK_TERMINAL, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
+use crate::net::protocol::{CommandKind, Down, Request, CAP_ASK_BRAIN, CAP_CUSTOM_AGENTS, CAP_CUSTOM_RESUME, CAP_FOLLOW, CAP_IMAGES, CAP_LEAD, CAP_PICK_TERMINAL, CAP_REPLIES, CAP_ROUTINES, CAP_TERMINAL, CAP_WORK, CAP_WORKTREE};
 use maya_core::net::live::LiveTerms;
-use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_images, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
+use maya_core::net::routing::{agent_of, agents_reply, check_remote_agent, check_remote_commands, check_remote_images, check_remote_replies, check_remote_resume, check_remote_start, check_remote_terminal, check_remote_worktree, target_of, Target, ROUTE_TIMEOUT};
 use crate::net::server::{send_command_with, start_with, ServerHandle};
 use crate::net::AssistantLink;
 use crate::config::{self, NetworkRole};
@@ -744,6 +744,9 @@ pub fn serve_request(app: &AppHandle, machine: Option<&str>, request: Request) -
                     if matches!(kind, CommandKind::Image { .. }) {
                         check_remote_images(&crate::remote_boards(&state), &m)?;
                     }
+                    if matches!(kind, CommandKind::Replies { .. }) {
+                        check_remote_replies(&crate::remote_boards(&state), &m)?;
+                    }
                     send_command(app, &m, kind, ROUTE_TIMEOUT)
                 }
                 None => execute(app, kind),
@@ -841,12 +844,13 @@ pub fn execute(app: &AppHandle, kind: CommandKind) -> Result<Option<Value>, Stri
         CommandKind::AskBrain { question } => crate::brain_ask::answer(app, &question),
         CommandKind::Routine { op } => crate::routines_app::serve(app, op),
         CommandKind::Image { session, path } => to_data(actions::remote_image(&l, &session, &path)?),
+        CommandKind::Replies { session, after } => to_data(actions::session_replies(&l, &session, after.as_deref())?),
     }
 }
 
 /// What an assistant offers the main to ask of it.
 fn caps_list() -> Vec<String> {
-    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into(), CAP_ROUTINES.into(), CAP_IMAGES.into()]
+    vec![CAP_FOLLOW.into(), CAP_LEAD.into(), CAP_WORKTREE.into(), CAP_TERMINAL.into(), CAP_PICK_TERMINAL.into(), CAP_ASK_BRAIN.into(), CAP_WORK.into(), CAP_CUSTOM_AGENTS.into(), CAP_CUSTOM_RESUME.into(), CAP_ROUTINES.into(), CAP_IMAGES.into(), CAP_REPLIES.into()]
 }
 
 /// An image another Maya asks of this machine's Chat: only one a reply of
@@ -869,6 +873,11 @@ mod tests {
         assert!(caps_list().contains(&CAP_WORK.to_string()), "the main sends it My Work");
         assert!(caps_list().contains(&CAP_CUSTOM_AGENTS.to_string()), "it starts its custom agents");
         assert!(caps_list().contains(&CAP_CUSTOM_RESUME.to_string()), "it resumes with its custom agents");
+    }
+
+    #[test]
+    fn an_assistant_offers_replies() {
+        assert!(caps_list().contains(&CAP_REPLIES.to_string()));
     }
 
     #[test]

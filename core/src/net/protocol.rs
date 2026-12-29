@@ -62,6 +62,10 @@ pub const CAP_ROUTINES: &str = "routines";
 /// in `welcome.caps`: it answers `Request::ChatImage`. Nothing sends either to
 /// a Maya that did not announce it.
 pub const CAP_IMAGES: &str = "images";
+/// From an assistant in `hello`: it answers `CommandKind::Replies`. From a
+/// main in `welcome.caps`: it answers a phone's `Replies`. Nothing sends one
+/// to a Maya that did not announce it.
+pub const CAP_REPLIES: &str = "replies";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +320,10 @@ pub enum CommandKind {
     /// An image file a session's reply names, read on the session's machine and
     /// answered as `image::ImageData`; sent only to a Maya with `CAP_IMAGES`.
     Image { session: String, path: String },
+    /// The recent replies of a session (`transcript::Reply`s, oldest first),
+    /// only those after `after` when it names one in the window; sent only to
+    /// a Maya with `CAP_REPLIES`.
+    Replies { session: String, after: Option<String> },
     /// The slash commands the session's agent offers there: the machine-wide
     /// ones plus its project's.
     ListCommands { session: String },
@@ -504,6 +512,16 @@ mod tests {
         let image = CommandKind::Image { session: "s1".into(), path: "/x/a.png".into() };
         let up = Up::Request { id: 2, machine: Some("laptop".into()), request: Request::Command(image) };
         assert_eq!(decode_up(&encode(&up)).unwrap(), up);
+    }
+
+    #[test]
+    fn replies_commands_round_trip_and_the_cap_is_named() {
+        assert_eq!(CAP_REPLIES, "replies");
+        for after in [None, Some("u1:0".to_string())] {
+            let replies = CommandKind::Replies { session: "s1".into(), after };
+            let up = Up::Request { id: 3, machine: Some("laptop".into()), request: Request::Command(replies) };
+            assert_eq!(decode_up(&encode(&up)).unwrap(), up);
+        }
     }
 
     #[test]

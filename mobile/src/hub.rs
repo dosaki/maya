@@ -11,7 +11,7 @@ use maya_core::model::Card;
 use maya_core::net::identity::{self, Keypair};
 use maya_core::net::client::{check_pair_args, pair_with, reconnect, ClientHandle, ClientNotify, Executor, RequestLane, NOT_CONNECTED, NOT_PAIRED, NO_SUCH_TERMINAL, REMOVED, REQUEST_TIMEOUT};
 use maya_core::net::live::{FrameSink, TermEvent, TermFrame};
-use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_IMAGES, CAP_MIRROR, CAP_ROUTINES, CAP_WORK, DEFAULT_PORT};
+use maya_core::net::protocol::{new_id, CommandKind, Request, Up, CAP_CHAT, CAP_FOLLOW, CAP_IMAGES, CAP_MIRROR, CAP_REPLIES, CAP_ROUTINES, CAP_WORK, DEFAULT_PORT};
 use maya_core::net::routing::MachineInfo;
 use maya_core::remembered::{self, RememberedRow, ResumeOutcome};
 use maya_core::net::{AssistantLink, MirrorAccess, NetworkStatus};
@@ -259,6 +259,8 @@ pub struct Hub {
     pub(crate) requested: Mutex<Vec<Request>>,
     /// The joined main's `welcome` listed `CAP_IMAGES`: only then is a `ChatImage` sent.
     main_images: AtomicBool,
+    /// The joined main's `welcome` listed `CAP_REPLIES`: only then is a session's replies asked.
+    main_replies: AtomicBool,
 }
 
 /// Whether board events may be spoken at all: Speak is on and the phone is
@@ -280,6 +282,7 @@ impl Hub {
             #[cfg(test)]
             requested: Mutex::new(Vec::new()),
             main_images: AtomicBool::new(false),
+            main_replies: AtomicBool::new(false),
         })
     }
 
@@ -400,6 +403,16 @@ impl Hub {
             return Err(maya_core::net::routing::NO_IMAGES.into());
         }
         let value = self.send(session_id, |session| CommandKind::Image { session, path })?.ok_or("The assistant sent no result.")?;
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    /// A session's recent replies: asked of the main only when it announced
+    /// `CAP_REPLIES`; otherwise none, not an error.
+    pub fn session_replies(&self, session_id: &str, after: Option<String>) -> Result<Vec<maya_core::transcript::Reply>, String> {
+        if !self.main_replies.load(Ordering::SeqCst) {
+            return Ok(vec![]);
+        }
+        let value = self.send(session_id, |session| CommandKind::Replies { session, after })?.ok_or("The assistant sent no result.")?;
         serde_json::from_value(value).map_err(|e| e.to_string())
     }
 
@@ -1216,6 +1229,7 @@ impl ClientNotify for HubClientNotify {
             w.seen = None;
             drop(w);
             h.main_images.store(false, Ordering::SeqCst);
+            h.main_replies.store(false, Ordering::SeqCst);
         }
         let name = main_name.to_string();
         // `via_relay` was told just before this and stays.
@@ -1299,6 +1313,7 @@ impl ClientNotify for HubClientNotify {
         if let Some(h) = self.hub.upgrade().filter(|_| !self.stop.load(Ordering::SeqCst)) {
             h.work.lock().unwrap().main_work = Some(caps.iter().any(|c| c == CAP_WORK));
             h.main_images.store(caps.iter().any(|c| c == CAP_IMAGES), Ordering::SeqCst);
+            h.main_replies.store(caps.iter().any(|c| c == CAP_REPLIES), Ordering::SeqCst);
         }
         self.set(|l| {
             l.voice = voice;
@@ -1759,6 +1774,19 @@ mod tests {
         notify.main_caps(&[CAP_IMAGES.into()]);
         let _ = hub.session_image("s1", "a.png".into());
         assert!(hub.requested.lock().unwrap().iter().any(|r| matches!(r, Request::Command(CommandKind::Image { .. }))));
+    }
+
+    #[test]
+    fn session_replies_is_empty_without_the_mains_cap() {
+        let (hub, _, _, notify) = work_hub(true);
+        notify.main_caps(&[]);
+        assert_eq!(hub.session_replies("s1", None), Ok(vec![]));
+        assert!(!hub.requested.lock().unwrap().iter().any(|r| matches!(r, Request::Command(CommandKind::Replies { .. }))), "nothing was sent");
+        notify.main_caps(&[CAP_REPLIES.into()]);
+        let _ = hub.session_replies("s1", Some("r1".into()));
+        assert!(hub.requested.lock().unwrap().iter().any(|r| matches!(r, Request::Command(CommandKind::Replies { after: Some(a), .. }) if a == "r1")));
+        notify.connected("Yhi");
+        assert_eq!(hub.session_replies("s1", None), Ok(vec![]), "a new connection says again");
     }
 
     #[test]

@@ -736,6 +736,18 @@ Three workflows in `.github/workflows/`:
   type, resize), `quit_guard.rs` asks before a quit or an update stops a
   Working Native session, and the viewer is
   `src/live.ts` (xterm.js) with `src/quitguard.ts` for the warning.
+  The viewer covers each finished Claude reply with its rendered Markdown
+  through `@mdterm/swap` (a git dependency on mdterm's `packages/swap`),
+  only for `claude-code` sessions with Settings' "Format Claude's replies in
+  the terminal" (`Config.format_terminal_replies`) on. `modal.ts` fetches the
+  replies with `session_replies` (`transcript.rs` `read_replies`, at most
+  `MAX_REPLIES`; routed like `session_history`, gated on `CAP_REPLIES`, so a
+  Maya without it gives an empty list and the terminal stays as it was) and
+  `images.ts` `sessionImageUrl` gives covers their pictures. Raw
+  (Cmd+Shift+R, Ctrl+Shift+R elsewhere, the phone's `Raw` key in
+  `livekeys.ts`) shows the plain terminal. To update swap, change the commit
+  in the `@mdterm/swap` entry of `package.json` and run `pnpm install`; pin a
+  merged mdterm commit, never an unmerged one.
 - `chatterbox/` — a small OpenAI-compatible speech server (`server.py`, a `Dockerfile`, `compose.yaml` and a `voices/` folder) for Maya's voice server; see [chatterbox.md](chatterbox.md).
 - `cli/src/` — `main.rs` and `args.rs` (subcommand parsing), `commands.rs`
   (`pair`, `status`, `hooks`, `config`, `start`), `run_cmd.rs` (`run`, the headless

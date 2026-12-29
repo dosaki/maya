@@ -263,6 +263,10 @@ pub struct Config {
     /// desktop: in Settings → Release Notes and the What's new window.
     #[serde(default = "default_true")]
     pub release_notes_art: bool,
+    /// Cover each finished reply of a Claude Code session in a live terminal
+    /// with its rendered Markdown. Applies to the next terminal that opens.
+    #[serde(default = "default_true")]
+    pub format_terminal_replies: bool,
     /// Where new sessions open: a terminal app (Terminal or iTerm2 on macOS,
     /// the system's one elsewhere), or Native, a terminal Maya hosts herself
     /// on every platform.
@@ -826,6 +830,7 @@ impl Default for Config {
             card_size: None,
             legacy_card_size: None,
             release_notes_art: true,
+            format_terminal_replies: true,
             new_session_terminal: NewSessionTerminal::Terminal,
             keys: None,
             network: NetworkConfig::default(),
@@ -1888,6 +1893,16 @@ mod tests {
         assert!(older.release_notes_art, "a file written before the field shows her");
         let text = serde_json::to_string(&Config { release_notes_art: false, ..Config::default() }).unwrap();
         assert!(text.contains(r#""releaseNotesArt":false"#));
+    }
+
+    #[test]
+    fn format_terminal_replies_defaults_on_and_reads_from_older_files() {
+        assert!(Config::default().format_terminal_replies);
+        let older: Config = serde_json::from_str(r#"{"completedTimeoutMinutes": 30}"#).unwrap();
+        assert!(older.format_terminal_replies, "a file written before the field formats");
+        let text = serde_json::to_string(&Config { format_terminal_replies: false, ..Config::default() }).unwrap();
+        assert!(text.contains(r#""formatTerminalReplies":false"#));
+        assert!(!serde_json::from_str::<Config>(&text).unwrap().format_terminal_replies);
     }
 
     #[test]

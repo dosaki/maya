@@ -55,6 +55,12 @@ pub fn session_image(hub: H, session_id: String, path: String) -> Result<maya_co
     hub.session_image(&session_id, path)
 }
 
+/// The recent replies of a session, from the machine that runs it; none when the main cannot ask.
+#[tauri::command(async)]
+pub fn session_replies(hub: H, session_id: String, after: Option<String>) -> Result<Vec<maya_core::transcript::Reply>, String> {
+    hub.session_replies(&session_id, after)
+}
+
 /// An image the main's Chat names.
 #[tauri::command(async)]
 pub fn chat_image(hub: H, path: String) -> Result<maya_core::image::ImageData, String> {
@@ -384,6 +390,7 @@ fn apply_settings(c: &mut Config, from: &Config) {
     c.speak_notifications = from.speak_notifications;
     c.wake_word = from.wake_word;
     c.viewer_theme = from.viewer_theme;
+    c.format_terminal_replies = from.format_terminal_replies;
 }
 
 /// Saves what the Network screen edits: name, port, the notification switches
@@ -451,6 +458,13 @@ pub fn voice_cancel(hub: H) -> Result<(), String> {
 #[tauri::command]
 pub fn log_lines() -> Vec<log::Line> {
     log::lines()
+}
+
+/// Adds a line from swap, the formatted-replies page code, to the log; the
+/// source is fixed, so the page cannot name its own.
+#[tauri::command(async)]
+pub fn log_line(text: String) {
+    log::line("swap", log::page_text(&text));
 }
 
 #[tauri::command]
@@ -534,6 +548,15 @@ mod tests {
         let mut c = Config::default();
         apply_settings(&mut c, &Config { viewer_theme: maya_core::config::ViewerTheme::Terminal, ..Config::default() });
         assert_eq!(c.viewer_theme, maya_core::config::ViewerTheme::Terminal);
+    }
+
+    #[test]
+    fn settings_carry_formatting_the_terminal_replies() {
+        let mut c = Config::default();
+        apply_settings(&mut c, &Config { format_terminal_replies: false, ..Config::default() });
+        assert!(!c.format_terminal_replies);
+        apply_settings(&mut c, &Config::default());
+        assert!(c.format_terminal_replies);
     }
 
     #[test]

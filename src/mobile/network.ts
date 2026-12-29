@@ -7,7 +7,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { NetworkStatus } from "../settings";
 import { showToast } from "../toast";
-import { setViewerTheme } from "../modal";
+import { setFormatTerminalReplies, setViewerTheme } from "../modal";
 import { renderReleaseNotes, RUNNING_VERSION } from "../release-notes";
 import { makeGroupHistory } from "./settings-history";
 import type { ViewerTheme } from "../types";
@@ -45,6 +45,8 @@ export interface NetworkModel {
   group?: PhoneGroup | null;
   /** The session viewer's look; chat when absent. */
   viewerTheme?: ViewerTheme;
+  /** Cover Claude's finished replies in the live terminal; on when absent. */
+  formatTerminalReplies?: boolean;
   status: NetworkStatus;
   /** The joined main's host and port, from the config. */
   mainHost: string;
@@ -65,6 +67,7 @@ export interface NetworkModel {
 
 export interface NetworkHandlers {
   onViewerTheme?(t: ViewerTheme): void;
+  onFormatTerminalReplies?(on: boolean): void;
   onSave(name: string): void;
   onSwitch(which: "awaiting" | "completed" | "speak" | "wakeWord", on: boolean): void;
   onBattery(): void;
@@ -204,7 +207,10 @@ function voiceCards(m: NetworkModel, h: NetworkHandlers): HTMLElement[] {
 
 function viewerCards(m: NetworkModel, h: NetworkHandlers): HTMLElement[] {
   const options = [["chat", "Chat"], ["terminal", "Terminal"]] as const;
-  return [group({}, card(row({ label: "Show sessions as", control: choice<ViewerTheme>("viewerTheme", options, m.viewerTheme ?? "chat", (t) => h.onViewerTheme?.(t)) })))];
+  return [group({}, card(
+    row({ label: "Show sessions as", control: choice<ViewerTheme>("viewerTheme", options, m.viewerTheme ?? "chat", (t) => h.onViewerTheme?.(t)) }),
+    row({ label: "Format Claude's replies in the terminal", help: "The Raw key shows Claude's own text again.", control: toggle("formatTerminalReplies", m.formatTerminalReplies !== false, (on) => h.onFormatTerminalReplies?.(on)) }),
+  ))];
 }
 
 function releaseNotesCards(): HTMLElement[] {
@@ -322,6 +328,7 @@ export function renderNetwork(m: NetworkModel, h: NetworkHandlers): HTMLElement 
 
 interface ConfigView {
   viewerTheme?: ViewerTheme;
+  formatTerminalReplies?: boolean;
   network: { name: string; mainHost?: string; mainPort?: number };
   notifyOnAwaiting: boolean;
   notifyOnCompleted: boolean;
@@ -429,6 +436,8 @@ export function initNetwork(onStatus: (s: NetworkStatus) => void): () => void {
     model.wakeWord = config.wakeWord ?? false;
     model.viewerTheme = config.viewerTheme ?? "chat";
     setViewerTheme(model.viewerTheme);
+    model.formatTerminalReplies = config.formatTerminalReplies !== false;
+    setFormatTerminalReplies(model.formatTerminalReplies);
   };
   const saveConfig = async (edit: (c: ConfigView) => void) => {
     const full = await invoke<ConfigView>("get_config");
@@ -441,6 +450,8 @@ export function initNetwork(onStatus: (s: NetworkStatus) => void): () => void {
     model.wakeWord = config.wakeWord ?? false;
     model.viewerTheme = config.viewerTheme ?? "chat";
     setViewerTheme(model.viewerTheme);
+    model.formatTerminalReplies = config.formatTerminalReplies !== false;
+    setFormatTerminalReplies(model.formatTerminalReplies);
   };
   const busy = async (f: () => Promise<void>) => {
     // The page the save started on: its error shows there, or in a toast
@@ -509,6 +520,7 @@ export function initNetwork(onStatus: (s: NetworkStatus) => void): () => void {
       kept = { name: kept.name };
     }),
     onViewerTheme: (t) => void busy(() => saveConfig((c) => { c.viewerTheme = t; })),
+    onFormatTerminalReplies: (on) => void busy(() => saveConfig((c) => { c.formatTerminalReplies = on; })),
     onBattery: () => void invoke("request_battery_exemption").catch((e) => showToast(String(e))),
     onOpenGroup: (g) => {
       model.group = g;

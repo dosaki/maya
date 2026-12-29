@@ -94,6 +94,7 @@ impl Executor for CliExecutor {
             CommandKind::AskBrain { .. } => Err("This Maya has no brain to ask.".into()),
             CommandKind::Routine { .. } => Err("This machine runs no routines.".into()),
             CommandKind::Image { session, path } => data(actions::remote_image(&l, &session, &path)),
+            CommandKind::Replies { session, after } => data(actions::session_replies(&l, &session, after.as_deref())),
         }
     }
 

@@ -1991,6 +1991,34 @@ describe("session viewer", () => {
     sel.dispatchEvent(new Event("change"));
     expect(h.onViewerTheme).toHaveBeenCalledWith("terminal");
   });
+
+  it("offers to format Claude's replies in the terminal beside the viewer's look", () => {
+    const h = { ...handlers(), onFormatTerminalReplies: vi.fn() };
+    const el = renderSettings({ ...voiceBase }, h);
+    const box = el.querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!;
+    expect(box.checked).toBe(true);
+    const row = box.closest(".settings__row")!;
+    expect(row.querySelector(".settings__label")?.textContent).toBe("Format Claude's replies in the terminal");
+    expect(el.querySelector("select[name=viewerTheme]")!.closest(".settings__row")!.nextElementSibling).toBe(row);
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    expect(h.onFormatTerminalReplies).toHaveBeenCalledWith(false);
+  });
+
+  it("says which key shows Claude's own text again, for this platform", () => {
+    const ua = vi.spyOn(navigator, "userAgent", "get");
+    const help = () => renderSettings({ ...voiceBase }, handlers()).querySelector("input[name=formatTerminalReplies]")!.closest(".settings__row")!.querySelector(".settings__help")?.textContent;
+    ua.mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    expect(help()).toBe("Cmd+Shift+R shows Claude's own text again.");
+    ua.mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)");
+    expect(help()).toBe("Ctrl+Shift+R shows Claude's own text again.");
+    ua.mockRestore();
+  });
+
+  it("shows the saved choice not to format replies", () => {
+    const box = renderSettings({ ...voiceBase, formatTerminalReplies: false }, handlers()).querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!;
+    expect(box.checked).toBe(false);
+  });
 });
 
 describe("Settings → Work Items", () => {

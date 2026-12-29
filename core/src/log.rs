@@ -104,6 +104,12 @@ pub fn clock(at_ms: u64) -> String {
     format!("{:02}:{:02}:{:02}.{:03}", tm.tm_hour, tm.tm_min, tm.tm_sec, at_ms % 1000)
 }
 
+/// A line the page sends: clipped, without carriage returns (a `\r` could
+/// pass for a line start in the file).
+pub fn page_text(text: &str) -> String {
+    clip(&text.replace('\r', ""), 500)
+}
+
 /// The first `max` characters of `s`, with a marker when it was cut.
 pub fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -123,6 +129,12 @@ mod tests {
 
     // The log is one global: tests that touch it run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn page_text_drops_carriage_returns_and_clips() {
+        assert_eq!(page_text("a\r\nb\rc"), "a\nbc");
+        assert!(page_text(&"x".repeat(600)).contains("100 more chars"));
+    }
 
     #[test]
     fn keeps_the_last_lines_in_order_and_writes_them_to_the_file() {

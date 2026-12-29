@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
-import { FAILED_TTL_MS, KEPT_IMAGES, forgetImages, openImage, resetImageCache } from "./images";
+import { FAILED_TTL_MS, KEPT_IMAGES, forgetImages, openImage, resetImageCache, sessionImageUrl } from "./images";
 import { renderMarkdown } from "./markdown";
 
 const session = { kind: "session", sessionId: "s1" } as const;
@@ -175,5 +175,50 @@ describe("images in rendered Markdown", () => {
     await flush();
     document.querySelector<HTMLImageElement>("a img.md__img")!.click();
     expect(document.querySelector(".md-lightbox")).toBeNull();
+  });
+
+  describe("sessionImageUrl", () => {
+    it("resolves to the data URL from session_image, asking once", async () => {
+      invoke.mockResolvedValue({ url: "data:image/png;base64,BBBB" });
+      const [a, b] = await Promise.all([sessionImageUrl("s1", "/p.png"), sessionImageUrl("s1", "/p.png")]);
+      expect(a).toBe("data:image/png;base64,BBBB");
+      expect(b).toBe(a);
+      expect(await sessionImageUrl("s1", "/p.png")).toBe(a);
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(invoke).toHaveBeenCalledWith("session_image", { sessionId: "s1", path: "/p.png" });
+    });
+
+    it("is null for a refused or web link, without asking", async () => {
+      expect(await sessionImageUrl("s1", "javascript:alert(1)")).toBeNull();
+      expect(await sessionImageUrl("s1", "https://example.com/a.png")).toBeNull();
+      expect(invoke).not.toHaveBeenCalled();
+    });
+
+    it("a failed fetch is null and is retried only after the time-to-live", async () => {
+      vi.useFakeTimers();
+      invoke.mockRejectedValueOnce("gone");
+      expect(await sessionImageUrl("s1", "/f.png")).toBeNull();
+      expect(await sessionImageUrl("s1", "/f.png")).toBeNull();
+      expect(invoke).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(FAILED_TTL_MS);
+      invoke.mockResolvedValueOnce({ url: "data:image/png;base64,CCCC" });
+      expect(await sessionImageUrl("s1", "/f.png")).toBe("data:image/png;base64,CCCC");
+      expect(invoke).toHaveBeenCalledTimes(2);
+    });
+
+    it("a picture fillImages loaded resolves without asking, and the other way round", async () => {
+      invoke.mockResolvedValue({ url: "data:image/png;base64,DDDD" });
+      renderMarkdown("![c](/x.png)", { images: session });
+      await flush();
+      expect(await sessionImageUrl("s1", "/x.png")).toBe("data:image/png;base64,DDDD");
+      expect(invoke).toHaveBeenCalledTimes(1);
+      const pending = sessionImageUrl("s1", "/y.png");
+      const root = renderMarkdown("![c](/y.png)", { images: session });
+      document.body.append(root);
+      expect(await pending).toBe("data:image/png;base64,DDDD");
+      await flush();
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(root.querySelector("img.md__img")?.getAttribute("src")).toBe("data:image/png;base64,DDDD");
+    });
   });
 });

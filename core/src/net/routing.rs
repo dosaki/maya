@@ -23,6 +23,8 @@ pub const NO_COMMANDS: &str = "That machine's Maya is too old to list its comman
 
 /// What an image request answers when its machine's Maya predates images.
 pub const NO_IMAGES: &str = "That machine's Maya is too old to show images.";
+/// What a replies request answers when its machine's Maya predates replies.
+pub const NO_REPLIES: &str = "That Maya is too old to send replies.";
 
 /// The command must fit in one frame: one file, and all of them together.
 const MAX_BYTES: u64 = 20 * 1024 * 1024;
@@ -181,6 +183,16 @@ pub fn check_remote_images(boards: &[super::merge::RemoteBoard], machine: &str) 
     Ok(())
 }
 
+/// Before a replies request goes to a machine: a connected machine whose Maya
+/// never announced `CAP_REPLIES` would not know it. One that is not connected
+/// gets the usual routing error, not this one.
+pub fn check_remote_replies(boards: &[super::merge::RemoteBoard], machine: &str) -> Result<(), String> {
+    if super::merge::is_connected(boards, machine) && !super::merge::replies_of(boards, machine) {
+        return Err(NO_REPLIES.into());
+    }
+    Ok(())
+}
+
 /// The pickers' machine list from the network status: the display names
 /// the cards use (`name (address)` for assistants sharing a name).
 pub fn machines_of(status: &NetworkStatus) -> Vec<MachineInfo> {
@@ -199,7 +211,7 @@ pub enum Target {
 pub fn target_of(kind: &super::protocol::CommandKind) -> Target {
     use super::protocol::CommandKind::*;
     match kind {
-        Reply { session, .. } | Answer { session, .. } | Stop { session } | Pick { session, .. } | Compact { session } | Close { session } | Rename { session, .. } | SetOption { session, .. } | CycleMode { session } | Slash { session, .. } | History { session } | ListCommands { session } | Image { session, .. } => Target::Session(session.clone()),
+        Reply { session, .. } | Answer { session, .. } | Stop { session } | Pick { session, .. } | Compact { session } | Close { session } | Rename { session, .. } | SetOption { session, .. } | CycleMode { session } | Slash { session, .. } | History { session } | ListCommands { session } | Image { session, .. } | Replies { session, .. } => Target::Session(session.clone()),
         Start { .. } | Resume { .. } | ListResumable { .. } | Promote { .. } | Forget { .. } | AskBrain { .. } | Routine { .. } => Target::Machine,
     }
 }
@@ -342,7 +354,7 @@ mod tests {
     #[test]
     fn check_remote_commands_refuses_only_a_connected_older_maya() {
         use super::super::merge::RemoteBoard;
-        let board = |machine: &str, connected: bool, commands: Option<Vec<crate::commands::AgentCommands>>| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands, received_at: 0, connected, custom_agents: None, custom_resume: false, images: false, routines: None };
+        let board = |machine: &str, connected: bool, commands: Option<Vec<crate::commands::AgentCommands>>| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands, received_at: 0, connected, custom_agents: None, custom_resume: false, images: false, replies: false, routines: None };
         let boards = vec![board("old", true, None), board("away", false, None), board("new", true, Some(vec![]))];
         assert_eq!(check_remote_commands(&boards, "old"), Err(NO_COMMANDS.into()));
         assert_eq!(check_remote_commands(&boards, "away"), Ok(()), "not connected: routing says so");
@@ -352,12 +364,29 @@ mod tests {
     #[test]
     fn check_remote_images_refuses_only_a_connected_older_maya() {
         use super::super::merge::RemoteBoard;
-        let board = |machine: &str, connected: bool, images: bool| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, images, routines: None };
+        let board = |machine: &str, connected: bool, images: bool| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, images, replies: false, routines: None };
         let boards = vec![board("old", true, false), board("away", false, false), board("new", true, true)];
         assert_eq!(check_remote_images(&boards, "old"), Err(NO_IMAGES.into()));
         assert_eq!(check_remote_images(&boards, "away"), Ok(()), "not connected: routing says so");
         assert_eq!(check_remote_images(&boards, "new"), Ok(()));
         assert_eq!(NO_IMAGES, "That machine's Maya is too old to show images.");
+    }
+
+    #[test]
+    fn check_remote_replies_refuses_only_a_connected_older_maya() {
+        use super::super::merge::RemoteBoard;
+        let board = |machine: &str, connected: bool, replies: bool| RemoteBoard { machine: machine.into(), hostname: "h".into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: vec![], dirs: vec![], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at: 0, connected, custom_agents: None, custom_resume: false, images: false, replies, routines: None };
+        let boards = vec![board("old", true, false), board("away", false, false), board("new", true, true)];
+        assert_eq!(check_remote_replies(&boards, "old"), Err(NO_REPLIES.into()));
+        assert_eq!(check_remote_replies(&boards, "away"), Ok(()), "not connected: routing says so");
+        assert_eq!(check_remote_replies(&boards, "new"), Ok(()));
+        assert_eq!(NO_REPLIES, "That Maya is too old to send replies.");
+    }
+
+    #[test]
+    fn a_replies_command_goes_to_its_session_s_machine() {
+        let kind = super::super::protocol::CommandKind::Replies { session: "s2".into(), after: None };
+        assert_eq!(target_of(&kind), Target::Session("s2".into()));
     }
 
     #[test]

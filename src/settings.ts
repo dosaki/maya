@@ -2,9 +2,9 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { VoiceStatus } from "./voice";
-import { builtinVoiceName, isLinux, isWindows, recognizerOptions, secretStore, thisComputerLower } from "./platform";
+import { builtinVoiceName, isLinux, isMac, isWindows, recognizerOptions, secretStore, thisComputerLower } from "./platform";
 import type { CardSize, ColorTheme, CoralItems, CoralStatus, CustomAgent, CustomTool, ForgeItems, GitProvider, Harness, ItemRule, NewSessionTerminal, ViewerTheme, WorkItemsConfig } from "./types";
-import { setViewerTheme } from "./modal";
+import { setFormatTerminalReplies, setViewerTheme } from "./modal";
 import { CARD_SIZES, COLOR_THEMES, applyCardSize, applyColorTheme, applyReleaseNotesArt, asCardSize, asColorTheme } from "./theme";
 import { KEY_ACTIONS, addCombo, asKeyBindings, comboLabel, comboOf, defaultKeys, removeCombo, setKeyBindings, type KeyBindings } from "./keys";
 import { OPEN_SETTINGS_GROUP } from "./reviews";
@@ -123,6 +123,8 @@ const MCP_NAMES: Record<string, string> = {
 export interface SettingsModel {
   /** The session viewer's look; chat when absent. */
   viewerTheme?: ViewerTheme;
+  /** Cover Claude's finished replies in the live terminal with rendered Markdown; on when absent. */
+  formatTerminalReplies?: boolean;
   /** The colours of the windows; dark when absent. */
   colorTheme?: ColorTheme;
   cardSize?: CardSize;
@@ -274,6 +276,7 @@ export type Recognizer = "system" | "builtin";
 
 export interface SettingsHandlers {
   onViewerTheme?(t: ViewerTheme): void;
+  onFormatTerminalReplies?(on: boolean): void;
   onColorTheme?(t: ColorTheme): void;
   onCardSize?(s: CardSize): void;
   onReleaseNotesArt?(show: boolean): void;
@@ -488,6 +491,7 @@ function commaList(text: string): string[] {
 interface ConfigJson {
   workItems?: WorkItemsConfig;
   viewerTheme?: ViewerTheme;
+  formatTerminalReplies?: boolean;
   colorTheme?: ColorTheme;
   /** The card size someone picked; absent until they pick one, when the cards are Compact. */
   cards?: CardSize;
@@ -1504,6 +1508,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
     group({ title: "Board" }, card(
       row({ label: "Completed decays to Idle after", control: [input, minutes] }),
       row({ label: "Session viewer", control: viewerSel }),
+      row({ label: "Format Claude's replies in the terminal", help: `${isMac() ? "Cmd" : "Ctrl"}+Shift+R shows Claude's own text again.`, control: toggle("formatTerminalReplies", model.formatTerminalReplies !== false, (on) => h.onFormatTerminalReplies?.(on)) }),
     )),
     group({ title: "New sessions" }, card(
       row({ label: "Projects directory", control: dirInput }),
@@ -2681,6 +2686,8 @@ export async function initSettings(): Promise<void> {
     model.workItems = workItemsConfig(c.workItems);
     model.viewerTheme = c.viewerTheme ?? "chat";
     setViewerTheme(model.viewerTheme);
+    model.formatTerminalReplies = c.formatTerminalReplies !== false;
+    setFormatTerminalReplies(model.formatTerminalReplies);
     model.colorTheme = asColorTheme(c.colorTheme);
     applyColorTheme(model.colorTheme);
     model.cardSize = asCardSize(c.cards);
@@ -2909,6 +2916,11 @@ export async function initSettings(): Promise<void> {
       }),
     onRecognizer: (r) => void run(() => saveConfig({ recognizer: r })),
     onViewerTheme: (t) => void run(() => saveConfig({ viewerTheme: t })),
+    onFormatTerminalReplies: (on) => {
+      model.formatTerminalReplies = on;
+      setFormatTerminalReplies(on);
+      void run(() => saveConfig({ formatTerminalReplies: on }));
+    },
     onColorTheme: (t) => {
       // At once, without waiting for the save: the window should change as the choice is made.
       model.colorTheme = t;

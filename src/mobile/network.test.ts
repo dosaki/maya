@@ -538,4 +538,16 @@ describe("the Voice card", () => {
     radios[0]!.dispatchEvent(new Event("change"));
     expect(h.onViewerTheme).toHaveBeenCalledWith("chat");
   });
+  it("offers to format Claude's replies in the terminal and saves the choice", () => {
+    const h = { ...handlers(), onFormatTerminalReplies: vi.fn() };
+    const el = renderNetwork({ ...base, group: "viewer" }, h);
+    expect(el.textContent).toContain("Format Claude's replies in the terminal");
+    expect(el.textContent).toContain("The Raw key shows Claude's own text again.");
+    const box = el.querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!;
+    expect(box.checked).toBe(true);
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    expect(h.onFormatTerminalReplies).toHaveBeenCalledWith(false);
+    expect(renderNetwork({ ...base, group: "viewer", formatTerminalReplies: false }, h).querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!.checked).toBe(false);
+  });
 });

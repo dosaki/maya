@@ -364,6 +364,8 @@ impl Notify for TauriNetNotify {
         caps.push(net::protocol::CAP_ROUTINES.to_string());
         // Images: this main answers `Image` (a session's, for the phone) and `ChatImage` (its Chat's), read from its own disk.
         caps.push(net::protocol::CAP_IMAGES.to_string());
+        // Replies: this main answers `Replies` for the phone, from its own sessions' transcripts or relayed.
+        caps.push(net::protocol::CAP_REPLIES.to_string());
         caps
     }
     fn live_terms(&self) -> Option<std::sync::Arc<dyn net::live::LiveTerms>> {
@@ -652,6 +654,13 @@ pub(crate) fn reminder_rules(app: &AppHandle) -> Announce {
 #[tauri::command]
 fn log_lines() -> Vec<log::Line> {
     log::lines()
+}
+
+/// Adds a line from swap, the formatted-replies page code, to the log; the
+/// source is fixed, so the page cannot name its own.
+#[tauri::command(async)]
+fn log_line(text: String) {
+    log::line("swap", log::page_text(&text));
 }
 
 /// Forgets the lines shown on the Debug tab; the file keeps everything.
@@ -1753,6 +1762,19 @@ fn session_image(app: AppHandle, state: TauriState<AppState>, session_id: String
     actions::session_image(&local(&state), &session_id, &path)
 }
 
+/// The recent replies of a session, read here or asked of the session's
+/// machine; none (not an error) when that machine cannot answer.
+#[tauri::command(async)]
+fn session_replies(app: AppHandle, state: TauriState<AppState>, session_id: String, after: Option<String>) -> Result<Vec<transcript::Reply>, String> {
+    if let Some(machine) = remote_machine_of(&state, &session_id) {
+        if maya_core::net::routing::check_remote_replies(&remote_boards(&state), &machine).is_err() {
+            return Ok(vec![]);
+        }
+        return route_data(&app, &machine, CommandKind::Replies { session: session_id, after });
+    }
+    actions::session_replies(&local(&state), &session_id, after.as_deref())
+}
+
 /// An image this machine's Chat names. The desktop's Chat is this machine's brain's.
 #[tauri::command(async)]
 fn chat_image(path: String) -> Result<maya_core::image::ImageData, String> {
@@ -2599,6 +2621,7 @@ pub fn run() {
             focus_session,
             session_history,
             session_image,
+            session_replies,
             chat_image,
             send_reply,
             answer_question,
@@ -2669,6 +2692,7 @@ pub fn run() {
             brain_app::brain_stop,
             listener::voice_selftest,
             log_lines,
+            log_line,
             log_clear,
             log_path,
             list_whisper_models,
