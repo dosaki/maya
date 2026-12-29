@@ -640,6 +640,9 @@ fn parse_replies(text: &str) -> Vec<Reply> {
     let mut out = Vec::new();
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["isSidechain"].as_bool() == Some(true) {
+            continue;
+        }
         if v["type"] != "assistant" {
             continue;
         }
@@ -825,7 +828,6 @@ mod tests {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/transcript").join(name)).unwrap()
     }
 
-
     fn reply_line(uuid: &str, content: Value) -> String {
         serde_json::json!({"type":"assistant","uuid":uuid,"cwd":"/w","message":{"role":"assistant","content":content}}).to_string()
     }
@@ -839,6 +841,18 @@ mod tests {
         std::fs::write(&path, format!("{user}\n{a}\n")).unwrap();
         let r = |id: &str, text: &str| Reply { id: id.into(), text: text.into(), cwd: "/w".into() };
         assert_eq!(read_replies(&path, MAX_REPLIES), vec![r("u1:0", "a"), r("u1:2", "b")]);
+    }
+
+    #[test]
+    fn read_replies_skips_a_sub_agents_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let mut side: Value = serde_json::from_str(&reply_line("s1", serde_json::json!([{"type":"text","text":"agent"}]))).unwrap();
+        side["isSidechain"] = Value::Bool(true);
+        let main = reply_line("u1", serde_json::json!([{"type":"text","text":"mine"}]));
+        std::fs::write(&path, format!("{side}\n{main}\n")).unwrap();
+        let ids: Vec<String> = read_replies(&path, MAX_REPLIES).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec!["u1:0".to_string()]);
     }
 
     #[test]

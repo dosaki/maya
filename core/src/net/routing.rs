@@ -23,6 +23,7 @@ pub const NO_COMMANDS: &str = "That machine's Maya is too old to list its comman
 
 /// What an image request answers when its machine's Maya predates images.
 pub const NO_IMAGES: &str = "That machine's Maya is too old to show images.";
+/// What a replies request answers when its machine's Maya predates replies.
 pub const NO_REPLIES: &str = "That Maya is too old to send replies.";
 
 /// The command must fit in one frame: one file, and all of them together.
