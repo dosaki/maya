@@ -46,6 +46,8 @@ pub struct RemoteBoard {
     pub custom_resume: bool,
     /// Whether it announced `CAP_IMAGES`: it answers a request for an image.
     pub images: bool,
+    /// Whether it announced `CAP_REPLIES`: it answers a request for a session's replies.
+    pub replies: bool,
     /// Its routines, runs and questions, as its last `routines` said, with
     /// `machine` set to this label and `away` set while it is not connected;
     /// `None` until it sends them, and always from an older Maya.
@@ -93,6 +95,10 @@ pub fn custom_resume_of(remotes: &[RemoteBoard], machine: &str) -> bool {
 }
 
 /// Whether the assistant shown as `machine` answers requests for images.
+pub fn replies_of(remotes: &[RemoteBoard], machine: &str) -> bool {
+    remotes.iter().any(|b| b.machine == machine && b.replies)
+}
+
 pub fn images_of(remotes: &[RemoteBoard], machine: &str) -> bool {
     remotes.iter().any(|b| b.machine == machine && b.images)
 }
@@ -213,7 +219,7 @@ mod tests {
     }
 
     fn board(machine: &str, hostname: &str, ids: &[&str], received_at: u64, connected: bool) -> RemoteBoard {
-        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None, custom_resume: false, images: false, routines: None }
+        RemoteBoard { machine: machine.into(), hostname: hostname.into(), platform: "macos".into(), address: "10.0.0.9".into(), cards: ids.iter().map(|i| card(i, i)).collect(), dirs: vec!["proj".into()], agents: None, remembered: None, worktrees: false, terminals: false, terminal_choices: None, commands: None, received_at, connected, custom_agents: None, custom_resume: false, images: false, replies: false, routines: None }
     }
 
     #[test]
@@ -247,6 +253,14 @@ mod tests {
         assert_eq!(custom_agents_of(&boards, "old"), None);
         assert_eq!(custom_agents_of(&boards, "new"), Some(vec![max]));
         assert_eq!(custom_agents_of(&boards, "nope"), None);
+    }
+
+    #[test]
+    fn replies_of_reads_the_machines_board() {
+        let boards = vec![board("old", "h", &[], 0, true), RemoteBoard { replies: true, ..board("new", "h", &[], 0, true) }];
+        assert!(!replies_of(&boards, "old"));
+        assert!(replies_of(&boards, "new"));
+        assert!(!replies_of(&boards, "nope"));
     }
 
     #[test]
