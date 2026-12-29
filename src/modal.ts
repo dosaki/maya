@@ -1061,7 +1061,10 @@ export function makeSendGuard(send: (text: string) => Promise<void>, lock: { inF
  * `fallback`: the timer that reads a working session's history now and then,
  * and `shown`, which does it at once when the page is shown again.
  */
-let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: { el: HTMLElement; handle: LiveHandle }; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
+/** A mounted live terminal, with how far its session's replies were fetched. */
+type LiveMount = { el: HTMLElement; handle: LiveHandle; after: string | null; fetching: boolean };
+
+let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: LiveMount; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
 /** Numbers each history read, so an older answer never replaces a newer one. */
 let historyReads = 0;
 let progress: Progress | null = null;
@@ -1212,11 +1215,37 @@ function syncLive(host: HTMLElement, focus: boolean): void {
   const card = current.model.card;
   // A session on another Maya is reached by its id, through the main.
   const target: LiveTarget = card.machine ? { session: card.sessionId, remote: true } : { pid: card.pid };
-  if (el && !current.live) current.live = { el, handle: mountLater(el, target, { sessionId: card.sessionId, format: false }) };
+  if (el && !current.live) {
+    const format = card.harness === "claude-code" && formatsTerminalReplies();
+    current.live = { el, handle: mountLater(el, target, { sessionId: card.sessionId, format }), after: null, fetching: false };
+    void loadReplies(current.live);
+  }
   // The phone's Raw key shows only over a terminal that formats.
   const rawButton = host.querySelector<HTMLButtonElement>('.modal__keys [data-key="raw"]');
   if (rawButton) rawButton.hidden = !current.live?.handle.formats;
   if (focus) current.live?.handle.focus();
+}
+
+/**
+ * Fetches the replies a formatting terminal has not got yet and hands them
+ * over. A failed fetch (an older Maya, a timeout, the session gone) changes
+ * nothing, so the next one asks from the same place; an answer for a
+ * terminal that is no longer the open one is dropped.
+ */
+async function loadReplies(mount: LiveMount): Promise<void> {
+  if (!mount.handle.formats || mount.fetching || current?.live !== mount) return;
+  const sessionId = current.model.card.sessionId;
+  mount.fetching = true;
+  try {
+    const got = await invoke<Reply[]>("session_replies", { sessionId, after: mount.after });
+    if (current?.live !== mount || !Array.isArray(got) || !got.length) return;
+    mount.after = got[got.length - 1].id;
+    mount.handle.addReplies(got);
+  } catch {
+    // Nothing changes on screen; the next refresh asks again.
+  } finally {
+    mount.fetching = false;
+  }
 }
 
 /**
@@ -1481,6 +1510,7 @@ async function loadTurns(opts: { force?: boolean; focusInput?: boolean } = {}): 
   if (!current) return;
   const { card } = current.model;
   current.lastFetchAt = Date.now();
+  if (current.live) void loadReplies(current.live);
   const read = ++historyReads;
   let turns: Turn[];
   let failed = false;
