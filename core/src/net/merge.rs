@@ -94,11 +94,12 @@ pub fn custom_resume_of(remotes: &[RemoteBoard], machine: &str) -> bool {
     remotes.iter().any(|b| b.machine == machine && b.custom_resume)
 }
 
-/// Whether the assistant shown as `machine` answers requests for images.
+/// Whether the assistant shown as `machine` answers requests for a session's replies.
 pub fn replies_of(remotes: &[RemoteBoard], machine: &str) -> bool {
     remotes.iter().any(|b| b.machine == machine && b.replies)
 }
 
+/// Whether the assistant shown as `machine` answers requests for images.
 pub fn images_of(remotes: &[RemoteBoard], machine: &str) -> bool {
     remotes.iter().any(|b| b.machine == machine && b.images)
 }

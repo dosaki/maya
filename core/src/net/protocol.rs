@@ -62,8 +62,9 @@ pub const CAP_ROUTINES: &str = "routines";
 /// in `welcome.caps`: it answers `Request::ChatImage`. Nothing sends either to
 /// a Maya that did not announce it.
 pub const CAP_IMAGES: &str = "images";
-/// From an assistant in `hello`: it answers `CommandKind::Replies`. Nothing
-/// sends one to a Maya that did not announce it.
+/// From an assistant in `hello`: it answers `CommandKind::Replies`. From a
+/// main in `welcome.caps`: it answers a phone's `Replies`. Nothing sends one
+/// to a Maya that did not announce it.
 pub const CAP_REPLIES: &str = "replies";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

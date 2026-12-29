@@ -55,6 +55,12 @@ pub fn session_image(hub: H, session_id: String, path: String) -> Result<maya_co
     hub.session_image(&session_id, path)
 }
 
+/// The recent replies of a session, from the machine that runs it; none when the main cannot ask.
+#[tauri::command(async)]
+pub fn session_replies(hub: H, session_id: String, after: Option<String>) -> Result<Vec<maya_core::transcript::Reply>, String> {
+    hub.session_replies(&session_id, after)
+}
+
 /// An image the main's Chat names.
 #[tauri::command(async)]
 pub fn chat_image(hub: H, path: String) -> Result<maya_core::image::ImageData, String> {

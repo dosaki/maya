@@ -109,6 +109,7 @@ pub fn run() {
             commands::whats_new_seen,
             commands::session_history,
             commands::session_image,
+            commands::session_replies,
             commands::chat_image,
             commands::send_reply,
             commands::live_attach_remote,
