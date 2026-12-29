@@ -4,13 +4,15 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+pnpmfileChecksum: sha256-ewsXYYrJ/kgMkirSjIP+fhuJ/IfRc25+tWbpq+lnhhA=
+
 importers:
 
   .:
     dependencies:
       '@mdterm/swap':
-        specifier: github:dosaki/mdterm#e567726b41b878c169fdec8c8e5007d1be7c6133&path:packages/swap
-        version: https://codeload.github.com/dosaki/mdterm/tar.gz/e567726b41b878c169fdec8c8e5007d1be7c6133#path:packages/swap(@xterm/xterm@6.0.0)
+        specifier: github:dosaki/mdterm#ddd14223c0d275d8dfa7a182bbd75c653ee4b803&path:packages/swap
+        version: https://codeload.github.com/dosaki/mdterm/tar.gz/ddd14223c0d275d8dfa7a182bbd75c653ee4b803#path:packages/swap(@xterm/xterm@6.0.0)
       '@tauri-apps/api':
         specifier: ^2
         version: 2.12.0
@@ -118,8 +120,8 @@ packages:
   '@jridgewell/trace-mapping@0.3.31':
     resolution: {integrity: sha512-zzNR+SdQSDJzc8joaeP8QQoCQr8NuYx2dIIytl1QeBEZHJ9uW6hebsrYgbz8hJwUQao3TWCMtmfV8Nu1twOLAw==}
 
-  '@mdterm/swap@https://codeload.github.com/dosaki/mdterm/tar.gz/e567726b41b878c169fdec8c8e5007d1be7c6133#path:packages/swap':
-    resolution: {gitHosted: true, integrity: sha512-t4MDL0yM9HjMK7ZzSok7hmzC2ARIOEBeViYDUpH0JLABf0hyb3enlpXCoRaGWvolQWt3LIMBWhMdW1SEnN9/Ig==, tarball: https://codeload.github.com/dosaki/mdterm/tar.gz/e567726b41b878c169fdec8c8e5007d1be7c6133}
+  '@mdterm/swap@https://codeload.github.com/dosaki/mdterm/tar.gz/ddd14223c0d275d8dfa7a182bbd75c653ee4b803#path:packages/swap':
+    resolution: {gitHosted: true, integrity: sha512-dVURAI7a4QaiLFqUUpPkjgRAk7YZ1gVuejBnwTtdq56nCgFXTA7vuPnu88ujlyqlyB92KKjxoX22N1twu2JvKA==, path: packages/swap, tarball: https://codeload.github.com/dosaki/mdterm/tar.gz/ddd14223c0d275d8dfa7a182bbd75c653ee4b803}
     version: 0.0.0
     peerDependencies:
       '@xterm/xterm': ^6.0.0
@@ -761,7 +763,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@mdterm/swap@https://codeload.github.com/dosaki/mdterm/tar.gz/e567726b41b878c169fdec8c8e5007d1be7c6133#path:packages/swap(@xterm/xterm@6.0.0)':
+  '@mdterm/swap@https://codeload.github.com/dosaki/mdterm/tar.gz/ddd14223c0d275d8dfa7a182bbd75c653ee4b803#path:packages/swap(@xterm/xterm@6.0.0)':
     dependencies:
       '@xterm/xterm': 6.0.0
       dompurify: 3.5.2
