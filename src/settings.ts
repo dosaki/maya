@@ -2,7 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { VoiceStatus } from "./voice";
-import { builtinVoiceName, isLinux, isWindows, recognizerOptions, secretStore, thisComputerLower } from "./platform";
+import { builtinVoiceName, isLinux, isMac, isWindows, recognizerOptions, secretStore, thisComputerLower } from "./platform";
 import type { CardSize, ColorTheme, CoralItems, CoralStatus, CustomAgent, CustomTool, ForgeItems, GitProvider, Harness, ItemRule, NewSessionTerminal, ViewerTheme, WorkItemsConfig } from "./types";
 import { setFormatTerminalReplies, setViewerTheme } from "./modal";
 import { CARD_SIZES, COLOR_THEMES, applyCardSize, applyColorTheme, applyReleaseNotesArt, asCardSize, asColorTheme } from "./theme";
@@ -1508,7 +1508,7 @@ export function renderSettings(model: SettingsModel, h: SettingsHandlers, nowMs:
     group({ title: "Board" }, card(
       row({ label: "Completed decays to Idle after", control: [input, minutes] }),
       row({ label: "Session viewer", control: viewerSel }),
-      row({ label: "Format Claude's replies in the terminal", control: toggle("formatTerminalReplies", model.formatTerminalReplies !== false, (on) => h.onFormatTerminalReplies?.(on)) }),
+      row({ label: "Format Claude's replies in the terminal", help: `${isMac() ? "Cmd" : "Ctrl"}+Shift+R shows Claude's own text again.`, control: toggle("formatTerminalReplies", model.formatTerminalReplies !== false, (on) => h.onFormatTerminalReplies?.(on)) }),
     )),
     group({ title: "New sessions" }, card(
       row({ label: "Projects directory", control: dirInput }),

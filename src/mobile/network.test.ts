@@ -542,6 +542,7 @@ describe("the Voice card", () => {
     const h = { ...handlers(), onFormatTerminalReplies: vi.fn() };
     const el = renderNetwork({ ...base, group: "viewer" }, h);
     expect(el.textContent).toContain("Format Claude's replies in the terminal");
+    expect(el.textContent).toContain("The Raw key shows Claude's own text again.");
     const box = el.querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!;
     expect(box.checked).toBe(true);
     box.checked = false;

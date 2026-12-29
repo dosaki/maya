@@ -209,7 +209,7 @@ function viewerCards(m: NetworkModel, h: NetworkHandlers): HTMLElement[] {
   const options = [["chat", "Chat"], ["terminal", "Terminal"]] as const;
   return [group({}, card(
     row({ label: "Show sessions as", control: choice<ViewerTheme>("viewerTheme", options, m.viewerTheme ?? "chat", (t) => h.onViewerTheme?.(t)) }),
-    row({ label: "Format Claude's replies in the terminal", control: toggle("formatTerminalReplies", m.formatTerminalReplies !== false, (on) => h.onFormatTerminalReplies?.(on)) }),
+    row({ label: "Format Claude's replies in the terminal", help: "The Raw key shows Claude's own text again.", control: toggle("formatTerminalReplies", m.formatTerminalReplies !== false, (on) => h.onFormatTerminalReplies?.(on)) }),
   ))];
 }
 
