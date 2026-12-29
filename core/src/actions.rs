@@ -690,7 +690,11 @@ pub fn remote_image(l: &Local, session_id: &str, link: &str) -> Result<crate::im
     let turns = session_history(l, session_id)?;
     let said = turns.iter().filter(|t| matches!(t.kind, transcript::TurnKind::Assistant | transcript::TurnKind::Peer)).map(|t| t.text.as_str());
     if !crate::image::mentioned(said, link) {
-        return Err(crate::image::NOT_MENTIONED.into());
+        // A Claude session's replies reach further back than its history turns.
+        let replies = session_replies(l, session_id, None)?;
+        if !crate::image::mentioned(replies.iter().map(|r| r.text.as_str()), link) {
+            return Err(crate::image::NOT_MENTIONED.into());
+        }
     }
     session_image(l, session_id, link)
 }
@@ -2857,7 +2861,8 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let lines: Vec<String> = turns
             .iter()
-            .map(|(role, text)| serde_json::json!({"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string())
+            .enumerate()
+            .map(|(i, (role, text))| serde_json::json!({"type": role, "uuid": format!("u{i}"), "message": {"role": role, "content": [{"type": "text", "text": text}]}}).to_string())
             .collect();
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
         (repo, d, store)
@@ -2871,6 +2876,32 @@ mod tests {
         assert!(remote_image(&l, "s1", "chart.png").is_ok());
         assert_eq!(remote_image(&l, "s1", "other.png"), Err(crate::image::NOT_MENTIONED.into()));
         assert!(session_image(&l, "s1", "other.png").is_ok(), "this machine's own page needs no mention");
+    }
+
+    #[test]
+    fn remote_image_serves_a_picture_named_only_in_an_older_reply() {
+        let mut turns: Vec<(String, String)> = vec![("assistant".into(), "ANCHOR".into())];
+        for i in 0..35 {
+            turns.push(("user".into(), format!("q{i}")));
+            turns.push(("assistant".into(), format!("a{i}")));
+        }
+        let repo = tempfile::tempdir().unwrap();
+        let png = repo.path().join("a.png");
+        std::fs::write(&png, PNG_BYTES).unwrap();
+        turns[0].1 = format!("Here: ![a]({})", png.to_string_lossy());
+        let refs: Vec<(&str, &str)> = turns.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
+        let (_r, _d, store) = image_session(&refs);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert!(remote_image(&l, "s1", &png.to_string_lossy()).is_ok());
+    }
+
+    #[test]
+    fn remote_image_still_refuses_a_picture_named_nowhere() {
+        let (_r, _d, store) = image_session(&[("assistant", "no pictures here"), ("assistant", "![c](chart.png)")]);
+        let fake = FakeTerminal::default();
+        let l = Local { store: &store, terminal: &fake };
+        assert_eq!(remote_image(&l, "s1", "other.png"), Err(crate::image::NOT_MENTIONED.into()));
     }
 
     #[test]
