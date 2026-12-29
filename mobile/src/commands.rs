@@ -460,6 +460,12 @@ pub fn log_lines() -> Vec<log::Line> {
     log::lines()
 }
 
+/// Adds a line from the page to the log, under its own source.
+#[tauri::command(async)]
+pub fn log_line(source: String, text: String) {
+    log::line(&source, log::clip(&text, 500));
+}
+
 #[tauri::command]
 pub fn log_clear() {
     log::clear()

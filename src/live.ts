@@ -227,9 +227,7 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
   const swap: SwapHandle | null = opts.format
     ? attachSwap(term, {
         imageUrl: (src) => (opts.sessionId ? sessionImageUrl(opts.sessionId, src) : null),
-        onLog: (line) => {
-          if (import.meta.env.DEV) console.debug(`swap: ${line}`);
-        },
+        onLog: (text) => void invoke("log_line", { source: "swap", text }).catch(() => undefined),
         // Maya's keys still work while text is selected in a cover.
         appKey: ownKey,
       })
@@ -241,8 +239,18 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
     if (window.getSelection()?.toString()) return;
     term.focus();
   };
+  // Swap's links open in a new window, which the webview would not do: Maya opens them.
+  const openLink = (e: MouseEvent) => {
+    const a = e.target instanceof Element ? e.target.closest(".swap-layer a[href]") : null;
+    if (!a) return;
+    // Swap's "Load image" button inside a link has already stopped the click.
+    const handled = e.defaultPrevented;
+    e.preventDefault();
+    if (!handled) void invoke("open_url", { url: a.getAttribute("href") ?? "" }).catch(() => undefined);
+  };
   if (swap) {
     host.addEventListener("click", refocus);
+    host.addEventListener("click", openLink);
     // A new terminal selection replaces one in a cover, so copy takes the newer.
     term.onSelectionChange(() => {
       if (!disposed && term.hasSelection() && coverSelection(host)) window.getSelection()?.removeAllRanges();
@@ -264,6 +272,7 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
       observer?.disconnect();
       restyle.disconnect();
       host.removeEventListener("click", refocus);
+      host.removeEventListener("click", openLink);
       link.detach();
       swap?.dispose();
       term.dispose();

@@ -656,6 +656,12 @@ fn log_lines() -> Vec<log::Line> {
     log::lines()
 }
 
+/// Adds a line from the page to the log, under its own source.
+#[tauri::command(async)]
+fn log_line(source: String, text: String) {
+    log::line(&source, log::clip(&text, 500));
+}
+
 /// Forgets the lines shown on the Debug tab; the file keeps everything.
 #[tauri::command]
 fn log_clear() {
@@ -2685,6 +2691,7 @@ pub fn run() {
             brain_app::brain_stop,
             listener::voice_selftest,
             log_lines,
+            log_line,
             log_clear,
             log_path,
             list_whisper_models,

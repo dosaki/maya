@@ -856,6 +856,63 @@ describe("covers", () => {
     expect(sessionImageUrl).not.toHaveBeenCalled();
   });
 
+  /** A link inside a cover, as swap renders it. */
+  const coverLink = (h: HTMLElement, href = "https://example.com/a") => {
+    const layer = document.createElement("div");
+    layer.className = "swap-layer";
+    const a = document.createElement("a");
+    a.setAttribute("href", href);
+    a.target = "_blank";
+    const inner = document.createElement("b");
+    a.append(inner);
+    layer.append(a);
+    h.append(layer);
+    return { a, inner };
+  };
+
+  it("opens a link in a cover through Maya, and stops the webview following it", () => {
+    const h = host();
+    mountLive(h, { pid: 1 }, { sessionId: "s", format: true });
+    const { inner } = coverLink(h);
+    invoke.mockClear();
+    const ev = new MouseEvent("click", { bubbles: true, cancelable: true });
+    inner.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    expect(calls("open_url")).toEqual([["open_url", { url: "https://example.com/a" }]]);
+  });
+
+  it("leaves a link click to whoever already handled it", () => {
+    const h = host();
+    mountLive(h, { pid: 1 }, { sessionId: "s", format: true });
+    const { a } = coverLink(h);
+    a.addEventListener("click", (e) => e.preventDefault());
+    invoke.mockClear();
+    a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(calls("open_url")).toEqual([]);
+  });
+
+  it("opens no cover link when the terminal does not format, or after dispose", () => {
+    const h = host();
+    mountLive(h, { pid: 1 }, { format: false });
+    const { a } = coverLink(h);
+    invoke.mockClear();
+    a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(calls("open_url")).toEqual([]);
+    const h2 = host();
+    const handle = mountLive(h2, { pid: 1 }, { sessionId: "s", format: true });
+    const l2 = coverLink(h2);
+    handle.dispose();
+    l2.a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    expect(calls("open_url")).toEqual([]);
+  });
+
+  it("writes swap's log lines to Maya's log", () => {
+    mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    invoke.mockClear();
+    swapOpts().onLog!("covered u1:0");
+    expect(calls("log_line")).toEqual([["log_line", { source: "swap", text: "covered u1:0" }]]);
+  });
+
   it("raw_shortcut_toggles", async () => {
     for (const mac of [true, false]) {
       platform.mac = mac;

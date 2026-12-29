@@ -150,6 +150,7 @@ pub fn run() {
             commands::get_config,
             commands::set_config,
             commands::log_lines,
+            commands::log_line,
             commands::log_clear,
             commands::log_path,
             commands::local_addresses,
