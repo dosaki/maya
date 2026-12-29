@@ -1,3 +1,17 @@
+# 0.80.0
+
+## New
+
+- In a Native Claude Code session's terminal, each reply Claude finishes now shows formatted in place: headings, lists, tables, code with colours, links and pictures, over the plain text Claude printed. This works on this machine, for a session on another Maya, and on the phone.
+- To see Claude's own text again, press Cmd+Shift+R on macOS or Ctrl+Shift+R on Windows and Linux. On the phone, tap the new "Raw" key above the keyboard. Press it again to go back to the formatted replies.
+- A link in a formatted reply opens in your browser. You can select and copy text from a formatted reply.
+- Settings has a new option, "Format Claude's replies in the terminal", on by default. Turn it off to see the terminal as before. The phone has the same option.
+- Codex and other agents, and sessions in Terminal, iTerm or another terminal app, look the same as before. A session on a Maya older than 0.80.0 also shows Claude's plain text.
+
+## Fixed
+
+- A picture named in an older reply of a session on another Maya now loads too, not only a picture in the latest replies.
+
 # 0.79.0
 
 ## New
