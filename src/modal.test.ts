@@ -1915,10 +1915,11 @@ describe("a Native session's live terminal", () => {
       await flush();
       release([r("old:0")]);
       await flush();
-      expect(asked()).toEqual([
+      expect(asked().slice(0, 2)).toEqual([
         { sessionId: "n1", after: null },
         { sessionId: "n2", after: null },
       ]);
+      expect(asked().filter((a) => (a as { sessionId: string }).sessionId === "n1")).toHaveLength(1);
       expect(live.mounts[0].addReplies).not.toHaveBeenCalled();
       expect(live.mounts[1].addReplies).toHaveBeenCalledWith([r("v1:0")]);
     });
@@ -1933,11 +1934,33 @@ describe("a Native session's live terminal", () => {
       fail = false;
       refreshModal([{ ...native, state: "working", stateSince: 9 }]);
       await flush();
-      expect(asked()).toEqual([
+      expect(asked().slice(0, 2)).toEqual([
         { sessionId: "n1", after: null },
         { sessionId: "n1", after: null },
       ]);
       expect(live.mounts[0].addReplies).toHaveBeenCalledWith([r("u1:0")]);
+    });
+
+    it("asks again for replies it was too busy to fetch, with the cursor as it stands", async () => {
+      for (const rejects of [false, true]) {
+        let release: (v: unknown) => void = () => {};
+        let fail: (e: unknown) => void = () => {};
+        const first = new Promise((res, rej) => ((release = res), (fail = rej)));
+        let calls = 0;
+        answer = () => (calls++ === 0 ? first : []);
+        invoke.mockClear();
+        await openModal(native);
+        await flush();
+        expect(asked()).toHaveLength(1);
+        refreshModal([{ ...native, state: "working", stateSince: 9 }]);
+        await flush();
+        expect(asked()).toHaveLength(1);
+        if (rejects) fail(new Error("timeout"));
+        else release([r("u1:0"), r("u1:1")]);
+        await flush();
+        expect(asked()[1]).toEqual({ sessionId: "n1", after: rejects ? null : "u1:1" });
+        closeModal();
+      }
     });
 
     it("shows the phone's Raw key only over a terminal that formats", async () => {

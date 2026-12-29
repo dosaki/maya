@@ -1062,7 +1062,7 @@ export function makeSendGuard(send: (text: string) => Promise<void>, lock: { inF
  * and `shown`, which does it at once when the page is shown again.
  */
 /** A mounted live terminal, with how far its session's replies were fetched. */
-type LiveMount = { el: HTMLElement; handle: LiveHandle; after: string | null; fetching: boolean };
+type LiveMount = { el: HTMLElement; handle: LiveHandle; after: string | null; fetching: boolean; again?: boolean };
 
 let current: { model: ModalModel; keyHandler: (e: KeyboardEvent) => void; lastFetchAt: number; applied?: number; live?: LiveMount; fallback?: ReturnType<typeof setInterval>; shown?: () => void } | null = null;
 /** Numbers each history read, so an older answer never replaces a newer one. */
@@ -1233,7 +1233,12 @@ function syncLive(host: HTMLElement, focus: boolean): void {
  * terminal that is no longer the open one is dropped.
  */
 async function loadReplies(mount: LiveMount): Promise<void> {
-  if (!mount.handle.formats || mount.fetching || current?.live !== mount) return;
+  if (!mount.handle.formats || current?.live !== mount) return;
+  // One fetch at a time; a request meanwhile is asked again once it ends, since it may name replies written after the fetch began.
+  if (mount.fetching) {
+    mount.again = true;
+    return;
+  }
   const sessionId = current.model.card.sessionId;
   mount.fetching = true;
   try {
@@ -1245,6 +1250,10 @@ async function loadReplies(mount: LiveMount): Promise<void> {
     // Nothing changes on screen; the next refresh asks again.
   } finally {
     mount.fetching = false;
+    if (mount.again) {
+      mount.again = false;
+      if (current?.live === mount) void loadReplies(mount);
+    }
   }
 }
 
