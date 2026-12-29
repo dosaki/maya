@@ -66,6 +66,14 @@ const { FakeTerminal, FakeFit, FakeChannel } = vi.hoisted(() => {
     attachCustomKeyEventHandler(f: (ev: KeyboardEvent) => boolean) {
       this.keyHandler = f;
     }
+    selectionListener: (() => void) | null = null;
+    onSelectionChange(f: () => void) {
+      this.selectionListener = f;
+      return { dispose() {} };
+    }
+    hasSelection() {
+      return this.selection !== "";
+    }
     getSelection() {
       return this.selection;
     }
@@ -111,6 +119,12 @@ vi.mock("@xterm/xterm", () => ({ Terminal: FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: FakeFit }));
 const platform = vi.hoisted(() => ({ mac: false }));
 vi.mock("./platform", () => ({ isMac: () => platform.mac }));
+/** The swap the live terminal attaches: `attach` records its terminal and options and hands back spies. */
+type SwapSpies = { addReply: ReturnType<typeof vi.fn>; setRaw: ReturnType<typeof vi.fn>; clear: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> };
+const swap = vi.hoisted(() => ({ attach: vi.fn(), coverSelection: vi.fn((_root: HTMLElement) => ""), handle: null as SwapSpies | null }));
+vi.mock("@mdterm/swap", () => ({ attach: (...args: unknown[]) => swap.attach(...args), coverSelection: (root: HTMLElement) => swap.coverSelection(root) }));
+const sessionImageUrl = vi.fn((_session: string, link: string) => Promise.resolve(`data:${link}`));
+vi.mock("./images", () => ({ sessionImageUrl: (session: string, link: string) => sessionImageUrl(session, link) }));
 
 let observed: (() => void) | null = null;
 class FakeObserver {
@@ -124,7 +138,20 @@ class FakeObserver {
 }
 vi.stubGlobal("ResizeObserver", FakeObserver);
 
-import { EXTRA_KEYS, LIGHT_ANSI, REATTACH_MS, copyPasteKey, fitFont, fitFontHeight, keyBytes, mountLive } from "./live";
+import { EXTRA_KEYS, LIGHT_ANSI, REATTACH_MS, copyPasteKey, fitFont, fitFontHeight, keyBytes, mountLive, rawKey } from "./live";
+
+beforeEach(() => {
+  swap.attach.mockReset();
+  swap.attach.mockImplementation(() => {
+    FakeTerminal.last?.calls.push("swap attach");
+    swap.handle = { addReply: vi.fn(), setRaw: vi.fn(), clear: vi.fn(), dispose: vi.fn() };
+    return swap.handle;
+  });
+  swap.handle = null;
+  swap.coverSelection.mockReset();
+  swap.coverSelection.mockReturnValue("");
+  sessionImageUrl.mockClear();
+});
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const attached = { term: 7, viewer: 1, snapshot: "aGk=", rows: 40, cols: 120 };
@@ -733,6 +760,246 @@ describe("mountLive on a remote session", () => {
   });
 });
 
+describe("covers on a remote session", () => {
+  type Frame = { seq: number; kind: string; [field: string]: unknown };
+  const send = (frame: Frame) => (FakeChannel.last as { onmessage: (m: Frame) => void }).onmessage(frame);
+
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    invoke.mockReset();
+    FakeTerminal.last = null;
+    FakeChannel.last = null;
+  });
+
+  it("a_remote_reattach_keeps_swap", async () => {
+    let next = 5;
+    invoke.mockImplementation((cmd: string) => (cmd === "live_attach_remote" ? Promise.resolve(next++) : Promise.resolve(null)));
+    const handle = mountLive(host(), { session: "s1", remote: true }, { sessionId: "s1", format: true });
+    await flush();
+    send({ seq: 0, kind: "attached", snapshot: btoa("hi"), rows: 40, cols: 120 });
+    handle.addReplies([{ id: "u1:0", text: "**one**", cwd: "/p", agent: "claude" }]);
+    // A gap in the numbering: the link attaches again and draws a fresh snapshot.
+    send({ seq: 2, kind: "output", data: btoa("x") });
+    expect(calls("live_attach_remote")).toHaveLength(2);
+    await flush();
+    send({ seq: 0, kind: "attached", snapshot: btoa("fresh"), rows: 40, cols: 120 });
+    expect(term().calls.filter((c) => c === "reset")).toHaveLength(2);
+    // The same swap goes on: its replies stay, to cover the redrawn rows.
+    expect(swap.attach).toHaveBeenCalledTimes(1);
+    expect(swap.handle!.clear).not.toHaveBeenCalled();
+    expect(swap.handle!.dispose).not.toHaveBeenCalled();
+    handle.addReplies([{ id: "u2:0", text: "two", cwd: "/p", agent: "claude" }]);
+    expect(swap.handle!.addReply.mock.calls.map((c) => c[0].id)).toEqual(["u1:0", "u2:0"]);
+    handle.dispose();
+  });
+});
+
+describe("covers", () => {
+  beforeEach(() => {
+    document.body.innerHTML = "";
+    invoke.mockReset();
+    invoke.mockImplementation((cmd: string) => (cmd === "native_attach" ? Promise.resolve(attached) : Promise.resolve(null)));
+    FakeTerminal.last = null;
+    platform.mac = false;
+  });
+  const reply = (id: string, text: string) => ({ id, text, cwd: "/p", agent: "claude" as const });
+  const keydown = (key: string, mods: Partial<KeyboardEventInit>) => new KeyboardEvent("keydown", { key, cancelable: true, ...mods });
+  const pressKey = (key: string, mods: Partial<KeyboardEventInit>) => {
+    const ev = keydown(key, mods);
+    return { kept: term().keyHandler!(ev), prevented: ev.defaultPrevented };
+  };
+  const clipboard = () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, "clipboard", { value: { writeText, readText: vi.fn(() => Promise.resolve("")) }, configurable: true });
+    return writeText;
+  };
+  /** The options the terminal gave swap. */
+  const swapOpts = () => swap.attach.mock.calls[0][1] as { imageUrl(src: string, r: unknown): unknown; onLog?(line: string): void; appKey?(ev: KeyboardEvent): boolean };
+
+  it("formats_only_when_asked", async () => {
+    const handle = mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    expect(handle.formats).toBe(true);
+    expect(swap.attach).toHaveBeenCalledTimes(1);
+    expect(swap.attach.mock.calls[0][0]).toBe(term());
+    // Swap needs the terminal's element: it attaches after open.
+    expect(term().calls.indexOf("swap attach")).toBeGreaterThan(term().calls.indexOf("open modal__live"));
+    handle.dispose();
+
+    swap.attach.mockClear();
+    const plain = mountLive(host(), { pid: 1 }, { sessionId: "s", format: false });
+    expect(plain.formats).toBe(false);
+    plain.addReplies([reply("u1:0", "hi")]);
+    plain.toggleRaw();
+    // No options at all: the cardless terminal of a session just started.
+    const bare = mountLive(host(), { term: 9 });
+    expect(bare.formats).toBe(false);
+    expect(swap.attach).not.toHaveBeenCalled();
+  });
+
+  it("addReplies_passes_each_reply_with_agent_claude", () => {
+    const handle = mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    handle.addReplies([
+      { id: "u1:0", text: "one", cwd: "/p" } as never,
+      reply("u1:2", "two"),
+    ]);
+    expect(swap.handle!.addReply.mock.calls.map((c) => c[0])).toEqual([reply("u1:0", "one"), reply("u1:2", "two")]);
+  });
+
+  it("loads a cover's pictures through the session's images, and none without a session", () => {
+    mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    void swapOpts().imageUrl("shot.png", reply("u1:0", "![x](shot.png)"));
+    expect(sessionImageUrl).toHaveBeenCalledWith("s", "shot.png");
+    swap.attach.mockClear();
+    sessionImageUrl.mockClear();
+    mountLive(host(), { pid: 1 }, { format: true });
+    expect(swapOpts().imageUrl("shot.png", reply("u1:0", ""))).toBeNull();
+    expect(sessionImageUrl).not.toHaveBeenCalled();
+  });
+
+  it("raw_shortcut_toggles", async () => {
+    for (const mac of [true, false]) {
+      platform.mac = mac;
+      swap.attach.mockClear();
+      mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+      await flush();
+      const mods = mac ? { metaKey: true, shiftKey: true } : { ctrlKey: true, shiftKey: true };
+      expect(pressKey("R", mods)).toEqual({ kept: false, prevented: true });
+      expect(swap.handle!.setRaw.mock.calls).toEqual([[true]]);
+      // The key's keyup is Maya's too, and toggles nothing.
+      expect(term().keyHandler!(new KeyboardEvent("keyup", { key: "R", ...mods }))).toBe(false);
+      expect(pressKey("R", mods)).toEqual({ kept: false, prevented: true });
+      expect(swap.handle!.setRaw.mock.calls).toEqual([[true], [false]]);
+      expect(calls("native_input")).toEqual([]);
+    }
+  });
+
+  it("leaves the raw shortcut to the program when the terminal does not format", async () => {
+    mountLive(host(), { pid: 1 }, { format: false });
+    await flush();
+    expect(pressKey("R", { ctrlKey: true, shiftKey: true })).toEqual({ kept: true, prevented: false });
+  });
+
+  it("press_raw_toggles_and_sends_nothing", async () => {
+    const handle = mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    await flush();
+    handle.press("raw");
+    handle.press("raw");
+    expect(swap.handle!.setRaw.mock.calls).toEqual([[true], [false]]);
+    expect(calls("native_input")).toEqual([]);
+    handle.toggleRaw();
+    expect(swap.handle!.setRaw.mock.calls).toEqual([[true], [false], [true]]);
+    // A terminal that does not format sends nothing for it either.
+    mountLive(host(), { pid: 1 }, { format: false });
+    await flush();
+    invoke.mockClear();
+    const plain = mountLive(host(), { pid: 1 });
+    await flush();
+    plain.press("raw");
+    expect(calls("native_input")).toEqual([]);
+  });
+
+  it("copy_takes_the_cover_selection_first", async () => {
+    const writeText = clipboard();
+    const h = host();
+    mountLive(h, { pid: 1 }, { sessionId: "s", format: true });
+    await flush();
+    term().selection = "terminal text";
+    swap.coverSelection.mockReturnValue("x");
+    expect(pressKey("C", { ctrlKey: true, shiftKey: true })).toEqual({ kept: false, prevented: true });
+    expect(swap.coverSelection).toHaveBeenCalledWith(h);
+    expect(writeText).toHaveBeenLastCalledWith("x");
+    swap.coverSelection.mockReturnValue("");
+    pressKey("C", { ctrlKey: true, shiftKey: true });
+    expect(writeText).toHaveBeenLastCalledWith("terminal text");
+  });
+
+  it("swap's appKey runs Maya's raw and copy keys while text is selected in a cover", async () => {
+    const writeText = clipboard();
+    mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    await flush();
+    const appKey = swapOpts().appKey!;
+    swap.coverSelection.mockReturnValue("picked");
+    const copy = keydown("C", { ctrlKey: true, shiftKey: true });
+    expect(appKey(copy)).toBe(true);
+    expect(copy.defaultPrevented).toBe(true);
+    expect(writeText).toHaveBeenCalledWith("picked");
+    expect(appKey(keydown("R", { ctrlKey: true, shiftKey: true }))).toBe(true);
+    expect(swap.handle!.setRaw).toHaveBeenCalledWith(true);
+    // Any other key is not Maya's: swap gives it to the terminal.
+    expect(appKey(keydown("a", {}))).toBe(false);
+    expect(appKey(keydown("c", { ctrlKey: true }))).toBe(false);
+  });
+
+  it("a new terminal selection drops the one in a cover, so copy takes the newer", async () => {
+    mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    await flush();
+    const p = document.createElement("p");
+    p.textContent = "cover text";
+    document.body.append(p);
+    window.getSelection()!.selectAllChildren(p);
+    swap.coverSelection.mockReturnValue("cover text");
+    term().selection = "terminal";
+    term().selectionListener!();
+    expect(window.getSelection()!.isCollapsed).toBe(true);
+  });
+
+  it("a click on a cover gives the terminal back its focus, unless it selected text", async () => {
+    const h = host();
+    const handle = mountLive(h, { pid: 1 }, { sessionId: "s", format: true });
+    await flush();
+    const layer = document.createElement("div");
+    layer.className = "swap-layer";
+    const button = document.createElement("button");
+    layer.append(button);
+    h.append(layer);
+    const focuses = () => term().calls.filter((c) => c === "focus").length;
+    button.click();
+    expect(focuses()).toBe(1);
+    // A click elsewhere in the terminal is xterm's own.
+    h.click();
+    expect(focuses()).toBe(1);
+    const p = document.createElement("p");
+    p.textContent = "chosen";
+    layer.append(p);
+    window.getSelection()!.selectAllChildren(p);
+    button.click();
+    expect(focuses()).toBe(1);
+    window.getSelection()!.removeAllRanges();
+    handle.dispose();
+    button.click();
+    expect(focuses()).toBe(1);
+  });
+
+  it("dispose_disposes_swap", async () => {
+    const handle = mountLive(host(), { pid: 1 }, { sessionId: "s", format: true });
+    await flush();
+    handle.dispose();
+    expect(swap.handle!.dispose).toHaveBeenCalledTimes(1);
+    expect(term().disposed).toBe(true);
+    handle.dispose();
+    expect(swap.handle!.dispose).toHaveBeenCalledTimes(1);
+    handle.addReplies([reply("u1:0", "late")]);
+    expect(swap.handle!.addReply).not.toHaveBeenCalled();
+  });
+});
+
+describe("rawKey", () => {
+  const key = (key: string, mods: Partial<KeyboardEventInit> = {}) => new KeyboardEvent("keydown", { key, ...mods });
+
+  it("is Cmd+Shift+R on macOS and Ctrl+Shift+R elsewhere", () => {
+    expect(rawKey(key("R", { metaKey: true, shiftKey: true }), true)).toBe(true);
+    expect(rawKey(key("r", { metaKey: true, shiftKey: true }), true)).toBe(true);
+    expect(rawKey(key("R", { ctrlKey: true, shiftKey: true }), false)).toBe(true);
+    expect(rawKey(key("R", { ctrlKey: true, shiftKey: true }), true)).toBe(false);
+    expect(rawKey(key("R", { metaKey: true, shiftKey: true }), false)).toBe(false);
+    expect(rawKey(key("r", { ctrlKey: true }), false)).toBe(false);
+    expect(rawKey(key("r", { ctrlKey: true }), true)).toBe(false);
+    expect(rawKey(key("r", { metaKey: true }), true)).toBe(false);
+    expect(rawKey(key("C", { metaKey: true, shiftKey: true }), true)).toBe(false);
+    expect(rawKey(key("R", { ctrlKey: true, shiftKey: true, altKey: true }), false)).toBe(false);
+  });
+});
+
 describe("the extra keys", () => {
   it("keyBytes follows the cursor mode", () => {
     expect(keyBytes("up", false)).toBe("\x1b[A");
@@ -743,8 +1010,9 @@ describe("the extra keys", () => {
     expect(keyBytes("esc", true)).toBe("\x1b");
     expect(keyBytes("tab", false)).toBe("\t");
     expect(keyBytes("ctrl-c", true)).toBe("\x03");
-    expect(EXTRA_KEYS.map(([, l]) => l)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→"]);
-    expect(EXTRA_KEYS.map(([k]) => k)).toEqual(["esc", "tab", "ctrl-c", "left", "up", "down", "right"]);
+    expect(EXTRA_KEYS.map(([, l]) => l)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→", "Raw"]);
+    expect(EXTRA_KEYS.map(([k]) => k)).toEqual(["esc", "tab", "ctrl-c", "left", "up", "down", "right", "raw"]);
+    expect(EXTRA_KEYS[EXTRA_KEYS.length - 1]).toEqual(["raw", "Raw"]);
   });
 
   it("fitFontHeight fits the lines between 8 and 12.5", () => {

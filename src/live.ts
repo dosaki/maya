@@ -1,21 +1,38 @@
 // The live terminal of a Native session: an xterm.js terminal attached to
 // the pseudo-terminal Maya hosts, typed into directly as in a terminal app.
 
-// xterm's own styles come with this module: only a page that opens a live terminal loads them.
+// xterm's own styles, and the covers', come with this module: only a page that opens a live terminal loads them.
 import "@xterm/xterm/css/xterm.css";
+import "@mdterm/swap/styles.css";
+import { attach as attachSwap, coverSelection, type Reply, type SwapHandle } from "@mdterm/swap";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
+import { sessionImageUrl } from "./images";
 import { type ExtraKey, keyBytes } from "./livekeys";
 import { isMac } from "./platform";
 
 export { EXTRA_KEYS, type ExtraKey, keyBytes } from "./livekeys";
+export type { Reply } from "@mdterm/swap";
+
+/** How a live terminal shows: `format` covers Claude's finished replies with their rendered Markdown. */
+export interface LiveOptions {
+  /** The session the terminal belongs to, whose machine a cover's pictures load from. */
+  sessionId?: string;
+  format: boolean;
+}
 
 export interface LiveHandle {
   dispose(): void;
   focus(): void;
-  /** Types one of the extra keys, as the program's cursor mode wants it. */
+  /** Types one of the extra keys, as the program's cursor mode wants it; `raw` toggles the raw view instead. */
   press(key: ExtraKey): void;
+  /** Claude's replies, for the covers; nothing when the terminal does not format. */
+  addReplies(replies: Reply[]): void;
+  /** Hides the covers, to show Claude's own text, or shows them again. */
+  toggleRaw(): void;
+  /** True when the terminal covers Claude's replies. */
+  readonly formats: boolean;
 }
 
 /** What the backend streams to a viewer, bytes as base64. */
@@ -61,6 +78,12 @@ export function copyPasteKey(ev: KeyboardEvent, mac: boolean): "copy" | "paste" 
   if (!mods) return null;
   const key = ev.key.toLowerCase();
   return key === "c" ? "copy" : key === "v" ? "paste" : null;
+}
+
+/** True when `ev` is the raw view's key: Cmd+Shift+R on macOS, Ctrl+Shift+R elsewhere. */
+export function rawKey(ev: KeyboardEvent, mac: boolean): boolean {
+  const mods = mac ? ev.metaKey && ev.shiftKey && !ev.ctrlKey && !ev.altKey : ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey;
+  return mods && ev.key.toLowerCase() === "r";
 }
 
 function decode(b64: string): Uint8Array {
@@ -135,8 +158,10 @@ interface Link {
  * `target` names. A local snapshot is drawn at the size it was taken at,
  * then the terminal fits `host` and the program is told the new size. A
  * remote one keeps the host's size and fits its font to `host` instead.
+ * With `opts.format`, Claude's replies given to `addReplies` cover the rows
+ * they were printed on, rendered; the covers outlive a remote redraw.
  */
-export function mountLive(host: HTMLElement, target: LiveTarget): LiveHandle {
+export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptions = { format: false }): LiveHandle {
   const term = new Terminal({ scrollback: 10000, cursorBlink: true, allowProposedApi: false, theme: themeOf(host), fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 });
   let link: Link;
   if ("remote" in target) {
@@ -149,6 +174,7 @@ export function mountLive(host: HTMLElement, target: LiveTarget): LiveHandle {
     link = attachLocal(term, fit, target);
   }
   let disposed = false;
+  let raw = false;
   const send = (bytes: Uint8Array) => link.send(bytes);
 
   term.onData((data) => send(new TextEncoder().encode(data)));
@@ -156,18 +182,32 @@ export function mountLive(host: HTMLElement, target: LiveTarget): LiveHandle {
   term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
 
   const mac = isMac();
-  term.attachCustomKeyEventHandler((ev) => {
+  const toggleRaw = () => {
+    if (!swap || disposed) return;
+    raw = !raw;
+    swap.setRaw(raw);
+  };
+  /** Runs Maya's own key; true when `ev` was one, and the program must not get it. */
+  const ownKey = (ev: KeyboardEvent): boolean => {
+    if (swap && rawKey(ev, mac)) {
+      if (ev.type === "keydown") {
+        ev.preventDefault();
+        toggleRaw();
+      }
+      return true;
+    }
     const key = copyPasteKey(ev, mac);
-    if (!key) return true;
+    if (!key) return false;
     // On macOS the webview's own paste (not prevented) reaches xterm's
     // textarea, and xterm pastes it, bracketed when the program asks;
     // reading the clipboard instead would show WebKit's Paste prompt.
-    if (key === "paste" && mac) return false;
+    if (key === "paste" && mac) return true;
     if (ev.type === "keydown") {
       // Neither the webview's own copy or paste nor the key itself reaches the program.
       ev.preventDefault();
       if (key === "copy") {
-        const text = term.getSelection();
+        // Text selected in a cover comes first: the terminal's is under it.
+        const text = (swap ? coverSelection(host) : "") || term.getSelection();
         if (text) void navigator.clipboard.writeText(text).catch(() => undefined);
       } else {
         // Elsewhere Ctrl+V is the program's (^V), and not every webview pastes
@@ -180,8 +220,34 @@ export function mountLive(host: HTMLElement, target: LiveTarget): LiveHandle {
           .catch(() => undefined);
       }
     }
-    return false;
-  });
+    return true;
+  };
+  term.attachCustomKeyEventHandler((ev) => !ownKey(ev));
+
+  const swap: SwapHandle | null = opts.format
+    ? attachSwap(term, {
+        imageUrl: (src) => (opts.sessionId ? sessionImageUrl(opts.sessionId, src) : null),
+        onLog: (line) => {
+          if (import.meta.env.DEV) console.debug(`swap: ${line}`);
+        },
+        // Maya's keys still work while text is selected in a cover.
+        appKey: ownKey,
+      })
+    : null;
+  // A click on a cover (Copy, Expand, a link) leaves the focus off the
+  // terminal; it gets it back, unless the click selected text.
+  const refocus = (e: MouseEvent) => {
+    if (!(e.target instanceof Element) || !e.target.closest(".swap-layer")) return;
+    if (window.getSelection()?.toString()) return;
+    term.focus();
+  };
+  if (swap) {
+    host.addEventListener("click", refocus);
+    // A new terminal selection replaces one in a cover, so copy takes the newer.
+    term.onSelectionChange(() => {
+      if (!disposed && term.hasSelection() && coverSelection(host)) window.getSelection()?.removeAllRanges();
+    });
+  }
 
   const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => link.refit());
   observer?.observe(host);
@@ -197,15 +263,24 @@ export function mountLive(host: HTMLElement, target: LiveTarget): LiveHandle {
       disposed = true;
       observer?.disconnect();
       restyle.disconnect();
+      host.removeEventListener("click", refocus);
       link.detach();
+      swap?.dispose();
       term.dispose();
     },
     focus() {
       term.focus();
     },
     press(key) {
-      send(new TextEncoder().encode(keyBytes(key, term.modes.applicationCursorKeysMode)));
+      if (key === "raw") toggleRaw();
+      else send(new TextEncoder().encode(keyBytes(key, term.modes.applicationCursorKeysMode)));
     },
+    addReplies(replies) {
+      if (!swap || disposed) return;
+      for (const r of replies) swap.addReply({ ...r, agent: "claude" });
+    },
+    toggleRaw,
+    formats: !!swap,
   };
 }
 

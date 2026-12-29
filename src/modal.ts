@@ -20,7 +20,7 @@ import { attachSlashMenu, type SlashMenu } from "./slash";
 import { cachedCommands, commandsKey, rememberCommands } from "./slash-cache";
 import { costText, hasReset, stageFor, usageStrip, type Stage } from "./usage";
 import { renderAnsi } from "./ansi";
-import type { LiveHandle, LiveTarget } from "./live";
+import type { LiveHandle, LiveOptions, LiveTarget, Reply } from "./live";
 import { EXTRA_KEYS, type ExtraKey } from "./livekeys";
 import { folderName } from "./nativeopen";
 
@@ -693,12 +693,18 @@ function statusFoot(card: Card, nowMs: number): HTMLElement {
   return foot;
 }
 
-/** The phone's row of extra keys under the live terminal: the keys its on-screen keyboard cannot send. */
+/**
+ * The phone's row of extra keys under the live terminal: the keys its
+ * on-screen keyboard cannot send. Raw starts hidden: it shows once the
+ * terminal mounted there formats (see `syncLive`).
+ */
 function renderLiveKeys(h: ModalHandlers): HTMLElement {
   const row = el("div", "modal__keys");
   for (const [key, label] of EXTRA_KEYS) {
     const button = el("button", "card__btn", label);
     button.type = "button";
+    button.dataset.key = key;
+    if (key === "raw") button.hidden = true;
     // Taking no focus, the terminal keeps it and the keyboard stays up.
     button.addEventListener("pointerdown", (e) => e.preventDefault());
     button.addEventListener("mousedown", (e) => e.preventDefault());
@@ -1146,17 +1152,21 @@ let liveCode: Promise<typeof import("./live")> | null = null;
 /**
  * Mounts a live terminal in `el` once its code has loaded. A handle
  * disposed before then, or an element gone from the page, mounts nothing;
- * a focus asked for meanwhile is given once it mounts.
+ * a focus asked for meanwhile is given once it mounts, and replies given
+ * meanwhile reach it then.
  */
-function mountLater(el: HTMLElement, target: LiveTarget): LiveHandle {
+export function mountLater(el: HTMLElement, target: LiveTarget, opts: LiveOptions): LiveHandle {
   let handle: LiveHandle | null = null;
   let disposed = false;
   let focus = false;
+  let early: Reply[] = [];
   liveCode ??= import("./live");
   liveCode
     .then(({ mountLive }) => {
       if (disposed || !el.isConnected) return;
-      handle = mountLive(el, target);
+      handle = mountLive(el, target, opts);
+      if (early.length) handle.addReplies(early);
+      early = [];
       if (focus) handle.focus();
     })
     .catch((e) => {
@@ -1176,6 +1186,14 @@ function mountLater(el: HTMLElement, target: LiveTarget): LiveHandle {
     press(key) {
       handle?.press(key);
     },
+    addReplies(replies) {
+      if (handle) handle.addReplies(replies);
+      else if (opts.format && !disposed) early.push(...replies);
+    },
+    toggleRaw() {
+      handle?.toggleRaw();
+    },
+    formats: opts.format,
   };
 }
 
@@ -1194,7 +1212,10 @@ function syncLive(host: HTMLElement, focus: boolean): void {
   const card = current.model.card;
   // A session on another Maya is reached by its id, through the main.
   const target: LiveTarget = card.machine ? { session: card.sessionId, remote: true } : { pid: card.pid };
-  if (el && !current.live) current.live = { el, handle: mountLater(el, target) };
+  if (el && !current.live) current.live = { el, handle: mountLater(el, target, { sessionId: card.sessionId, format: false }) };
+  // The phone's Raw key shows only over a terminal that formats.
+  const rawButton = host.querySelector<HTMLButtonElement>('.modal__keys [data-key="raw"]');
+  if (rawButton) rawButton.hidden = !current.live?.handle.formats;
   if (focus) current.live?.handle.focus();
 }
 
@@ -1638,7 +1659,8 @@ export function openTermViewer(term: number, dir: string): void {
     if (e.key === "Escape" && !(e.target instanceof Element && e.target.closest(".modal__live"))) closeModal();
   };
   document.addEventListener("keydown", keyHandler);
-  const handle = mountLater(host.querySelector<HTMLElement>(".modal__live")!, { term });
+  // A session just started has no card yet, so no harness: its terminal never formats.
+  const handle = mountLater(host.querySelector<HTMLElement>(".modal__live")!, { term }, { format: false });
   bare = { handle, keyHandler };
   handle.focus();
 }

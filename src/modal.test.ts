@@ -4,16 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
-const live = vi.hoisted(() => ({ mounts: [] as { host: HTMLElement; pid?: number; term?: number; session?: string; remote?: boolean; dispose: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn>; press: ReturnType<typeof vi.fn> }[] }));
+type LiveOpts = { sessionId?: string; format: boolean };
+const live = vi.hoisted(() => ({ mounts: [] as { host: HTMLElement; pid?: number; term?: number; session?: string; remote?: boolean; opts: LiveOpts; formats: boolean; dispose: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn>; press: ReturnType<typeof vi.fn>; addReplies: ReturnType<typeof vi.fn>; toggleRaw: ReturnType<typeof vi.fn> }[] }));
 vi.mock("./live", () => ({
-  mountLive: (host: HTMLElement, target: { pid?: number; term?: number; session?: string; remote?: boolean }) => {
-    const m = { host, pid: target.pid, term: target.term, session: target.session, remote: target.remote, dispose: vi.fn(), focus: vi.fn(), press: vi.fn() };
+  mountLive: (host: HTMLElement, target: { pid?: number; term?: number; session?: string; remote?: boolean }, opts: LiveOpts) => {
+    const m = { host, pid: target.pid, term: target.term, session: target.session, remote: target.remote, opts, formats: opts?.format ?? false, dispose: vi.fn(), focus: vi.fn(), press: vi.fn(), addReplies: vi.fn(), toggleRaw: vi.fn() };
     live.mounts.push(m);
     return m;
   },
 }));
 
-import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
+import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, mountLater, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
 import { comboLabel, defaultKeys, setEnterAddsLine, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
@@ -1769,8 +1770,42 @@ describe("a Native session's live terminal", () => {
     await openModal({ ...native, machine: "desk", live: true });
     await flush();
     expect(live.mounts.map((m) => [m.session, m.remote, m.pid])).toEqual([["n1", true, undefined]]);
+    expect(live.mounts[0].opts.sessionId).toBe("n1");
     closeModal();
     setViewerTheme("chat");
+  });
+
+  it("mountLater hands the terminal its options, and replies given before it loads reach it once it mounts", async () => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    const handle = mountLater(el, { pid: 3 }, { sessionId: "s", format: true });
+    // Known before the terminal's code loads: the phone's Raw key follows it.
+    expect(handle.formats).toBe(true);
+    const reply = { id: "u1:0", text: "**hi**", cwd: "/p", agent: "claude" as const };
+    handle.addReplies([reply]);
+    await flush();
+    const m = live.mounts[live.mounts.length - 1];
+    expect(m.opts).toEqual({ sessionId: "s", format: true });
+    expect(m.addReplies).toHaveBeenCalledWith([reply]);
+    handle.addReplies([{ ...reply, id: "u2:0" }]);
+    expect(m.addReplies).toHaveBeenLastCalledWith([{ ...reply, id: "u2:0" }]);
+    handle.toggleRaw();
+    expect(m.toggleRaw).toHaveBeenCalledTimes(1);
+    handle.dispose();
+    el.remove();
+
+    // A terminal that does not format keeps nothing for later.
+    const plainEl = document.createElement("div");
+    document.body.append(plainEl);
+    const plain = mountLater(plainEl, { pid: 4 }, { format: false });
+    expect(plain.formats).toBe(false);
+    plain.addReplies([reply]);
+    await flush();
+    const p = live.mounts[live.mounts.length - 1];
+    expect(p.opts).toEqual({ format: false });
+    expect(p.addReplies).not.toHaveBeenCalled();
+    plain.dispose();
+    plainEl.remove();
   });
 
   it("the phone's live viewer shows the extra keys and they type", async () => {
@@ -1782,7 +1817,10 @@ describe("a Native session's live terminal", () => {
       const panel = host().querySelector(".modal__panel")!;
       expect([...panel.children].map((c) => c.className)).toEqual(["modal__head", "modal__reply", "modal__live modal__live--remote", "modal__keys", "modal__statusline modal__statusline--foot"]);
       const buttons = [...host().querySelectorAll<HTMLButtonElement>(".modal__keys button")];
-      expect(buttons.map((b) => b.textContent)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→"]);
+      expect(buttons.map((b) => b.textContent)).toEqual(["Esc", "Tab", "Ctrl+C", "←", "↑", "↓", "→", "Raw"]);
+      // Raw shows only over a terminal that formats Claude's replies; this one does not.
+      expect(live.mounts[0].formats).toBe(false);
+      expect(buttons.filter((b) => b.hidden).map((b) => b.textContent)).toEqual(["Raw"]);
       // Pressing a key keeps the terminal's focus, so the keyboard stays up.
       const down = new PointerEvent("pointerdown", { bubbles: true, cancelable: true });
       buttons[2].dispatchEvent(down);
@@ -1794,6 +1832,7 @@ describe("a Native session's live terminal", () => {
       await flush();
       host().querySelectorAll<HTMLButtonElement>(".modal__keys button")[0].click();
       expect(live.mounts[0].press).toHaveBeenLastCalledWith("esc");
+      expect(host().querySelector<HTMLButtonElement>('.modal__keys [data-key="raw"]')!.hidden).toBe(true);
       expect(live.mounts).toHaveLength(1);
       closeModal();
       // Only a live viewer has them.
@@ -1853,6 +1892,8 @@ describe("the viewer of a Native session with no card yet", () => {
     await flush();
     expect(host().querySelector(".modal__title")?.textContent).toBe("eye");
     expect(live.mounts.map((m) => [m.term, m.pid])).toEqual([[9, undefined]]);
+    // A session with no card yet has no harness: its terminal never formats.
+    expect(live.mounts[0].opts).toEqual({ format: false });
     expect(live.mounts[0].host).toBe(host().querySelector(".modal__live"));
     expect(live.mounts[0].focus).toHaveBeenCalled();
     // Escape inside the terminal is the program's.
