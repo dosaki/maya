@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 /** Where a view's images come from: a session's own machine, or the main's chat. */
 export type ImageSource = { kind: "session"; sessionId: string } | { kind: "chat" };
 
-type Entry = { state: "loading" } | { state: "ok"; url: string } | { state: "failed"; reason: string; at: number };
+type Entry = { state: "loading"; done: Promise<void> } | { state: "ok"; url: string } | { state: "failed"; reason: string; at: number };
 
 /** A failed image is asked again once this long has passed (a phone reconnecting, a busy assistant). */
 export const FAILED_TTL_MS = 45_000;
@@ -103,8 +103,9 @@ function settle(key: string, link: string): void {
   }
 }
 
-function load(source: ImageSource, link: string, key: string): void {
-  const mine: Entry = { state: "loading" };
+function load(source: ImageSource, link: string, key: string): Promise<void> {
+  let finish!: () => void;
+  const mine: Entry = { state: "loading", done: new Promise<void>((r) => { finish = r; }) };
   cache.set(key, mine);
   const asked = source.kind === "session" ? invoke<{ url: string }>("session_image", { sessionId: source.sessionId, path: link }) : invoke<{ url: string }>("chat_image", { path: link });
   // A result that arrives after the entry was forgotten or replaced is stale.
@@ -119,7 +120,32 @@ function load(source: ImageSource, link: string, key: string): void {
       if (!current()) return;
       cache.set(key, { state: "failed", reason: typeof e === "string" ? e : e instanceof Error ? e.message : "It could not be read.", at: Date.now() });
     },
-  ).then(() => settle(key, link));
+  ).then(() => {
+    settle(key, link);
+    finish();
+  });
+  return mine.done;
+}
+
+/**
+ * A session's local picture as a URL, from the same cache as `fillImages`
+ * (so neither asks twice). `null` for a link that is refused or on the web
+ * (the caller handles web links on a click) and for a picture that failed.
+ */
+export async function sessionImageUrl(sessionId: string, link: string): Promise<string | null> {
+  if (classify(link) !== "local") return null;
+  const key = `${sourceKey({ kind: "session", sessionId })}|${link}`;
+  let entry = cache.get(key);
+  if (!entry || (entry.state === "failed" && Date.now() - entry.at >= FAILED_TTL_MS)) {
+    await load({ kind: "session", sessionId }, link, key);
+    entry = cache.get(key);
+  } else if (entry.state === "loading") {
+    await entry.done;
+    entry = cache.get(key);
+  }
+  if (entry?.state !== "ok") return null;
+  keep(key);
+  return entry.url;
 }
 
 /**
