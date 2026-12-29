@@ -622,6 +622,59 @@ pub fn read_turns(path: &Path, max_turns: usize) -> Vec<Turn> {
         .unwrap_or_default()
 }
 
+/// The most replies `read_replies` keeps.
+pub const MAX_REPLIES: usize = 60;
+
+/// One block of text Claude wrote, as the viewer's reply covers need it.
+/// `id` is the entry's uuid and the block's place in its content
+/// (`"<uuid>:<index>"`), so the same reply has the same id on every read.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Reply {
+    pub id: String,
+    pub text: String,
+    pub cwd: String,
+}
+
+fn parse_replies(text: &str) -> Vec<Reply> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        if v["type"] != "assistant" {
+            continue;
+        }
+        let (Some(uuid), Some(blocks)) = (v["uuid"].as_str(), v["message"]["content"].as_array()) else { continue };
+        let cwd = v["cwd"].as_str().unwrap_or("");
+        for (i, b) in blocks.iter().enumerate() {
+            if b["type"] != "text" {
+                continue;
+            }
+            let Some(t) = b["text"].as_str().filter(|t| !t.trim().is_empty()) else { continue };
+            out.push(Reply { id: format!("{uuid}:{i}"), text: t.to_string(), cwd: cwd.to_string() });
+        }
+    }
+    out
+}
+
+/// The last `max` text blocks Claude wrote, oldest first, from the newest
+/// 1 MB of the transcript's lines (lines over 256 KB and a half-written
+/// last line are skipped).
+pub fn read_replies(path: &Path, max: usize) -> Vec<Reply> {
+    let mut replies = tail_lines(path, TURNS_TAIL_BYTES, TURNS_LINE_MAX_BYTES, TURNS_SCAN_MAX_BYTES).map(|t| parse_replies(&t)).unwrap_or_default();
+    let excess = replies.len().saturating_sub(max);
+    replies.drain(..excess);
+    replies
+}
+
+/// The replies after the one with id `after`; all of them when `after` is
+/// `None` or not among them.
+pub fn replies_after(replies: Vec<Reply>, after: Option<&str>) -> Vec<Reply> {
+    match after.and_then(|a| replies.iter().position(|r| r.id == a)) {
+        Some(i) => replies.into_iter().skip(i + 1).collect(),
+        None => replies,
+    }
+}
+
 /// Caches parsed tails per path, re-reading only when size or mtime changes.
 #[derive(Default)]
 pub struct TailCache {
@@ -770,6 +823,55 @@ mod tests {
 
     fn fixture(name: &str) -> String {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/transcript").join(name)).unwrap()
+    }
+
+
+    fn reply_line(uuid: &str, content: Value) -> String {
+        serde_json::json!({"type":"assistant","uuid":uuid,"cwd":"/w","message":{"role":"assistant","content":content}}).to_string()
+    }
+
+    #[test]
+    fn read_replies_gives_one_reply_per_text_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let a = reply_line("u1", serde_json::json!([{"type":"text","text":"a"},{"type":"tool_use","id":"x","name":"Bash","input":{}},{"type":"text","text":"b"},{"type":"text","text":"  "}]));
+        let user = serde_json::json!({"type":"user","uuid":"u0","message":{"role":"user","content":[{"type":"text","text":"hi"}]}});
+        std::fs::write(&path, format!("{user}\n{a}\n")).unwrap();
+        let r = |id: &str, text: &str| Reply { id: id.into(), text: text.into(), cwd: "/w".into() };
+        assert_eq!(read_replies(&path, MAX_REPLIES), vec![r("u1:0", "a"), r("u1:2", "b")]);
+    }
+
+    #[test]
+    fn read_replies_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let lines: Vec<String> = (0..70).map(|i| reply_line(&format!("u{i}"), serde_json::json!([{"type":"text","text":"x"}]))).collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let got = read_replies(&path, MAX_REPLIES);
+        assert_eq!(got.len(), 60);
+        assert_eq!(got.first().unwrap().id, "u10:0");
+        assert_eq!(got.last().unwrap().id, "u69:0");
+    }
+
+    #[test]
+    fn read_replies_skips_a_half_written_last_line_and_a_huge_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.jsonl");
+        let first = reply_line("u1", serde_json::json!([{"type":"text","text":"one"}]));
+        let huge = reply_line("uh", serde_json::json!([{"type":"text","text":"y".repeat(TURNS_LINE_MAX_BYTES + 10)}]));
+        let last = reply_line("u2", serde_json::json!([{"type":"text","text":"two"}]));
+        std::fs::write(&path, format!("{first}\n{huge}\n{last}\n{{\"type\":\"assistant\",\"uuid\":\"u3\",\"mess")).unwrap();
+        let ids: Vec<String> = read_replies(&path, MAX_REPLIES).into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec!["u1:0", "u2:0"]);
+    }
+
+    #[test]
+    fn replies_after_gives_the_rest_or_all() {
+        let all: Vec<Reply> = (0..3).map(|i| Reply { id: format!("u{i}:0"), text: "x".into(), cwd: String::new() }).collect();
+        let ids = |v: Vec<Reply>| v.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(replies_after(all.clone(), Some("u1:0"))), vec!["u2:0"]);
+        assert_eq!(replies_after(all.clone(), Some("gone")).len(), 3);
+        assert_eq!(replies_after(all, None).len(), 3);
     }
 
     #[test]
