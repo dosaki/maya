@@ -1991,6 +1991,24 @@ describe("session viewer", () => {
     sel.dispatchEvent(new Event("change"));
     expect(h.onViewerTheme).toHaveBeenCalledWith("terminal");
   });
+
+  it("offers to format Claude's replies in the terminal beside the viewer's look", () => {
+    const h = { ...handlers(), onFormatTerminalReplies: vi.fn() };
+    const el = renderSettings({ ...voiceBase }, h);
+    const box = el.querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!;
+    expect(box.checked).toBe(true);
+    const row = box.closest(".settings__row")!;
+    expect(row.querySelector(".settings__label")?.textContent).toBe("Format Claude's replies in the terminal");
+    expect(el.querySelector("select[name=viewerTheme]")!.closest(".settings__row")!.nextElementSibling).toBe(row);
+    box.checked = false;
+    box.dispatchEvent(new Event("change"));
+    expect(h.onFormatTerminalReplies).toHaveBeenCalledWith(false);
+  });
+
+  it("shows the saved choice not to format replies", () => {
+    const box = renderSettings({ ...voiceBase, formatTerminalReplies: false }, handlers()).querySelector<HTMLInputElement>("input[name=formatTerminalReplies]")!;
+    expect(box.checked).toBe(false);
+  });
 });
 
 describe("Settings → Work Items", () => {

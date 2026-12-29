@@ -2056,3 +2056,14 @@ describe("renaming a session in the viewer", () => {
     expect(host().querySelector(".modal__status")?.textContent).toContain("Renamed to new-name");
   });
 });
+
+describe("formatting terminal replies", () => {
+  it("is on until set off", async () => {
+    const { formatsTerminalReplies, setFormatTerminalReplies } = await import("./modal");
+    expect(formatsTerminalReplies()).toBe(true);
+    setFormatTerminalReplies(false);
+    expect(formatsTerminalReplies()).toBe(false);
+    setFormatTerminalReplies(true);
+    expect(formatsTerminalReplies()).toBe(true);
+  });
+});

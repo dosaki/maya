@@ -390,6 +390,7 @@ fn apply_settings(c: &mut Config, from: &Config) {
     c.speak_notifications = from.speak_notifications;
     c.wake_word = from.wake_word;
     c.viewer_theme = from.viewer_theme;
+    c.format_terminal_replies = from.format_terminal_replies;
 }
 
 /// Saves what the Network screen edits: name, port, the notification switches
@@ -540,6 +541,15 @@ mod tests {
         let mut c = Config::default();
         apply_settings(&mut c, &Config { viewer_theme: maya_core::config::ViewerTheme::Terminal, ..Config::default() });
         assert_eq!(c.viewer_theme, maya_core::config::ViewerTheme::Terminal);
+    }
+
+    #[test]
+    fn settings_carry_formatting_the_terminal_replies() {
+        let mut c = Config::default();
+        apply_settings(&mut c, &Config { format_terminal_replies: false, ..Config::default() });
+        assert!(!c.format_terminal_replies);
+        apply_settings(&mut c, &Config::default());
+        assert!(c.format_terminal_replies);
     }
 
     #[test]

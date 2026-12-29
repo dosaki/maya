@@ -68,6 +68,17 @@ export function isLive(card: Card, theme: ViewerTheme | undefined): boolean {
   return theme === "terminal" && !!card.native && (!card.machine || !!card.live);
 }
 
+let formatReplies = true;
+
+/** Whether a live Claude terminal covers finished replies with rendered Markdown; applies to the next terminal that opens. */
+export function formatsTerminalReplies(): boolean {
+  return formatReplies;
+}
+
+export function setFormatTerminalReplies(on: boolean): void {
+  formatReplies = on;
+}
+
 /** Sets the viewer's look; an open panel is redrawn at once. */
 export function setViewerTheme(t: ViewerTheme): void {
   const before = theme;
