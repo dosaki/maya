@@ -185,6 +185,16 @@ struct Viewer {
     seen: usize,
 }
 
+/// A terminal's question "where is your cursor?" (DSR 6).
+#[cfg(any(windows, test))]
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+/// How far into a terminal's output its pseudo console's start-up cursor
+/// query is looked for (Windows only); one later is a program's own, which
+/// its viewer answers.
+#[cfg(windows)]
+const START_QUERY_WITHIN: usize = 4096;
+
 /// One batch going out: each viewer with the bytes it gets.
 type Delivery = Vec<(u64, Arc<Mutex<Sink>>, Vec<u8>)>;
 
@@ -200,6 +210,24 @@ impl Out {
     fn feed(&mut self, bytes: &[u8]) {
         self.screen.feed(bytes);
         self.pending.extend_from_slice(bytes);
+    }
+
+    /// `feed`, for output that may hold the cursor query a Windows pseudo
+    /// console sends as it starts (`ESC[6n`): it holds the program until the
+    /// terminal says where its cursor is. The query is taken out, so no
+    /// viewer answers it too, and the answer, from this screen, is returned
+    /// for the terminal's input. None when `bytes` hold no query.
+    #[cfg(any(windows, test))]
+    fn feed_answering(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let at = bytes.windows(CURSOR_QUERY.len()).position(|w| w == CURSOR_QUERY);
+        let Some(at) = at else {
+            self.feed(bytes);
+            return None;
+        };
+        self.feed(&bytes[..at]);
+        let (row, col) = self.screen.cursor();
+        self.feed(&bytes[at + CURSOR_QUERY.len()..]);
+        Some(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes())
     }
 
     /// Adds a viewer and returns what it is shown first. The pending bytes
@@ -837,11 +865,34 @@ fn flush(terms: Weak<Terms>, wake: Arc<Wake>, batch: Duration) {
 /// terminal, and tells its end if it ended unseen.
 fn read(id: TermId, term: Arc<Term>, mut reader: Box<dyn Read + Send>, terms: Weak<Terms>, wake: &Wake, ends: &Ends) {
     let mut buf = vec![0u8; 64 * 1024];
+    // A Windows pseudo console asks where the cursor is as it starts, and
+    // runs nothing until it is told. A viewer that attaches after the
+    // question gets only the screen, not the question, so the host answers
+    // it: else a session whose terminal opened late never starts.
+    #[cfg(windows)]
+    let mut read_so_far = 0usize;
+    #[cfg(windows)]
+    let mut awaiting_start_query = true;
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                lock(&term.out).feed(&buf[..n]);
+                let bytes = &buf[..n];
+                #[cfg(windows)]
+                {
+                    if awaiting_start_query && read_so_far < START_QUERY_WITHIN {
+                        let answer = lock(&term.out).feed_answering(bytes);
+                        if let Some(answer) = answer {
+                            awaiting_start_query = false;
+                            let _ = term.input.send((answer, None));
+                        }
+                    } else {
+                        lock(&term.out).feed(bytes);
+                    }
+                    read_so_far += n;
+                }
+                #[cfg(not(windows))]
+                lock(&term.out).feed(bytes);
                 wake.ring(&term);
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -870,6 +921,31 @@ fn read(id: TermId, term: Arc<Term>, mut reader: Box<dyn Read + Send>, terms: We
         if let Some(hook) = ends.unseen.get() {
             hook(Unseen { term: id, folder: term.folder.clone(), lines });
         }
+    }
+}
+
+#[cfg(test)]
+mod start_query_tests {
+    use super::*;
+
+    fn out() -> Out {
+        Out { screen: Screen::new(DEFAULT_ROWS, DEFAULT_COLS), pending: Vec::new(), viewers: Vec::new(), ended: false }
+    }
+
+    #[test]
+    fn the_start_up_cursor_query_is_answered_from_the_screen_and_kept_from_viewers() {
+        let mut o = out();
+        let answer = o.feed_answering(b"ab\x1b[6n\x1b[?25h");
+        assert_eq!(answer.as_deref(), Some(&b"\x1b[1;3R"[..]));
+        assert_eq!(o.pending, b"ab\x1b[?25h");
+    }
+
+    #[test]
+    fn output_with_no_cursor_query_is_fed_as_it_is() {
+        let mut o = out();
+        assert_eq!(o.feed_answering(b"hello\r\n"), None);
+        assert_eq!(o.pending, b"hello\r\n");
+        assert!(o.screen.last_lines(1)[0].contains("hello"));
     }
 }
 

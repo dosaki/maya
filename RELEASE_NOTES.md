@@ -1,3 +1,9 @@
+# 0.80.1
+
+## Fixed
+
+- On Windows, a new Native session could stay at a blinking cursor and never start, most often the first one after Maya opened or updated. It now always starts.
+
 # 0.80.0
 
 ## New
