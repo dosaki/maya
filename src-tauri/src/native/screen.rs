@@ -31,6 +31,12 @@ impl Screen {
         self.parser.set_size(dim(rows), dim(cols));
     }
 
+    /// Where the cursor is, as (row, col) from 0.
+    #[cfg(any(windows, test))]
+    pub fn cursor(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
     /// The size as (rows, cols).
     pub fn size(&self) -> (u16, u16) {
         let (rows, cols) = self.parser.screen().size();
