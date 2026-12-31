@@ -10,7 +10,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { sessionImageUrl } from "./images";
 import { type ExtraKey, keyBytes } from "./livekeys";
-import { isMac } from "./platform";
+import { isMac, isWindows } from "./platform";
 
 export { EXTRA_KEYS, type ExtraKey, keyBytes } from "./livekeys";
 export type { Reply } from "@mdterm/swap";
@@ -69,14 +69,21 @@ interface Attached {
   cols: number;
 }
 
+export type Os = "mac" | "windows" | "linux";
+
 /**
  * Which of the platform's clipboard keys `ev` is: Cmd+C and Cmd+V on macOS,
- * Ctrl+Shift+C and Ctrl+Shift+V elsewhere. Plain Ctrl+C is the program's.
+ * Ctrl+Shift+C and Ctrl+Shift+V elsewhere. Plain Ctrl+C is the program's,
+ * except on Windows, where, as in Windows Terminal, it copies while text is
+ * `selected`, and Ctrl+V pastes. (On Linux Claude pastes pictures on Ctrl+V.)
  */
-export function copyPasteKey(ev: KeyboardEvent, mac: boolean): "copy" | "paste" | null {
-  const mods = mac ? ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey : ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey;
-  if (!mods) return null;
+export function copyPasteKey(ev: KeyboardEvent, os: Os, selected = false): "copy" | "paste" | null {
   const key = ev.key.toLowerCase();
+  if (os === "windows" && ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey) {
+    return key === "c" && selected ? "copy" : key === "v" ? "paste" : null;
+  }
+  const mods = os === "mac" ? ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey : ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey;
+  if (!mods) return null;
   return key === "c" ? "copy" : key === "v" ? "paste" : null;
 }
 
@@ -182,6 +189,7 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
   term.onBinary((data) => send(Uint8Array.from(data, (c) => c.charCodeAt(0) & 0xff)));
 
   const mac = isMac();
+  const os: Os = mac ? "mac" : isWindows() ? "windows" : "linux";
   const toggleRaw = () => {
     if (!swap || disposed) return;
     raw = !raw;
@@ -196,7 +204,8 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
       }
       return true;
     }
-    const key = copyPasteKey(ev, mac);
+    const selected = (swap ? coverSelection(host) : "") !== "" || term.hasSelection();
+    const key = copyPasteKey(ev, os, selected);
     if (!key) return false;
     // On macOS the webview's own paste (not prevented) reaches xterm's
     // textarea, and xterm pastes it, bracketed when the program asks;
@@ -209,6 +218,13 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
         // Text selected in a cover comes first: the terminal's is under it.
         const text = (swap ? coverSelection(host) : "") || term.getSelection();
         if (text) void navigator.clipboard.writeText(text).catch(() => undefined);
+        // Windows' Ctrl+C copies once, as in Windows Terminal: the next one
+        // goes to the program.
+        if (os === "windows" && !ev.shiftKey) {
+          window.getSelection()?.removeAllRanges();
+          term.clearSelection();
+          term.focus();
+        }
       } else {
         // Elsewhere Ctrl+V is the program's (^V), and not every webview pastes
         // on Ctrl+Shift+V: read the clipboard, the webview's own paste prevented.

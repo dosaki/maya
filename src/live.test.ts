@@ -83,6 +83,9 @@ const { FakeTerminal, FakeFit, FakeChannel } = vi.hoisted(() => {
     focus() {
       this.calls.push("focus");
     }
+    clearSelection() {
+      this.selection = "";
+    }
     dispose() {
       this.disposed = true;
     }
@@ -117,8 +120,8 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args), Channel: FakeChannel }));
 vi.mock("@xterm/xterm", () => ({ Terminal: FakeTerminal }));
 vi.mock("@xterm/addon-fit", () => ({ FitAddon: FakeFit }));
-const platform = vi.hoisted(() => ({ mac: false }));
-vi.mock("./platform", () => ({ isMac: () => platform.mac }));
+const platform = vi.hoisted(() => ({ mac: false, windows: false }));
+vi.mock("./platform", () => ({ isMac: () => platform.mac, isWindows: () => platform.windows }));
 /** The swap the live terminal attaches: `attach` records its terminal and options and hands back spies. */
 type SwapSpies = { addReply: ReturnType<typeof vi.fn>; setRaw: ReturnType<typeof vi.fn>; clear: ReturnType<typeof vi.fn>; dispose: ReturnType<typeof vi.fn> };
 const swap = vi.hoisted(() => ({ attach: vi.fn(), coverSelection: vi.fn((_root: HTMLElement) => ""), handle: null as SwapSpies | null }));
@@ -182,6 +185,7 @@ describe("mountLive", () => {
     FakeTerminal.last = null;
     observed = null;
     platform.mac = false;
+    platform.windows = false;
     delete document.documentElement.dataset.theme;
   });
 
@@ -378,6 +382,25 @@ describe("mountLive", () => {
     expect(press("v", { ctrlKey: true }).kept).toBe(true);
   });
 
+  it("on Windows copies on Ctrl+C while text is selected, once, and pastes on Ctrl+V", async () => {
+    platform.windows = true;
+    const { writeText, readText } = clipboard();
+    await mounted();
+    // Nothing selected: Ctrl+C is the program's interrupt.
+    expect(press("c", { ctrlKey: true }).kept).toBe(true);
+    term().selection = "chosen";
+    expect(press("c", { ctrlKey: true })).toEqual({ kept: false, prevented: true });
+    expect(writeText).toHaveBeenCalledWith("chosen");
+    // The copy drops the selection, so the next Ctrl+C reaches the program.
+    expect(term().selection).toBe("");
+    expect(press("c", { ctrlKey: true }).kept).toBe(true);
+    expect(press("v", { ctrlKey: true })).toEqual({ kept: false, prevented: true });
+    await flush();
+    expect(readText).toHaveBeenCalled();
+    expect(term().pasted).toEqual(["pasted"]);
+    platform.windows = false;
+  });
+
   it("gives the light theme a palette whose every colour reads on its background, muted text dimmer; the dark keeps xterm's", async () => {
     document.documentElement.dataset.theme = "light";
     await mounted();
@@ -429,14 +452,28 @@ describe("copyPasteKey", () => {
   const key = (key: string, mods: Partial<KeyboardEventInit> = {}) => new KeyboardEvent("keydown", { key, ...mods });
 
   it("maps the platform's copy and paste keys", () => {
-    expect(copyPasteKey(key("c", { metaKey: true }), true)).toBe("copy");
-    expect(copyPasteKey(key("v", { metaKey: true }), true)).toBe("paste");
-    expect(copyPasteKey(key("c", { ctrlKey: true }), true)).toBeNull();
-    expect(copyPasteKey(key("C", { ctrlKey: true, shiftKey: true }), false)).toBe("copy");
-    expect(copyPasteKey(key("V", { ctrlKey: true, shiftKey: true }), false)).toBe("paste");
-    expect(copyPasteKey(key("c", { ctrlKey: true }), false)).toBeNull();
-    expect(copyPasteKey(key("c", { metaKey: true }), false)).toBeNull();
-    expect(copyPasteKey(key("x", { metaKey: true }), true)).toBeNull();
+    expect(copyPasteKey(key("c", { metaKey: true }), "mac")).toBe("copy");
+    expect(copyPasteKey(key("v", { metaKey: true }), "mac")).toBe("paste");
+    expect(copyPasteKey(key("c", { ctrlKey: true }), "mac")).toBeNull();
+    expect(copyPasteKey(key("C", { ctrlKey: true, shiftKey: true }), "linux")).toBe("copy");
+    expect(copyPasteKey(key("V", { ctrlKey: true, shiftKey: true }), "linux")).toBe("paste");
+    expect(copyPasteKey(key("c", { ctrlKey: true }), "linux")).toBeNull();
+    expect(copyPasteKey(key("c", { metaKey: true }), "linux")).toBeNull();
+    expect(copyPasteKey(key("x", { metaKey: true }), "mac")).toBeNull();
+  });
+
+  it("leaves plain Ctrl+C and Ctrl+V to the program on Linux, even with text selected", () => {
+    expect(copyPasteKey(key("c", { ctrlKey: true }), "linux", true)).toBeNull();
+    expect(copyPasteKey(key("v", { ctrlKey: true }), "linux")).toBeNull();
+  });
+
+  it("copies on Ctrl+C with text selected, and pastes on Ctrl+V, on Windows", () => {
+    expect(copyPasteKey(key("c", { ctrlKey: true }), "windows", true)).toBe("copy");
+    expect(copyPasteKey(key("c", { ctrlKey: true }), "windows", false)).toBeNull();
+    expect(copyPasteKey(key("v", { ctrlKey: true }), "windows")).toBe("paste");
+    expect(copyPasteKey(key("C", { ctrlKey: true, shiftKey: true }), "windows")).toBe("copy");
+    expect(copyPasteKey(key("V", { ctrlKey: true, shiftKey: true }), "windows")).toBe("paste");
+    expect(copyPasteKey(key("r", { ctrlKey: true }), "windows", true)).toBeNull();
   });
 });
 
