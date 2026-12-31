@@ -1217,7 +1217,11 @@ function syncLive(host: HTMLElement, focus: boolean): void {
   const target: LiveTarget = card.machine ? { session: card.sessionId, remote: true } : { pid: card.pid };
   if (el && !current.live) {
     const format = card.harness === "claude-code" && formatsTerminalReplies();
-    current.live = { el, handle: mountLater(el, target, { sessionId: card.sessionId, format }), after: null, fetching: false };
+    // The session ending closes its window, as a terminal tab closes when its program ends.
+    const onEnd = () => {
+      if (current?.live?.el === el) dismissModal();
+    };
+    current.live = { el, handle: mountLater(el, target, { sessionId: card.sessionId, format, onEnd }), after: null, fetching: false };
     void loadReplies(current.live);
   }
   // The phone's Raw key shows only over a terminal that formats.
@@ -1685,7 +1689,8 @@ let bare: { handle: LiveHandle; keyHandler: (e: KeyboardEvent) => void } | null 
 
 /**
  * Opens the live terminal `term` of a session just started in `dir`, before
- * its card shows. Any open viewer closes first; opening a card closes this one.
+ * its card shows. Any open viewer closes first; opening a card closes this one,
+ * and so does the session ending.
  */
 export function openTermViewer(term: number, dir: string): void {
   closeModal();
@@ -1699,7 +1704,11 @@ export function openTermViewer(term: number, dir: string): void {
   };
   document.addEventListener("keydown", keyHandler);
   // A session just started has no card yet, so no harness: its terminal never formats.
-  const handle = mountLater(host.querySelector<HTMLElement>(".modal__live")!, { term }, { format: false });
+  // It ending closes the viewer; the toast for a session that ended unseen shows its last lines.
+  const onEnd = () => {
+    if (bare?.handle === handle) closeModal();
+  };
+  const handle = mountLater(host.querySelector<HTMLElement>(".modal__live")!, { term }, { format: false, onEnd });
   bare = { handle, keyHandler };
   handle.focus();
 }

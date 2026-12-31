@@ -20,6 +20,8 @@ export interface LiveOptions {
   /** The session the terminal belongs to, whose machine a cover's pictures load from. */
   sessionId?: string;
   format: boolean;
+  /** Told once when the program in the terminal ends: its window closes then, as a terminal tab does. */
+  onEnd?: () => void;
 }
 
 export interface LiveHandle {
@@ -171,16 +173,19 @@ interface Link {
 export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptions = { format: false }): LiveHandle {
   const term = new Terminal({ scrollback: 10000, cursorBlink: true, allowProposedApi: false, theme: themeOf(host), fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 });
   let link: Link;
+  let disposed = false;
+  const ended = () => {
+    if (!disposed) opts.onEnd?.();
+  };
   if ("remote" in target) {
     term.open(host);
-    link = attachRemote(term, host, target.session);
+    link = attachRemote(term, host, target.session, ended);
   } else {
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
-    link = attachLocal(term, fit, target);
+    link = attachLocal(term, fit, target, ended);
   }
-  let disposed = false;
   let raw = false;
   const send = (bytes: Uint8Array) => link.send(bytes);
 
@@ -312,7 +317,7 @@ export function mountLive(host: HTMLElement, target: LiveTarget, opts: LiveOptio
 }
 
 /** Attaches `term` to a Native terminal on this machine, which it sizes. */
-function attachLocal(term: Terminal, fit: FitAddon, target: { pid: number } | { term: number }): Link {
+function attachLocal(term: Terminal, fit: FitAddon, target: { pid: number } | { term: number }, onEnd: () => void): Link {
   let attached: Attached | null = null;
   let ended = false;
   let disposed = false;
@@ -333,6 +338,7 @@ function attachLocal(term: Terminal, fit: FitAddon, target: { pid: number } | { 
     else if (!ended) {
       ended = true;
       term.write(note("[Session ended]"));
+      onEnd();
     }
   };
   const send = (bytes: Uint8Array) => {
@@ -401,7 +407,7 @@ function attachLocal(term: Terminal, fit: FitAddon, target: { pid: number } | { 
  * link tries again every `REATTACH_MS`, and a gap in the numbering takes a
  * fresh snapshot.
  */
-function attachRemote(term: Terminal, host: HTMLElement, session: string): Link {
+function attachRemote(term: Terminal, host: HTMLElement, session: string, onEnd: () => void): Link {
   // One try at attaching: its sub once the attach resolves, and whether
   // that sub is over (lost, ended or detached), never to be touched again.
   type Try = { sub: number | null; over: boolean; first: boolean };
@@ -469,7 +475,10 @@ function attachRemote(term: Terminal, host: HTMLElement, session: string): Link 
     else if (frame.kind === "size") {
       term.resize(frame.cols, frame.rows);
       refit();
-    } else if (frame.kind === "exit") end("[Session ended]");
+    } else if (frame.kind === "exit") {
+      end("[Session ended]");
+      onEnd();
+    }
   };
   const take = (t: Try, frame: TermFrame) => {
     // A try given up, or a sub that is over, is no longer heard.

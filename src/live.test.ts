@@ -304,6 +304,45 @@ describe("mountLive", () => {
     expect(calls("native_input")).toEqual([]);
   });
 
+  it("tells onEnd once when the session exits, and not after it is disposed", async () => {
+    invoke.mockImplementation((cmd: string) => (cmd === "native_attach" ? Promise.resolve(attached) : Promise.resolve(null)));
+    const onEnd = vi.fn();
+    mountLive(host(), { pid: 42 }, { format: false, onEnd });
+    await flush();
+    channel().onmessage({ kind: "output", data: btoa("x") });
+    expect(onEnd).not.toHaveBeenCalled();
+    channel().onmessage({ kind: "exit" });
+    channel().onmessage({ kind: "exit" });
+    expect(onEnd).toHaveBeenCalledTimes(1);
+
+    const later = vi.fn();
+    const handle = mountLive(host(), { pid: 42 }, { format: false, onEnd: later });
+    await flush();
+    handle.dispose();
+    channel().onmessage({ kind: "exit" });
+    expect(later).not.toHaveBeenCalled();
+  });
+
+  it("tells onEnd of an exit queued before the attach resolves once the snapshot is drawn", async () => {
+    let resolve: (a: typeof attached) => void = () => {};
+    invoke.mockImplementation((cmd: string) => (cmd === "native_attach" ? new Promise((r) => (resolve = r)) : Promise.resolve(null)));
+    const onEnd = vi.fn();
+    mountLive(host(), { pid: 42 }, { format: false, onEnd });
+    channel().onmessage({ kind: "exit" });
+    expect(onEnd).not.toHaveBeenCalled();
+    resolve(attached);
+    await flush();
+    expect(onEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not tell onEnd when it cannot attach", async () => {
+    invoke.mockImplementation((cmd: string) => (cmd === "native_attach" ? Promise.reject("This session is not running in Maya.") : Promise.resolve(null)));
+    const onEnd = vi.fn();
+    mountLive(host(), { pid: 42 }, { format: false, onEnd });
+    await flush();
+    expect(onEnd).not.toHaveBeenCalled();
+  });
+
   it("an exit queued before the attach resolves is shown after the snapshot", async () => {
     let resolve: (a: typeof attached) => void = () => {};
     invoke.mockImplementation((cmd: string) => (cmd === "native_attach" ? new Promise((r) => (resolve = r)) : Promise.resolve(null)));
@@ -662,6 +701,24 @@ describe("mountLive on a remote session", () => {
     expect(term().text.join("")).toContain("[Session ended]");
     term().dataListener!("x");
     expect(calls("live_input_remote")).toEqual([]);
+  });
+
+  it("tells onEnd once when the remote session exits, but not on an error", async () => {
+    const onEnd = vi.fn();
+    invoke.mockImplementation((cmd: string) => (cmd === "live_attach_remote" ? Promise.resolve(5) : Promise.resolve(null)));
+    mountLive(host(), { session: "s1", remote: true }, { format: false, onEnd });
+    await flush();
+    send(snapshot("hi"));
+    send({ seq: 1, kind: "exit" });
+    send({ seq: 2, kind: "exit" });
+    expect(onEnd).toHaveBeenCalledTimes(1);
+
+    const failed = vi.fn();
+    invoke.mockImplementation((cmd: string) => (cmd === "live_attach_remote" ? Promise.resolve(6) : Promise.resolve(null)));
+    mountLive(host(), { session: "s2", remote: true }, { format: false, onEnd: failed });
+    await flush();
+    send({ seq: 0, kind: "error", message: "No such session." });
+    expect(failed).not.toHaveBeenCalled();
   });
 
   it("shows an error frame and does not attach again", async () => {
