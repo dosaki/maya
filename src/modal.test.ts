@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
-type LiveOpts = { sessionId?: string; format: boolean };
+type LiveOpts = { sessionId?: string; format: boolean; onEnd?: () => void };
 const live = vi.hoisted(() => ({ mounts: [] as { host: HTMLElement; pid?: number; term?: number; session?: string; remote?: boolean; opts: LiveOpts; formats: boolean; dispose: ReturnType<typeof vi.fn>; focus: ReturnType<typeof vi.fn>; press: ReturnType<typeof vi.fn>; addReplies: ReturnType<typeof vi.fn>; toggleRaw: ReturnType<typeof vi.fn> }[] }));
 vi.mock("./live", () => ({
   mountLive: (host: HTMLElement, target: { pid?: number; term?: number; session?: string; remote?: boolean }, opts: LiveOpts) => {
@@ -14,7 +14,7 @@ vi.mock("./live", () => ({
   },
 }));
 
-import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, mountLater, onSessionWindowClosed, openTermViewer, sessionWindowOpen, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
+import { MAX_ATTACHMENT_BYTES, PANEL_SIZE_KEY, lastReply, mountLater, onSessionWindowClosed, openTermViewer, sessionWindowOpen, setOnDismiss, renderTermViewer, RESIZE_CLICK_GRACE_MS, anchorPanel, applyStage, attachmentTooLarge, closeModal, cursorFor, draggedPanelSize, edgeDrag, edgesAt, fitAnchoredPanel, fitPosition, HISTORY_FALLBACK_MS, historyFallbackDue, historyRefetchDue, isLive, isTerminalCommand, openModal, parsePanelSize, patchModal, refreshModal, renderModal, replyStatus, setComposerOptions, setPanelResizable, setViewerTheme, statusLine, workingFor } from "./modal";
 import { comboLabel, defaultKeys, setEnterAddsLine, setKeyBindings } from "./keys";
 import type { Card, Turn } from "./types";
 
@@ -146,6 +146,23 @@ describe("a session window over the board", () => {
     closeModal();
     await Promise.resolve();
     expect(closed).toHaveBeenCalledTimes(2);
+  });
+
+  it("a Native terminal's viewer closes when its session ends, and an earlier viewer's end leaves a newer one open", async () => {
+    const flush = () => new Promise((r) => setTimeout(r, 0));
+    live.mounts.length = 0;
+    openTermViewer(7, "/x/dev/eye");
+    await flush();
+    const [first] = live.mounts;
+    first.opts.onEnd!();
+    expect(sessionWindowOpen()).toBe(false);
+    expect(first.dispose).toHaveBeenCalledTimes(1);
+
+    openTermViewer(8, "/x/dev/eye");
+    await flush();
+    first.opts.onEnd!();
+    expect(sessionWindowOpen()).toBe(true);
+    closeModal();
   });
 });
 
@@ -1516,6 +1533,36 @@ describe("a Native session's live terminal", () => {
     setViewerTheme("chat");
   });
 
+  it("closes the window, as its × does, when the session in its terminal ends", async () => {
+    setViewerTheme("terminal");
+    const dismissed = vi.fn();
+    setOnDismiss(dismissed);
+    await openModal(native);
+    await flush();
+    const [m] = live.mounts;
+    m.opts.onEnd!();
+    expect(sessionWindowOpen()).toBe(false);
+    expect(m.dispose).toHaveBeenCalledTimes(1);
+    expect(dismissed).toHaveBeenCalledTimes(1);
+    setOnDismiss(null);
+    setViewerTheme("chat");
+  });
+
+  it("an end from a terminal no longer shown leaves the open window be", async () => {
+    setViewerTheme("terminal");
+    await openModal(native);
+    await flush();
+    const [first] = live.mounts;
+    closeModal();
+    await openModal(native);
+    await flush();
+    first.opts.onEnd!();
+    expect(sessionWindowOpen()).toBe(true);
+    expect(live.mounts[1].dispose).not.toHaveBeenCalled();
+    closeModal();
+    setViewerTheme("chat");
+  });
+
   it("switching to the chat look disposes the terminal, and back mounts a new one", async () => {
     setViewerTheme("terminal");
     await openModal(native);
@@ -2032,7 +2079,7 @@ describe("the viewer of a Native session with no card yet", () => {
     expect(host().querySelector(".modal__title")?.textContent).toBe("eye");
     expect(live.mounts.map((m) => [m.term, m.pid])).toEqual([[9, undefined]]);
     // A session with no card yet has no harness: its terminal never formats.
-    expect(live.mounts[0].opts).toEqual({ format: false });
+    expect(live.mounts[0].opts.format).toBe(false);
     expect(live.mounts[0].host).toBe(host().querySelector(".modal__live"));
     expect(live.mounts[0].focus).toHaveBeenCalled();
     // Escape inside the terminal is the program's.
