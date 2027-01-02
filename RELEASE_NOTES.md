@@ -1,3 +1,12 @@
+# 0.80.2
+
+## Fixed
+
+- On Windows, Ctrl+C in a Native terminal now copies the text you selected, and Ctrl+V pastes. With nothing selected, Ctrl+C still stops Claude as before. Ctrl+Shift+C and Ctrl+Shift+V still work too.
+- When the session in a Native terminal ends, its window now closes by itself, as a terminal tab does when its program ends.
+- A formatted reply that fits in the rows Claude printed no longer scrolls. Before, a line with `code` in it came out a little taller than a terminal row, mostly on Windows. A reply only a little too tall now shrinks slightly to fit instead.
+- The fade at the bottom of a long formatted reply now goes once you scroll to its end, so its last line is no longer half faded.
+
 # 0.80.1
 
 ## Fixed
